@@ -130,7 +130,7 @@ jobs:
           pip install pip-audit
           pip install --upgrade 'setuptools>=83.0.0'
       - run: pip-audit --skip-editable --progress-spinner off
-      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39  # v3.2.4
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       # Scan root is `.github/`, NOT `.github/workflows/`. The composite action
       # at .github/actions/setup-env/action.yml is referenced by nine jobs
       # across both lanes and sits outside the narrower root, so the one tool
