@@ -1429,26 +1429,3 @@ def _sync_latent_scale_ready(module: nn.Module, incompatible_keys: object) -> No
     flag = getattr(module, "latent_scale_calibrated", None)
     if flag is not None:
         module._latent_scale_ready = bool(flag)
-
-
-def create_latent_diffusion_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    **kwargs,
-) -> LatentDiffusionGenerator:
-    """Factory function for creating latent diffusion generator.
-
-    Args:
-        in_channels: Number of input/output channels
-        out_channels: Number of output classes (unused for diffusion)
-        **kwargs: Additional arguments for LatentDiffusionGenerator
-
-    Returns:
-        Configured LatentDiffusionGenerator instance
-
-    """
-    return LatentDiffusionGenerator(
-        in_channels=in_channels,
-        out_channels=in_channels,
-        **kwargs,
-    )

@@ -81,3 +81,13 @@ def test_invalid_params_raise() -> None:
         SpectralTripleIntertwiningLoss(b0_ulf=0.0)
     with pytest.raises(ValueError):
         SpectralTripleIntertwiningLoss(reduction="not_a_reduction")
+
+
+def test_without_a_ulf_source_the_target_is_the_minimiser() -> None:
+    """The target used to stand in for the source, which moved the optimum off the target."""
+    psi = torch.randn(1, 2, 16, 16)
+    pred = psi.clone().requires_grad_()
+    out = SpectralTripleIntertwiningLoss()(pred, psi)
+    out.backward()
+    assert out.item() == 0.0
+    assert pred.grad.abs().max() == 0.0  # ty: ignore[missing-union-attribute]

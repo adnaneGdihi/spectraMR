@@ -15,9 +15,9 @@ import pandas as pd
 from matplotlib.patches import Patch
 
 from spectramr.infrastructure.reporting.legend import reserve_legend_space, shared_legend
+from spectramr.infrastructure.reporting.metric_names import LEADING, quality_metrics
 from spectramr.infrastructure.reporting.style import save_plot
 
-PREFERRED: tuple[str, ...] = ("psnr", "ssim", "nmse", "hfen", "mae", "lpips")
 _NEEDED = {"method", "case_id", "base_metric", "value"}
 
 
@@ -36,16 +36,17 @@ def wide(slice_df: pd.DataFrame | None) -> pd.DataFrame | None:
 
 
 def pick_metrics(table: pd.DataFrame, wanted: list[str] | None = None, k: int = 3) -> list[str]:
-    """The ``k`` most useful metrics present: ``wanted``, else the preferred order."""
+    """``wanted`` where present, else the ``k`` leading quality metrics."""
     present = [c for c in table.columns if table[c].notna().any()]
-    chosen = [m for m in (wanted or PREFERRED) if m in present]
-    return (chosen or present)[:k]
+    if wanted:
+        return [m for m in wanted if m in present]
+    return quality_metrics(present, k)
 
 
 def embedding_columns(table: pd.DataFrame, limit: int = 10) -> list[str]:
     """Metrics worth embedding: well populated and not constant, preferred ones first."""
     ok = [c for c in table.columns if table[c].notna().mean() >= 0.9 and table[c].std() > 0]
-    first = [c for c in PREFERRED if c in ok]
+    first = [c for c in LEADING if c in ok]
     return (first + [c for c in ok if c not in first])[:limit]
 
 

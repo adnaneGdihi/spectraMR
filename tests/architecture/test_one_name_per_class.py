@@ -7,11 +7,9 @@ that, so this is a ratchet over the debt, one baseline line per membership:
 (a) alias spellings -- literal ``*alias*`` tables (AST) and the decorator-filled
     ``_aliases`` of the loss, metric and sampler registries (live);
 (b) many-to-one -- several names resolving to the same object, by identity, on every
-    live registry (models, factory buckets, strategies, losses, metrics, optimizers,
+    live registry (models, strategies, losses, metrics, optimizers,
     schedulers, sampling patterns, degradations, datasets and the rest);
-(c) model names whose factory class is not the class MODEL_REGISTRY reports;
-(d) factory-only and registry-only model names, and special-handler side paths;
-(e) folds -- ``.lower()``/``.strip()``/``.replace()``... inside the listed resolvers,
+(c) folds -- ``.lower()``/``.strip()``/``.replace()``... inside the listed resolvers,
     which make every casing of a name a second name.
 
 A new entry of any kind fails. Fixing debt removes lines with
@@ -31,7 +29,7 @@ pytestmark = pytest.mark.architecture
 
 BASELINE = BASELINE_DIR / "one_name_per_class.txt"
 HEADER = (
-    "One name per class: alias spellings, many-to-one names, factory/registry divergence "
+    "One name per class: alias spellings, many-to-one names "
     "and name folds. Shrink-only -- see tests/architecture/test_one_name_per_class.py"
 )
 

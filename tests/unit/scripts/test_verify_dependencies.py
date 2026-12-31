@@ -115,10 +115,9 @@ def test_load_dependency_groups_has_core_and_extras():
 # this guard is green rather than standing red on them.
 #   tracking  - a laptop-side MLflow stack (pyproject) no cluster lane needs.
 #   oracle    - torchkbnufft, a test-only NUFFT reference that `dev` carries (1748ea71a7).
-# Groups deliberately outside `all`. NOT a synonym for "unbuildable": three of
-# these cannot resolve one-shot, while `registration` resolves perfectly well and
-# is held out because it would drag numpy/scipy backwards under everything else.
-_EXCLUDED_FROM_ALL = {"mamba", "attention", "oracle", "radiomics", "registration", "tracking"}
+# Groups deliberately outside `all`. NOT a synonym for "unbuildable": only the
+# first three above cannot resolve one-shot.
+_EXCLUDED_FROM_ALL = {"mamba", "attention", "oracle", "radiomics", "tracking"}
 # Meta-groups are themselves self-references, not concrete feature extras.
 _META_GROUPS = {"all", "dev"}
 
@@ -164,7 +163,7 @@ def test_all_extra_excludes_the_isolated_groups(extra):
 
     Pinned per-group rather than for `mamba` alone: each is held out for its own
     physical reason (nvcc kernel / undeclared build dep / missing C-extension
-    wheel / caps the core stack), and a single-group pin would have scored green
+    wheel), and a single-group pin would have scored green
     while the others drifted in. The set is the sole owner of the membership
     question — do not restate the reasons here, or this docstring becomes a
     second, unsynced enumeration of them.

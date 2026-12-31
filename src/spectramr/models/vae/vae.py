@@ -187,29 +187,3 @@ class VAE(nn.Module, IModel):
     def name(self) -> str:
         """Returns the model name."""
         return "VAE"
-
-
-def create_vae(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    latent_dim: int = 128,
-    hidden_dims: tuple[int, ...] = (64, 128, 256, 512),
-) -> VAE:
-    """Factory function for creating VAEs.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output channels
-        latent_dim: Dimension of latent space
-        hidden_dims: Hidden dimensions for encoder/decoder
-
-    Returns:
-        Configured VAE
-
-    """
-    return VAE(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        latent_dim=latent_dim,
-        hidden_dims=hidden_dims,
-    )

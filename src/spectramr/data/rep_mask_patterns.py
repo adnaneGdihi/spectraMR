@@ -16,7 +16,8 @@ the Poisson-disc geometry comes from ``poisson_backend`` and the rest from the
 golden-angle orderings of :mod:`~spectramr.infrastructure.physics.trajectory_ladder`,
 truncated by :class:`~spectramr.infrastructure.physics.trajectory_ladder.NestedTrajectoryLadder`.
 
-**What R means.** For every pattern but ``equispaced`` (R is its line step), 1-D included,
+**What R means.** For every pattern but ``equispaced`` (R is its line step) and
+``partial_fourier`` (its fraction, at R = 1), 1-D included,
 :math:`|M_1 \cap \mathrm{support}| = \mathrm{round}(|\mathrm{support}|/R)`, where
 the 2-D support is the ``H x W`` grid restricted to the acquired phase-encode
 columns (M4Raw zero-fills about 24% of them). The Poisson-disc radius is
@@ -59,6 +60,7 @@ from spectramr.infrastructure.physics.trajectory_ladder import (
 __all__ = [
     "CARTESIAN_1D",
     "EQUISPACED",
+    "PARTIAL_FOURIER",
     "R_TOLERANCE",
     "SUPPORTED_PATTERNS",
     "calibration_region",
@@ -75,6 +77,14 @@ CARTESIAN_1D = "cartesian_1d"
 #: Every R-th acquired line plus the ACS band, drawn by spectramr_io only. R is the
 #: line step, so the achieved R is lower; it has no ``independent`` second draw.
 EQUISPACED = "equispaced"
+
+#: One run of the acquired lines from one edge of k-space past its centre, drawn by spectramr_io
+#: only and given as the block ``{name, fraction, side}``. ``fraction`` sets its length, so R is 1;
+#: it has no ``independent`` second draw.
+PARTIAL_FOURIER = "partial_fourier"
+
+#: The patterns that draw nothing and that only spectramr_io makes.
+_FIXED_LINES = (EQUISPACED, PARTIAL_FOURIER)
 
 #: Largest relative gap between the declared and the achieved R.
 R_TOLERANCE = 0.05
@@ -167,11 +177,11 @@ _DRAWERS: dict[str, Callable[[torch.Tensor, torch.Tensor, int, torch.Generator],
     "spiral": _trajectory_drawer(_spiral),
 }
 
-SUPPORTED_PATTERNS: tuple[str, ...] = (CARTESIAN_1D, EQUISPACED, *sorted(_DRAWERS))
+SUPPORTED_PATTERNS: tuple[str, ...] = (CARTESIAN_1D, *_FIXED_LINES, *sorted(_DRAWERS))
 
 
 def resolve_pattern(pattern: str) -> str:
-    """``cartesian_1d``, ``equispaced``, or the canonical name of a supported 2-D family.
+    """``cartesian_1d``, a fixed line pattern, or the canonical name of a supported 2-D family.
 
     Raises:
         ValueError: on a name the registry does not know, and on a registry
@@ -180,7 +190,7 @@ def resolve_pattern(pattern: str) -> str:
     if str(pattern).strip().lower() == CARTESIAN_1D:
         return CARTESIAN_1D
     canonical = SamplingPatternRegistry.resolve(pattern)
-    if canonical != EQUISPACED and canonical not in _DRAWERS:
+    if canonical not in _FIXED_LINES and canonical not in _DRAWERS:
         raise ValueError(
             f"complementary_rep_masking: pattern {pattern!r} (canonical {canonical!r}) is a "
             f"sampling family this transform does not draw. Supported: {list(SUPPORTED_PATTERNS)}."

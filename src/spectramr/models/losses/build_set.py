@@ -47,10 +47,6 @@ STRATEGY_MANAGED_LOSSES: frozenset[str] = frozenset(
         "recon",
         "bloch_residual",
         "physics_constraint",
-        "parallel_imaging_kspace",
-        "snr_preserving",
-        "biophysical_flow",
-        "physics_informed",
         # Composite-bundled GAN sub-losses (built by ``_build_composite_gan``;
         # live inside ``losses.gan`` as ``enable_gradient_penalty`` /
         # ``lambda_gp`` / ``lambda_feat_match`` rather than declarative entries).
@@ -66,6 +62,12 @@ STRATEGY_MANAGED_LOSSES: frozenset[str] = frozenset(
         "cycle_bloch",  # strategies/cycle_bloch_strategy.py:211 — losses.gan.lambda_cycle_bloch
         "pinn",  # strategies/reconstruction.py — _build_pinn_module, weighted once at the stack
     }
+)
+
+#: Registered terms that no strategy or computer computes from a bare lambda: only a
+#: module the builder instantiates from a loss-list entry ever runs them.
+MODULE_ONLY_LOSSES: frozenset[str] = frozenset(
+    {"physics_informed", "parallel_imaging_kspace", "biophysical_flow", "snr_preserving"}
 )
 
 #: Declaration *sources* whose weight a loss **computer** resolves from the weight
@@ -98,12 +100,12 @@ COMPUTER_RESOLVED_LAMBDA_SOURCES: dict[str, str] = {
     # module for it would hand a (mu, logvar) loss to the (pred, target) loops.
     "losses.latent.lambda_kl": "UnifiedVAELossComputer._get_loss_weight",
     # CycleGAN computes the cycle and identity L1 terms inline with these two knobs.
-    "losses.gan.lambda_cycle": "cyclegan_strategy.compute_cyclegan_losses",
-    "losses.gan.lambda_identity": "cyclegan_strategy.compute_cyclegan_losses",
+    "losses.gan.lambda_cycle": "CycleGANTrainingStrategy._own_terms",
+    "losses.gan.lambda_identity": "CycleGANTrainingStrategy._own_terms",
     # The GRL domain head is built inline with this weight.
     "losses.gan.lambda_domain": "CycleGANTrainingStrategy.setup_models",
     # StarGAN v2 computes the diversity-sensitive term inline.
-    "losses.gan.lambda_diversity": "StarGANv2TrainingStrategy._compute_losses_impl",
+    "losses.gan.lambda_diversity": "StarGANv2TrainingStrategy._own_terms",
     # The VQ-VAE computer weights the quantiser term the strategy hands it.
     "losses.latent.lambda_vq": "UnifiedVQVAELossComputer.compute",
 }

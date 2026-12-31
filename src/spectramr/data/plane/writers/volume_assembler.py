@@ -19,9 +19,11 @@ from typing import Any
 
 import numpy as np
 
+from spectramr.data.affine_ops import from_canonical
 from spectramr.data.plane._native import native
 from spectramr.data.plane.writers.output_writer import OutputWriter
 from spectramr.data.plane.writers.service import WRITER
+from spectramr.data.readers.dicom_volumes import DicomSource
 
 
 def stack_last(arrays: list[np.ndarray], dtype: np.dtype) -> np.ndarray:
@@ -118,30 +120,45 @@ class VolumeAssembler:
         """
         return self._written[file_id]
 
-    def write_all(self, affines: Mapping[str, np.ndarray | None]) -> dict[str, list[Path]]:
+    def write_all(
+        self,
+        affines: Mapping[str, np.ndarray | None],
+        sources: Mapping[str, DicomSource | None] | None = None,
+        *,
+        turned: bool = False,
+    ) -> dict[str, list[Path]]:
         """Write each volume with its source affine; returns the paths per ``file_id``.
 
         Every affine is checked before the first write, so a missing one leaves no partial
-        output behind. A NIfTI output with no affine raises; h5 and npy carry none.
+        output behind. A NIfTI or DICOM output with no affine raises; h5 and npy carry none.
+        ``sources`` gives the DICOM volume an input came from, for a DICOM output. ``turned``: the
+        predictions are RAS+, and each is written in the axis order of its input.
         """
-        if self._writer.config.format == "nifti":
+        named = {"nifti": "NIfTI", "dicom": "DICOM"}.get(self._writer.config.format)
+        if named is not None:
             absent = [fid for fid in self.file_ids if affines.get(fid) is None]
             if absent:
                 raise ValueError(
-                    f"NIfTI output needs the source affine, and none is known for {absent}. "
+                    f"{named} output needs the source affine, and none is known for {absent}. "
                     "Write h5 or npy, or give the input an affine."
                 )
         done = [fid for fid in self.file_ids if self._slices[fid] is None]
         if done:
             raise ValueError(_released(done))
+        if turned and (lost := [fid for fid in self.file_ids if affines.get(fid) is None]):
+            raise ValueError(f"no affine is known for {lost}, so they cannot be turned back")
         written: dict[str, list[Path]] = {}
         multi = self._writer.config.multi_channel.enabled
         for fid in self.file_ids:
+            volume = assemble_volume(self._slices[fid])
+            if turned and (affine := affines.get(fid)) is not None:
+                volume = np.ascontiguousarray(from_canonical(volume, affine))
             emitted = self._writer.emit(
-                tensor=assemble_volume(self._slices[fid]),
+                tensor=volume,
                 subject_id=fid,
                 file_id=fid,
                 affine=affines.get(fid),
+                source=(sources or {}).get(fid),
             )
             arrays = [_float32(a) for _, a in emitted]
             self._written[fid] = _stack_first(arrays) if multi else arrays[0]

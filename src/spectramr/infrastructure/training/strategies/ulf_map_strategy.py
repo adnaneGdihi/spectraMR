@@ -208,15 +208,6 @@ class UlfMapStrategy(PnPStrategy):
             h_otf=self._ulf_lowpass.otf(y.shape[-2], y.shape[-1], y.device, contrast_id),
         )
 
-    def validation_step(
-        self, input_batch: Any, target_batch: Any, contrast_id: Any = None, **kwargs: Any
-    ) -> Any:
-        """Fold the per-sample ``contrast_id`` into ``batch_context`` (gated seam)."""
-        bc = kwargs.pop("batch_context", None) or {}
-        if contrast_id is not None:
-            bc["contrast_id"] = contrast_id
-        return super().validation_step(input_batch, target_batch, batch_context=bc, **kwargs)
-
     def _validation_forward(
         self, input_batch: Any, batch_context: dict[str, Any], **_: Any
     ) -> torch.Tensor:

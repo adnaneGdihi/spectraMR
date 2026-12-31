@@ -8,9 +8,8 @@ production path for ``training_mode: noise_adaptive_score``) and driven on a rea
 
 from __future__ import annotations
 
-import inspect
-
 import importlib
+import inspect
 import math
 from types import SimpleNamespace
 
@@ -18,9 +17,11 @@ import pytest
 import torch
 from torch import nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
 from spectramr.models.generators.cold_diffusion_generator import ColdDiffusionGenerator
 from tests.utils.tiny_children import build_with_module
+from tests.utils.weight_table_stub import weight_table
 
 C, H, W = 2, 8, 8
 
@@ -58,7 +59,8 @@ def _make(denoiser: nn.Module) -> tuple[object, ColdDiffusionGenerator]:
     gen = build_with_module(ColdDiffusionGenerator, denoiser, timesteps=10)
     cls = _strategy_class()
     s = cls.__new__(cls)
-    s.env = SimpleNamespace(generator=gen)
+    s.loop_state, s._loss_weight_table = LoopState(), weight_table({"score_matching": 1.0})
+    s.env, s.device = SimpleNamespace(generator=gen), torch.device("cpu")
     s.config = SimpleNamespace(
         model=SimpleNamespace(out_channels=C),
         validation=SimpleNamespace(sampling=SimpleNamespace(steps=3)),

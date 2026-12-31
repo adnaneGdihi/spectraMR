@@ -131,11 +131,9 @@ class TestDiffusionStrategyConsumesSchemaFields:
 
     # Fields defined in schema but not yet consumed by the strategy (technical debt)
     # AUDITED: DiffusionTrainingStrategy reads: cold_diffusion, noise_schedule, num_timesteps, timesteps
-    # It does NOT read: sampler, prediction_type, lambda_mse, cond_drop_prob, guidance_scale, etc.
+    # It does NOT read: sampler, lambda_mse, etc.
     KNOWN_SCHEMA_ONLY_DIFFUSION_FIELDS = {
         "lambda_mse",  # SCHEMA_ONLY: used in config but not in strategy source
-        "cond_drop_prob",  # Classifier-free guidance dropout — not yet wired
-        "guidance_scale",  # CFG scale — not yet implemented in training loop
     }
 
     @pytest.mark.parametrize(

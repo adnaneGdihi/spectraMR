@@ -152,8 +152,7 @@ class TestBuild:
             tmp_path / "hw",
             ball_radius_mm=synth.ball_radius_mm,
             registration_kwargs={
-                "rigid_iterations": 60,
-                "demons_iterations": 20,
+                "demons_iterations": (20,),
                 "max_points": 500,
             },
         )
@@ -203,8 +202,7 @@ class TestBuild:
             unit_id="bench",
             software_version="dev",
             registration_kwargs={
-                "rigid_iterations": 30,
-                "demons_iterations": 10,
+                "demons_iterations": (10,),
                 "max_points": 200,
             },
         )
@@ -230,7 +228,7 @@ def test_a_residual_reads_back_as_torch_save_wrote_it(raw_tree: Path, tmp_path: 
         translation=torch.zeros(3),
     )
     monkeypatch.setattr(builder.rsr, "register_session_pair", lambda *a, **k: reg)
-    monkeypatch.setattr(sitk, "ReadImage", lambda *a: None)
+    monkeypatch.setattr(builder, "_read_volume", lambda *a: (None, None))
     pair = builder.pair_sessions(builder.discover_repeat_sessions(raw_tree)["sub-0001"])[0]
     path, pose_set = builder.build_pose_set([pair], tmp_path / "hw", ball_radius_mm=80.0)
     torch.save({"points": reg.points, "residual": reg.residual}, tmp_path / "old.pt")

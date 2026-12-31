@@ -10,10 +10,8 @@ angular velocity ``delta``.
 
 Why this realisation: it is genuinely Fisher-Rao (the Bernoulli manifold is THE statistical
 manifold of a [0,1] intensity), per-pixel so the output is image-valued, and ``cos^2`` keeps
-every pixel in ``[0,1]`` BY CONSTRUCTION (no clamp) and smoothly. The Fisher metric primitives
-for the Bloch likelihood live in
-:mod:`spectramr.infrastructure.physics.fisher_rao_geometry` (the physics SSOT); this block is the
-complementary Bernoulli-sphere geodesic used by the cross-field translator B-3.4.
+every pixel in ``[0,1]`` BY CONSTRUCTION (no clamp) and smoothly. This block is the
+Bernoulli-sphere geodesic used by the cross-field translator B-3.4.
 
 Distinct from B-3.1 (Euclidean velocity ODE on raw images), B-3.3 (stochastic bridge) and
 B-3.9 (curl-free Brenier displacement): here the transport is the SPHERICAL (information-

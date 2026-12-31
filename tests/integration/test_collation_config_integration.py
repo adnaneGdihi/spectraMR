@@ -18,14 +18,12 @@ from spectramr.config.settings import TrainingSettings
 BASE_CONFIG = """config_version: '1.0'
 data:
   dataset_type: "{dataset_type}"
-  data_root: "databases/fastmri"
-  batch_size: 2
+  source: {{root: "databases/fastmri"}}
+  loader: {{batch_size: 2}}
   {extra_data}
 optimization:
-  learning_rate: 1e-4
-  optimizer_type: "adam"
-logging:
-  enable_tensorboard: false
+  optimizer: {{learning_rate: 1e-4, type: adam}}
+logging: {{}}
 training:
   strategy_class: "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
 model:

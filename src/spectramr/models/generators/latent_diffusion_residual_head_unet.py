@@ -6,6 +6,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.models.blocks.double_conv import gn_double_conv
+
 
 class _ResidualHeadUNet(nn.Module):
     """Small UNet operating in pixel space on the decoded image.
@@ -37,14 +39,7 @@ class _ResidualHeadUNet(nn.Module):
         for d in range(depth):
             out_ch = base_channels * (2**d)
             encoders.append(
-                nn.Sequential(
-                    nn.Conv2d(ch, out_ch, kernel_size=3, padding=1),
-                    nn.GroupNorm(min(8, out_ch), out_ch),
-                    nn.SiLU(),
-                    nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1),
-                    nn.GroupNorm(min(8, out_ch), out_ch),
-                    nn.SiLU(),
-                )
+                gn_double_conv(ch, out_ch)
             )
             chs.append(out_ch)
             ch = out_ch
@@ -62,14 +57,7 @@ class _ResidualHeadUNet(nn.Module):
             in_ch = chs[d] * 2 if d < depth - 1 else chs[d]
             out_ch = chs[d - 1] if d > 0 else base_channels
             decoders.append(
-                nn.Sequential(
-                    nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1),
-                    nn.GroupNorm(min(8, out_ch), out_ch),
-                    nn.SiLU(),
-                    nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1),
-                    nn.GroupNorm(min(8, out_ch), out_ch),
-                    nn.SiLU(),
-                )
+                gn_double_conv(in_ch, out_ch)
             )
         self.decoders = nn.ModuleList(decoders)
         self.out_conv = nn.Conv2d(base_channels, out_channels, kernel_size=1)

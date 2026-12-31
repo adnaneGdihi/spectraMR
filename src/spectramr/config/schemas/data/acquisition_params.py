@@ -9,7 +9,21 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 _ReferenceTissue = Literal["gm", "wm", "csf", "fat", "lesion_t1", "lesion_t2"]
 
 
-_ScanField = Literal["TE", "TR", "TI", "FA", "B0", "contrast_type", "b_value", "bvec"]
+_ScanField = Literal[
+    "TE",
+    "TR",
+    "TI",
+    "FA",
+    "B0",
+    "contrast_type",
+    "b_value",
+    "bvec",
+    "PLD",  # post-label delay of pCASL, or TI of PASL, of each image: ms
+    "LD",  # label duration of pCASL, or bolus duration TI1 of PASL: ms
+    "asl_label",  # 1 per control (or difference) image, -1 per label image
+    "offset_ppm",  # saturation offset of each image from water: ppm
+    "mt_state",  # 1 per image acquired with the MT pulse, 0 without
+]
 
 
 def _default_reference_tissues() -> list[_ReferenceTissue]:

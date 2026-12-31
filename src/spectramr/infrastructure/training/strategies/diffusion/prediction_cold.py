@@ -7,6 +7,10 @@ from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.training.strategies.diffusion.metric_merge import (
     as_validation_prediction,
 )
+from spectramr.infrastructure.training.strategies.guide_gain_seam import (
+    guide_declared,
+    placebo_reference,
+)
 from spectramr.infrastructure.training.strategies.input_noise_gain_seam import (
     gain_declared,
     pre_dc_proposal,
@@ -164,32 +168,43 @@ def cold_arm(self, ctx):
                 model_input, timestep, self._is_latent_diffusion(), gen_kwargs
             )
 
-    if with_second_repetition and gain_declared(self.validation_metrics_computer):
+    def _proposal(model_in: torch.Tensor, kwargs_in: dict) -> torch.Tensor:
+        out = forward_in_chunks(
+            lambda x, t, kw: pre_dc_proposal(
+                self._forward_through_model(
+                    x,
+                    timesteps=t,
+                    is_latent_diffusion=False,
+                    gen_kwargs={**kw, "return_pre_dc": True},
+                )
+            ),
+            model_in,
+            timestep,
+            kwargs_in,
+            val_chunk_size,
+        )
+        return as_validation_prediction(out, target_batch)
+
+    wants_gain = with_second_repetition and gain_declared(self.validation_metrics_computer)
+    wants_guide = with_second_repetition and guide_declared(self.validation_metrics_computer)
+    first = _proposal(model_input, gen_kwargs) if wants_gain or wants_guide else None
+    if wants_gain:
         # The network's pre-DC proposal at this rung on both repetitions, with the
         # same mask, maps and conditioning; the scored forward above is untouched.
         second = second_measurement(batch_data, input_batch, mask, _process)
         second_in = second if smaps is None else _with_maps(second)
-
-        def _proposal(model_in: torch.Tensor, kwargs_in: dict) -> torch.Tensor:
-            out = forward_in_chunks(
-                lambda x, t, kw: pre_dc_proposal(
-                    self._forward_through_model(
-                        x,
-                        timesteps=t,
-                        is_latent_diffusion=False,
-                        gen_kwargs={**kw, "return_pre_dc": True},
-                    )
-                ),
-                model_in,
-                timestep,
-                kwargs_in,
-                val_chunk_size,
-            )
-            return as_validation_prediction(out, target_batch)
-
         self._rung_gain_proposals = (
-            _proposal(model_input, gen_kwargs),
+            first,
             _proposal(second_in, {**gen_kwargs, "kspace_measured": second}),
+        )
+    if wants_guide:
+        # The same input under the guide and under another slice's guide.
+        placebo = placebo_reference(gen_kwargs.get("reference"))
+        self._rung_guide_proposals = (
+            first,
+            torch.full_like(first, torch.nan)
+            if placebo is None
+            else _proposal(model_input, {**gen_kwargs, "reference": placebo}),
         )
     ctx.gen = gen
     ctx.hr_fakes = hr_fakes

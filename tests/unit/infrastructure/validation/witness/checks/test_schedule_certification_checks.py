@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import pytest
 import torch
+import yaml
 
+from spectramr.config.settings import TrainingSettings
+from spectramr.infrastructure.validation.strict_audit import audit_report
 from spectramr.infrastructure.validation.witness.checks.schedule_certification_checks import (
     build_process_from_config,
     schedule_line_allocation,
@@ -28,6 +31,7 @@ from spectramr.infrastructure.validation.witness.registry import (
     get_witness_registry,
 )
 from spectramr.infrastructure.validation.witness.subject import WitnessSubject
+from tests.utils.minimal_settings import _FIXTURE_DIR
 
 _WITNESS_NAMES = (
     "schedule.nesting_leakfree",
@@ -194,12 +198,14 @@ class TestStepToReachCapWitness:
         assert "not evaluable" in verdict.message
 
     def test_declared_block_does_not_perturb_the_built_process(self):
-        """extra: ignore — the certification block must be invisible to the schema."""
+        """The certification block is judged by the witnesses, never handed to the process."""
         process = build_process_from_config(
             _certified_doc([{"t": 1, "delta_hat": 1.0, "tau_hat": 4.0}])
         )
         assert process is not None
         assert process.num_timesteps == 28
+        # One memo key: the resolved process kwargs are the same with and without the block.
+        assert process is build_process_from_config(_exp11_doc(enforce_nested=True))
 
     def test_compliant_levels_are_green(self):
         verdict = schedule_step_to_reach_cap(
@@ -269,6 +275,36 @@ class TestTangentialDefectMarginWitness:
         )
         assert verdict.passed
         assert "does not apply" in verdict.message
+
+
+class TestCertificationReachesTheAuditFromYaml:
+    """A YAML's block survives ``TrainingSettings`` and the audit subject's dump."""
+
+    def _findings(self, tmp_path, level):
+        """The failed schedule checks of the report ``spectramr audit`` and ``train`` read."""
+        doc = yaml.safe_load((_FIXTURE_DIR / "reconstruction.yaml").read_text())
+        doc["model"] = {"model_type": "kspace_cold_diffusion", "in_channels": 2, "out_channels": 2}
+        doc["undersampling"] = _certified_doc([level])["undersampling"]
+        path = tmp_path / "arm.yaml"
+        path.write_text(yaml.safe_dump(doc))
+        report = audit_report(str(path), TrainingSettings.from_yaml(path))
+        return {
+            r.check_name: r.message
+            for r in report.results
+            if r.check_name.startswith("schedule.") and not r.passed
+        }
+
+    def test_an_over_cap_level_is_reported(self, tmp_path):
+        # The dump carries theta_hat: None, which declares nothing, so the margin stays silent.
+        found = self._findings(tmp_path, {"t": 3, "delta_hat": 3.0, "tau_hat": 4.0})
+        assert "0.750" in found["schedule.step_to_reach_cap"]
+        assert "schedule.tangential_defect_margin" not in found
+
+    def test_a_violated_margin_is_reported(self, tmp_path):
+        level = {"t": 2, "delta_hat": 1.0, "tau_hat": 2.0, "theta_hat": 0.6}
+        found = self._findings(tmp_path, level)
+        assert "contract" in found["schedule.tangential_defect_margin"]
+        assert "schedule.step_to_reach_cap" not in found
 
 
 class TestSyntheticSpectralPrior:

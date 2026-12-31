@@ -190,45 +190,8 @@ def configure_cache_environment(cache_root: Path | None = None) -> dict[str, str
     return applied
 
 
-def resolve_device() -> str:
-    """Resolve device from environment variable or default.
-
-    Resolution order:
-    1. SPECTRAMR_DEVICE environment variable (explicit user override)
-    2. Default to "auto" — resolved by the accelerated-run contract in
-       :mod:`spectramr.core.compute_device`, which picks CUDA when present and
-       RAISES for a heavy pipeline when no accelerator exists. The old "cpu"
-       default was a silent downgrade dressed up as a "safe" fallback.
-    3. Validate device is one of: cuda, cpu, auto
-
-    Returns:
-        Device string: "cuda", "cpu", or "auto"
-
-    Raises:
-        ValueError: If device is invalid
-
-    Example:
-        >>> # Override: SPECTRAMR_DEVICE=cuda
-        >>> # Or default: cpu (requires explicit override to use GPU)
-        >>> device = resolve_device()
-        >>> print(device)  # "cpu" or "cuda" depending on env
-    """
-    device = os.environ.get("SPECTRAMR_DEVICE", "auto").lower()
-
-    valid_devices = {"cuda", "cpu", "auto"}
-    if device not in valid_devices:
-        raise ValueError(
-            f"Invalid device '{device}'. Must be one of: {valid_devices}. "
-            f"Set via SPECTRAMR_DEVICE environment variable."
-        )
-
-    logger.info(f"Device from SPECTRAMR_DEVICE or default: {device}")
-    return device
-
-
 __all__ = [
     "configure_cache_environment",
     "resolve_cache_root",
     "resolve_data_root",
-    "resolve_device",
 ]

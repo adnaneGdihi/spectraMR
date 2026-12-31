@@ -118,7 +118,6 @@ class PipelineExecutionService(IPipelineExecutionService):
         *,
         device_policy: DevicePolicy | None = None,
         memory_optimizer: Any | None = None,
-        profiling_service: Any | None = None,
     ):
         """Initialize the pipeline execution service."""
         self.logger = logging.getLogger(__name__)
@@ -129,7 +128,6 @@ class PipelineExecutionService(IPipelineExecutionService):
             if memory_optimizer is not None
             else self._initialize_memory_optimizer()
         )
-        self._profiling_service = profiling_service
 
     def _initialize_memory_optimizer(self) -> Any:
         """Initialize memory optimization component."""

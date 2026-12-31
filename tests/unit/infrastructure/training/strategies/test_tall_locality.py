@@ -13,7 +13,6 @@ from spectramr.infrastructure.training.strategies.reconstruction import (
 )
 from spectramr.infrastructure.training.strategies.tall_locality import (
     TALL_LOCALITY_LOSS_KEY,
-    add_tall_locality,
     arm_tall_locality,
     tall_locality_term,
 )
@@ -82,22 +81,6 @@ def test_positive_weight_without_locality_method_raises() -> None:
         tall_locality_term(_NoLocalityGenerator(), 0.01)
 
 
-def test_add_tall_locality_none_leaves_dict_and_total_untouched() -> None:
-    losses: dict[str, torch.Tensor] = {}
-    total = torch.tensor(3.0, requires_grad=True)
-    assert add_tall_locality(total, losses, None) is total
-    assert losses == {}
-
-
-def test_add_tall_locality_folds_term_and_records_key() -> None:
-    losses: dict[str, torch.Tensor] = {}
-    total = torch.tensor(3.0, requires_grad=True)
-    loc = torch.tensor(0.25, requires_grad=True)
-    out = add_tall_locality(total, losses, loc)
-    assert torch.isclose(out.detach(), torch.tensor(3.25))
-    assert losses[TALL_LOCALITY_LOSS_KEY] is loc
-
-
 class _Computer:
     """Stands in for UnifiedReconstructionLossComputer: returns a fixed leaf total."""
 
@@ -112,6 +95,7 @@ def _wired_strategy(weight: float, gen: nn.Module, total: torch.Tensor):
     """Build the reconstruction strategy without __init__; stub only its seams."""
     s = object.__new__(ReconstructionTrainingStrategy)
     s.pinn_module = None
+    s.device = torch.device("cpu")
     s.env = SimpleNamespace(generator=gen, losses={})
     s.config = SimpleNamespace(
         training=SimpleNamespace(tall_sr=SimpleNamespace(lambda_locality=weight)),
@@ -164,9 +148,9 @@ def test_locality_and_auxiliary_terms_are_reported_and_sum_to_the_loss(tmp_path)
     with rec.step(0):
         base = gen.scale.pow(2)
         report_weighted_terms({"l1": (base, 1.0)})  # what the loss computer stacks
-        losses: dict = {}
-        total = add_tall_locality(base, losses, tall_locality_term(gen, 0.3))
-        total = fold_auxiliary_losses(gen, total, losses)
+        # The order the step's Prediction.auxiliary holds them: locality first.
+        terms = {TALL_LOCALITY_LOSS_KEY: tall_locality_term(gen, 0.3), **gen.auxiliary_losses()}
+        total = fold_auxiliary_losses(None, base, {}, terms)
         rec.after_closure(name="generator", model=gen, loss=total, scaler=None, global_step=0)
     pairs = [line.split(",")[2:4] for line in rec.path.read_text().splitlines()[1:]]
     assert pairs == [["l1", TALL_LOCALITY_LOSS_KEY], ["l1", "loss_aux"], [TALL_LOCALITY_LOSS_KEY, "loss_aux"]]

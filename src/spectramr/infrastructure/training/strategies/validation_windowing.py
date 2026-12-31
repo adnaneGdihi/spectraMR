@@ -14,6 +14,7 @@ from typing import Any
 
 import torch
 
+from spectramr.config.schemas.joint_images_rule import joint_images_of
 from spectramr.data.plane_spec.patch_plan import declared_patch_size
 
 from .validation_chunking import forward_in_chunks, reconstruction_output
@@ -204,9 +205,15 @@ def validation_forward(
 
 
 def chunk_size_of(config: Any) -> int | None:
-    """``validation.loader.chunk_size``; None when the arm declares no validation block."""
+    """``validation.loader.chunk_size``; None when the arm declares no validation block.
+
+    A model that joins the images of a scan never sees part of one: its chunk is the next multiple.
+    """
     validation = getattr(config, "validation", None)
-    return None if validation is None else validation.loader.chunk_size
+    if validation is None:
+        return None
+    size, joint = validation.loader.chunk_size, joint_images_of(getattr(config, "model", None))
+    return size if joint is None else -(-size // joint) * joint
 
 
 def validation_tile_for(x: torch.Tensor, config: Any) -> tuple[int, int] | None:

@@ -10,22 +10,18 @@ built.
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from typing import Any
 
 from torch.utils.data import Dataset
 
+from spectramr.data.plane_spec.header_layouts import first_per_layout, header_layouts
 from spectramr.data.plane_spec.patch_plan import record_hwd
-from spectramr.data.readers.parallel_headers import map_headers
-from spectramr.data.reference_volume import is_nifti_path
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "KeptSubjects",
     "filter_patch_compatible_subjects",
-    "first_per_layout",
-    "header_layouts",
     "patch_fit",
     "record_fits",
     "require_a_subject_fits",
@@ -84,69 +80,6 @@ def _subject_fits(subject: Any, patch_3d: tuple) -> bool:
     )
 
 
-def _kspace_layout(record: dict) -> tuple[list[tuple], Any] | None:
-    from spectramr.data.m4raw.reads import _read_kspace_shape
-
-    shape = _read_kspace_shape(record["primary_path"])
-    if shape is None or len(shape) < 3:
-        return None
-    depth = shape[0] if record.get("slice_index") is None else 1
-    extents = [(shape[-2], shape[-1], depth)]
-    return extents, (shape, depth)
-
-
-def _nifti_layout(record: dict) -> tuple[list[tuple], Any] | None:
-    """On-disk ``(X, Y[, Z[, C]])`` is served as ``(C, X, Y, Z)``, never reoriented by the reader."""
-    from spectramr.data.affine_ops import axcodes
-    from spectramr.data.nifti_export import zooms_from_affine
-    from spectramr.data.readers.headers import nifti_header
-
-    extents, key = [], []
-    sliced = record.get("slice_index") is not None
-    for path in (record["primary_path"], record.get("target_path")):
-        if path is None:
-            continue
-        try:
-            header = nifti_header(Path(path))[0]
-            # A transform may reorient or resample, so its output depends on the affine too.
-            zooms = tuple(round(z, 5) for z in zooms_from_affine(header.affine))
-            codes = axcodes(header.affine)
-        except (OSError, ValueError, RuntimeError):
-            return None  # the load that follows raises the file's own error
-        if not 2 + sliced <= len(header.shape) <= 4:
-            return None
-        x, y, z = (*header.shape, 1)[:3]
-        extents.append((x, y, 1 if sliced else z))
-        key.append((header.shape, sliced, codes, zooms))
-    return extents, tuple(key)
-
-
-def _header_layout(record: Any) -> tuple[list[tuple], Any] | None:
-    """``(extents, key)`` from the headers of ``record``'s files: the ``(H, W, D)`` of each image
-    it can serve, and what the transform's output extent depends on. None when they do not tell."""
-    if not isinstance(record, dict) or record.get("primary_path") is None:
-        return None
-    nifti = is_nifti_path(record["primary_path"])
-    return _nifti_layout(record) if nifti else _kspace_layout(record)
-
-
-def header_layouts(dataset: Any) -> list[tuple[list[tuple], Any] | None] | None:
-    """Per item, its :func:`_header_layout`; None without a one-to-one index."""
-    index = getattr(dataset, "index", None)
-    if not isinstance(index, list) or len(index) != len(dataset):
-        return None
-    return map_headers(_header_layout, index)
-
-
-def first_per_layout(keys: list[Any]) -> dict[Any, int]:
-    """The first item of each distinct layout key; an item whose key is None is left out."""
-    first: dict[Any, int] = {}
-    for i, key in enumerate(keys):
-        if key is not None:
-            first.setdefault(key, i)
-    return first
-
-
 def _fits_by_header(dataset: Any, patch_3d: tuple) -> dict[int, bool]:
     """Whether each item fits, for the items their file headers settle.
 
@@ -185,7 +118,9 @@ class KeptSubjects(Dataset):
         return [shells[i] for i in self.kept]
 
 
-def filter_patch_compatible_subjects(dataset, patch_size: tuple, subjects_dataset: Any = None):
+def filter_patch_compatible_subjects(
+    dataset, patch_size: tuple, subjects_dataset: Any = None, probe: Any = None
+):
     """Drop subjects whose spatial extent is smaller than ``patch_size``.
 
     A volume with fewer slices than ``patch_size[2]`` made ``UniformSampler`` yield an empty
@@ -195,10 +130,11 @@ def filter_patch_compatible_subjects(dataset, patch_size: tuple, subjects_datase
     place, loading no voxels: probing a lazy dataset materialises the corpus (1024 M4Raw volumes
     x 38 MB, the F-OOM of 2026-06-08). Index records are the raw-file shape (``[S, C, H, W]``);
     H/W are the trailing axes and the slice axis the leading one, which only constrains 3-D
-    patches. Without that metadata (manifest v1 records none) the HDF5 or NIfTI file headers
+    patches. Without that metadata (manifest v1 records none) the HDF5, NIfTI or DICOM headers
     are read, and only a subject they do not settle is loaded. When one is dropped the others are
     served through :class:`KeptSubjects`; a dataset without a length is listed into ``subjects_dataset``
-    (default: the plane's ``SubjectsDataset``), its transform already applied.
+    (default: the plane's ``SubjectsDataset``), its transform already applied. ``probe`` is a view of
+    ``dataset`` with items of the same extents, loaded in its place when it is cheaper.
     """
     # Torchio stores (C, H, W, D) even for 2-D patches, so a 2-element patch gets depth 1.
     patch_size_3d = tuple(patch_size) + (1,) * (3 - len(patch_size))
@@ -228,10 +164,10 @@ def filter_patch_compatible_subjects(dataset, patch_size: tuple, subjects_datase
         keep = [s for s in subjects if _subject_fits(s, patch_size_3d)]
         dropped = len(subjects) - len(keep)
     else:
-        settled = _fits_by_header(dataset, patch_size_3d)
+        seen = dataset if probe is None else probe
+        settled = _fits_by_header(seen, patch_size_3d)
         fits = [
-            settled[i] if i in settled else _subject_fits(dataset[i], patch_size_3d)
-            for i in range(n)
+            settled[i] if i in settled else _subject_fits(seen[i], patch_size_3d) for i in range(n)
         ]
         dropped = fits.count(False)
     if dropped:

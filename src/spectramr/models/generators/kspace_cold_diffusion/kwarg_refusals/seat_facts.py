@@ -30,6 +30,7 @@ from spectramr.models.generators.kspace_cold_diffusion.constants import (
     _GEOMETRY_EXEMPT_BACKBONES,
     _IMAGE_DOMAIN_DC_BACKBONES,
     _OWN_INPUT_RESIDUAL_KNOB,
+    VALID_NETWORK_LOG_SCALES,
     VALID_OUTPUT_RESIDUALS,
 )
 
@@ -122,6 +123,27 @@ def _network_seat_defects(kw: Mapping[str, Any]) -> list[str]:
     except SeatRefusedError as exc:
         return list(exc.defects)
     return []
+
+
+def _network_log_scale_defects(kw: Mapping[str, Any]) -> list[str]:
+    """Why ``network_log_scale`` cannot apply to ``kw``, as messages."""
+    scale = kw.get("network_log_scale", "unmatched")
+    if scale not in VALID_NETWORK_LOG_SCALES:
+        return [f"network_log_scale={scale!r} is unknown. Valid: {list(VALID_NETWORK_LOG_SCALES)}."]
+    if scale == "unmatched":
+        return []
+    defects = []
+    if kw.get("network_log_compress", False) is not True:
+        defects.append(
+            "network_log_scale='matched' scales the network's log1p seat, which "
+            "network_log_compress: true opens; without it nothing reads the knob."
+        )
+    if str(kw.get("kspace_feature_norm", "none")).lower() != "rms":
+        defects.append(
+            "network_log_scale='matched' restores the input scale that kspace_feature_norm: rms "
+            "divides out; without that norm the scale would be applied twice."
+        )
+    return defects
 
 
 def built_geometry_planes(kw: Mapping[str, Any]) -> tuple[str, ...] | None:

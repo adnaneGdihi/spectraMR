@@ -112,13 +112,6 @@ def test_ema_select_is_registered_and_reachable_from_a_cold_import_of_the_packag
     assert out.stdout.split() == ["True"]
 
 
-def test_the_other_prototypes_stay_unregistered_and_unimported_by_the_package():
-    code = (
-        "import spectramr.infrastructure.checkpoint_ops as p, sys;"
-        "print(any('_prototypes' in m for m in sys.modules))"
-    )
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
-    assert out.stdout.split() == ["False"]
 
 
 def test_an_operation_may_declare_the_loaders_its_block_needs():

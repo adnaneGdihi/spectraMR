@@ -12,11 +12,12 @@ from spectramr.infrastructure.training.strategies.diffusion import (
     x_diffusion_conditioning,
     x_diffusion_objective,
 )
+from spectramr.infrastructure.training.strategies.diffusion.x_diffusion_step import XDiffusionStep
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedDiffusionLossComputer
 
 
-class XDiffusionTrainingStrategy(BaseTrainingStrategy):
+class XDiffusionTrainingStrategy(XDiffusionStep, BaseTrainingStrategy):
     """X-Diffusion training strategy for cross-modal multi-contrast synthesis.
 
     Extends vanilla diffusion to handle multi-modal cross-contrast generation.
@@ -247,5 +248,3 @@ class XDiffusionTrainingStrategy(BaseTrainingStrategy):
     _resolve_condition_forward_kwarg = x_diffusion_conditioning._resolve_condition_forward_kwarg
 
     _cosine_alpha_bar = staticmethod(x_diffusion_objective._cosine_alpha_bar)
-
-    _compute_losses_impl = x_diffusion_objective._compute_losses_impl

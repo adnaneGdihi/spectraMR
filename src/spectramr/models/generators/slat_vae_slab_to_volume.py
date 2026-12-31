@@ -39,7 +39,6 @@ The repository already carries a TRELLIS port for 3D-SHAPE generation:
   is the dense-cubic-voxel diffusion model used as the stage-2 LDM in
   TRELLIS — refines the SLAT in latent space.
 * :mod:`spectramr.models.representations.slat.interfaces` defines the
-  :class:`ISLATEcoder`/:class:`ISLATDecoder` Protocols and
   :class:`SLATConfig`; :mod:`spectramr.models.representations.slat.renderers`
   exposes :class:`VolumeRenderer` which consumes ``[B, C, H, W, D]``
   outputs.
@@ -96,7 +95,6 @@ References
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -105,52 +103,6 @@ import torch.nn.functional as F
 
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
-from spectramr.models.representations.slat.interfaces import SLATConfig
-
-
-@dataclass
-class SLATVAESlabToVolumeConfig:
-    """Configuration for the SLAT slab→volume VAE.
-
-    Mirrors the knobs accepted by
-    :class:`SLATVAESlabToVolumeGenerator.__init__`. The repo-wide
-    :class:`spectramr.models.representations.slat.interfaces.SLATConfig` is
-    aimed at sparse-shape SLAT (resolution + num_points + feature
-    channels for Gaussian/mesh decoders); this dataclass adds the
-    MRI-volumetric knobs (``d_in``, ``d_out``, ``coarse_stride``,
-    ``occupancy_threshold``) that don't exist on the shape-domain
-    config. Use :meth:`to_slat_config` if a downstream component (e.g.
-    a renderer) expects the upstream type.
-    """
-
-    in_channels: int = 1
-    out_channels: int = 1
-    d_in: int = 1
-    d_out: int = 64
-    base_channels: int = 64
-    latent_channels: int = 8
-    coarse_stride: int = 4
-    num_blocks: int = 3
-    occupancy_threshold: float = 0.05
-    occupancy_lambda: float = 1.0
-    sparsity_lambda: float = 0.001
-
-    def to_slat_config(self) -> SLATConfig:
-        """Adapt to the shape-domain :class:`SLATConfig` for downstream
-        components (e.g. :class:`VolumeRenderer`) that expect that type.
-        Coarse-grid spatial resolution is inferred from
-        ``coarse_stride`` and the assumed input HxW; depth is
-        ``d_out``.
-        """
-        return SLATConfig(
-            spatial_resolution=(
-                256 // self.coarse_stride,
-                256 // self.coarse_stride,
-                self.d_out,
-            ),
-            feature_channels=self.latent_channels,
-            sparse_structure=True,
-        )
 
 
 def _conv_norm_act(

@@ -33,7 +33,7 @@ def _pipeline_calls(module) -> list[ast.Call]:
 
 def test_every_pipeline_call_forwards_validate_only_and_resume() -> None:
     main_calls = _pipeline_calls(main_mod)
-    assert len(main_calls) >= 2, "train_command and experiment_command each call the pipeline"
+    assert len(main_calls) == 1, "train, sanity_check and experiment share one call"
     distributed_calls = _pipeline_calls(distributed_mod)
     assert len(distributed_calls) == 1, "one launcher call per torchrun worker"
     for call in [*main_calls, *distributed_calls]:

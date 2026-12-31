@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from spectramr.cli.commands._shared import parse_slurm_overrides
 from spectramr.cli.inference_dispatch import (
     add_calibrate_residual_flag,
     add_inference_override_flag,
@@ -96,7 +97,7 @@ def campaign_infer(args: argparse.Namespace) -> int:
         if getattr(args, "calibrate_residual", False):
             if not args.force:
                 _skip_calibrated(plans)
-            _refuse_uncalibratable(plans, overrides, args.campaign_dir, base_dir, _slurm(args))
+            _refuse_uncalibratable(plans, overrides, args.campaign_dir, base_dir, parse_slurm_overrides(args))
         for p in plans:
             print(
                 f"{p.name}: "
@@ -106,7 +107,7 @@ def campaign_infer(args: argparse.Namespace) -> int:
                     else f"{p.rule} {p.checkpoint} | test split {p.test_manifest}"
                 )
             )
-        slurm_overrides = _slurm(args)
+        slurm_overrides = parse_slurm_overrides(args)
         failed = [p for p in plans if p.skip_reason and not p.already_done]
         # A request that cannot cover every arm is refused whole; --only is how a subset is asked for.
         if failed and not only:
@@ -208,20 +209,6 @@ def _refuse_uncalibratable(
             calibration_pass_settings(apply_overrides(regrade_settings(p.checkpoint)[0], overrides))
         except (OSError, ValueError) as exc:
             p.skip_reason = f"calibration refused: {exc}"
-
-
-def _slurm(args: argparse.Namespace) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for raw in args.slurm:
-        if "=" not in raw:
-            raise ValueError(f"invalid --slurm {raw!r}: expected key=value")
-        key, value = raw.split("=", 1)
-        out[key.strip()] = value.strip()
-    if args.time is not None:
-        if out.get("time", args.time) != args.time:
-            raise ValueError("conflicting --time and --slurm time=...")
-        out["time"] = args.time
-    return out
 
 
 def _check(args: argparse.Namespace, only: list[str]) -> int:

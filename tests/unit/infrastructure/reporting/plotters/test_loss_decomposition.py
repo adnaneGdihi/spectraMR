@@ -41,3 +41,36 @@ def test_loss_decomposition_none_without_components(tmp_path):
     df = _frame()
     df = df[df["metric"] == "loss"]  # total only, nothing to stack
     assert loss_decomposition.make(df, tmp_path / "d.pdf") is None
+
+
+def _capture(monkeypatch, module, name="save_figure"):
+    figs = []
+    real = getattr(module, name)
+    monkeypatch.setattr(module, name, lambda fig, *a, **k: (figs.append(fig), real(fig, *a, **k))[1])
+    return figs
+
+
+def _terms(**values):
+    return pd.DataFrame(
+        {"run_id": "r", "method": "m", "metric": m, "value": v, "split": "train", "step": s}
+        for m, v in values.items()
+        for s in range(5)
+    )
+
+
+def _legend(fig):
+    return [t.get_text() for t in fig.legends[0].get_texts()]
+
+
+def test_counters_and_totals_are_not_stacked(tmp_path, monkeypatch):
+    figs = _capture(monkeypatch, loss_decomposition)
+    df = _terms(loss=3.0, g_total_loss=3.0, l1_loss=2.0, ssim_loss=1.0, loss_nonfinite_substitutions=9.0)
+    loss_decomposition.make(df, tmp_path / "d.pdf", formats=("pdf",), dpi=72)
+    assert _legend(figs[0]) == ["l1 loss", "ssim loss", "logged total"]
+
+
+def test_a_negative_term_is_drawn_as_a_line(tmp_path, monkeypatch):
+    figs = _capture(monkeypatch, loss_decomposition)
+    df = _terms(l1_loss=2.0, adversarial_loss=-1.0)
+    loss_decomposition.make(df, tmp_path / "d.pdf", formats=("pdf",), dpi=72)
+    assert not figs[0].axes[0].collections and len(figs[0].axes[0].lines) == 3

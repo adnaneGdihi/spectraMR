@@ -31,6 +31,8 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple
 
+from spectramr.core.metrics.change_sensitivity import CHANGE_RULES
+from spectramr.core.metrics.guide_gain import POOLED_GUIDE_GAIN
 from spectramr.core.metrics.heldout_ring_judge import POOLED_DEVIATION, SLICES_KEY
 from spectramr.core.metrics.heldout_sampler_judge import SAMPLER_RULES
 from spectramr.core.metrics.heldout_selector import COMPOSITES
@@ -39,7 +41,7 @@ from spectramr.core.metrics.input_noise_gain import POOLED_GAIN
 logger = logging.getLogger(__name__)
 
 #: ``{metric name: pooled value is |ratio - 1|}`` for the ``num``/``den`` ratio metrics.
-POOLED: dict[str, bool] = {**POOLED_DEVIATION, **POOLED_GAIN}
+POOLED: dict[str, bool] = {**POOLED_DEVIATION, **POOLED_GAIN, **POOLED_GUIDE_GAIN}
 
 
 class PooledRule(NamedTuple):
@@ -69,7 +71,10 @@ POOLED_RULES: dict[str, PooledRule] = {
         for name, deviation in POOLED.items()
     },
     **{name: PooledRule(c, _mean_rule, composite=True) for name, c in COMPOSITES.items()},
-    **{name: PooledRule(parts, rule) for name, (parts, rule) in SAMPLER_RULES.items()},
+    **{
+        name: PooledRule(parts, rule)
+        for name, (parts, rule) in {**SAMPLER_RULES, **CHANGE_RULES}.items()
+    },
 }
 #: Longest first, so a name never matches as the prefix of a longer one.
 _NAMES: tuple[str, ...] = tuple(sorted(POOLED_RULES, key=len, reverse=True))

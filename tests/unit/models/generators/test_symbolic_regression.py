@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.models.factories.model_factory import ModelFactory
+from spectramr.models.construction.construct import construct_generator
 
 ARM_KWARGS = {
     "num_symbolic_terms": 5,
@@ -21,7 +21,7 @@ ARM_KWARGS = {
 def _build(**over):
     kw = {**ARM_KWARGS, "feature_dim": 4, "num_layers": 1, **over}
     # The model builder passes the arm's model_kwargs names as ``_declared_keys``.
-    return ModelFactory().create_generator(
+    return construct_generator(
         "symbolic_regression",
         in_channels=1,
         out_channels=1,

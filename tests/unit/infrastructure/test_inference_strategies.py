@@ -4,10 +4,30 @@
 class TestBaseInferenceStrategy:
     """Test base inference strategy."""
 
-    def test_base_strategy_exists(self):
-        """Test base inference strategy exists."""
-        # This file was likely removed or refactored. Checking specific known strategies instead.
-        pass
+    def test_every_family_is_served_through_the_base_infer(self):
+        """The interface predict calls: each paradigm's strategy inherits one ``infer``."""
+        from spectramr.infrastructure.inference.base_inference_strategy import (
+            BaseInferenceStrategy,
+        )
+        from spectramr.infrastructure.inference.diffusion_inference_strategy import (
+            DiffusionInferenceStrategy,
+        )
+        from spectramr.infrastructure.inference.gan_inference_strategy import GANInferenceStrategy
+        from spectramr.infrastructure.inference.reconstruction_inference_strategy import (
+            ReconstructionInferenceStrategy,
+        )
+        from spectramr.infrastructure.inference.ssl_inference_strategy import SSLInferenceStrategy
+        from spectramr.infrastructure.inference.vae_inference_strategy import VAEInferenceStrategy
+
+        for cls in (
+            ReconstructionInferenceStrategy,
+            DiffusionInferenceStrategy,
+            GANInferenceStrategy,
+            VAEInferenceStrategy,
+            SSLInferenceStrategy,
+        ):
+            assert issubclass(cls, BaseInferenceStrategy)
+            assert cls.infer is BaseInferenceStrategy.infer
 
 
 class TestReconstructionInference:
@@ -90,16 +110,6 @@ class TestMultiModalInference:
         )
 
         assert hasattr(MultiModalConditioning, "__init__")
-
-
-class TestProcessingStrategies:
-    """Test processing strategies."""
-
-    def test_processing_exists(self):
-        """Test processing strategies exist."""
-        from spectramr.infrastructure.inference.processing_strategies import InferenceStrategy
-
-        assert hasattr(InferenceStrategy, "infer")
 
 
 class TestPerformanceOptimization:

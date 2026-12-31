@@ -39,7 +39,7 @@ from spectramr.data.io_strategies import read_tensor_native
 from spectramr.infrastructure.training.strategies.diffusion import (
     DiffusionTrainingStrategy,
 )
-from spectramr.models.losses.phase_stego_score import PhaseStegoScoreLoss
+from spectramr.models.losses.registry import create_loss
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +90,8 @@ class TwinLikelihoodDPSStrategy(DiffusionTrainingStrategy):
         # construction is cheap during config validation).
         self._marker_template_path = str(td.marker_template_path)
         self._marker_template: dict[torch.device, torch.Tensor] = {}
-        self._marker_score_loss = PhaseStegoScoreLoss(
-            sigma_M=self.sigma_M, basis=self.phase_stego_basis
+        self._marker_score_loss = create_loss(
+            "phase_stego_score", sigma_M=self.sigma_M, basis=self.phase_stego_basis
         )
         logger.info(
             "TwinLikelihoodDPSStrategy initialised: lambda_M=%.3f, "

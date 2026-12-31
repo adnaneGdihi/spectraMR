@@ -460,7 +460,7 @@ def _witness_arm_yaml(tmp_path: Path, optimization: dict | None = None) -> str:
             # log1p compression applies only inside k-space normalization (#2353).
             "processing": {"enable_kspace_normalization": True, "enable_log_scaling": True},
         },
-        "undersampling": {"enabled": True},
+        "undersampling": {},
         "physics": {"data_consistency": {"enabled": True, "method": "soft"}},
         "optimization": optimization or {},
         "logging": {},

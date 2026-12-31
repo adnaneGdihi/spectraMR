@@ -19,9 +19,8 @@ Example:
 from __future__ import annotations
 
 import logging
-from typing import Any, ClassVar, Protocol, runtime_checkable
+from typing import Any, ClassVar
 
-import torch
 import torch.nn as nn
 
 from spectramr.config.schemas.enums import Regime, Task
@@ -69,24 +68,6 @@ NON_SIGNAL_DOMAINS = frozenset({"physics", "bloch_synthesis"})
 REGISTRABLE_DOMAINS = frozenset(_LEGACY_DOMAIN_TO_LITERAL) | {AGNOSTIC_DOMAIN} | NON_SIGNAL_DOMAINS
 
 
-@runtime_checkable
-class ILoss(Protocol):
-    """Protocol that all losses should implement.
-    Mathematical Formulation:
-    .. math::
-
-        \\mathcal{L}_{ILoss} = \\text{abstract}"""
-
-    def forward(
-        self,
-        prediction: torch.Tensor,
-        target: torch.Tensor,
-        **kwargs: Any,
-    ) -> torch.Tensor:
-        """Compute the loss value."""
-        ...
-
-
 class LossRegistry:
     """Decorator-based registry for loss functions.
 
@@ -106,6 +87,8 @@ class LossRegistry:
 
     _instance: ClassVar[LossRegistry | None] = None
     _custom_losses: ClassVar[dict[str, type[nn.Module]]] = {}
+    #: Terms a strategy calls with its own arguments; a config loss list cannot name them.
+    _strategy_only: ClassVar[set[str]] = set()
     # Phase 3: Domain metadata for each registered loss
     _loss_domains: ClassVar[dict[str, dict[str, Any]]] = {}
     # Cached-cascade WS-X: explicit LossCapabilities contracts (opt-in). The
@@ -128,6 +111,7 @@ class LossRegistry:
         capabilities: LossCapabilities | None = None,
         workflows: frozenset[Regime] | None = None,
         tasks: frozenset[Task] | None = None,
+        strategy_only: bool = False,
     ) -> Any:
         """Decorator to register a custom loss class.
 
@@ -187,6 +171,8 @@ class LossRegistry:
                 )
 
             cls._custom_losses[name] = loss_cls
+            if strategy_only:
+                cls._strategy_only.add(name)
 
             # Phase 3: Store domain metadata if provided. Workflow tags
             # (imaging-regime × task) are stored here too, so a loss may be
@@ -246,6 +232,8 @@ class LossRegistry:
 
             try:
                 return loss_cls(**kwargs)
+            except ImportError:
+                raise  # callers report a missing optional dependency by type
             except Exception as e:
                 # Wrap instantiation errors for better context
                 raise RuntimeError(
@@ -282,6 +270,28 @@ class LossRegistry:
         ``perceptual``).
         """
         return cls.canonical_name(name) in cls._custom_losses
+
+    @classmethod
+    def is_strategy_only(cls, name: str) -> bool:
+        """Whether ``name`` is a strategy's own term, not selectable from a config."""
+        return cls.canonical_name(name) in cls._strategy_only
+
+    @classmethod
+    def is_selectable(cls, name: str) -> bool:
+        """Whether a config may list ``name``: registered, and not a strategy's own term."""
+        return cls.refusal_reason(name) is None
+
+    @classmethod
+    def refusal_reason(cls, name: str) -> str | None:
+        """Why a config may not list ``name``; ``None`` when it may."""
+        if not cls.is_registered(name):
+            return "not a registered loss"
+        return "a term only its strategy can call" if cls.is_strategy_only(name) else None
+
+    @classmethod
+    def list_selectable(cls) -> list[str]:
+        """The names a config may list."""
+        return sorted(set(cls._custom_losses) - cls._strategy_only)
 
     @classmethod
     def get_loss_class(cls, name: str) -> type[nn.Module] | None:
@@ -363,6 +373,7 @@ def register_loss(
     capabilities: LossCapabilities | None = None,
     workflows: frozenset[Regime] | None = None,
     tasks: frozenset[Task] | None = None,
+    strategy_only: bool = False,
 ) -> Any:
     """Decorator to register a loss.
 
@@ -389,6 +400,7 @@ def register_loss(
         capabilities=capabilities,
         workflows=workflows,
         tasks=tasks,
+        strategy_only=strategy_only,
     )
 
 
@@ -493,7 +505,6 @@ def is_registered(name: str) -> bool:
 
 __all__ = [
     "AGNOSTIC_DOMAIN",
-    "ILoss",
     "LossRegistry",
     "compatible_domains",
     "create_composite_loss",

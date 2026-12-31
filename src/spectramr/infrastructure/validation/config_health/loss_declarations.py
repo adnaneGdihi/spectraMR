@@ -216,14 +216,13 @@ class LossDeclarationHealthChecks:
         except Exception:
             return results  # registry access failed — caller will see another check
 
-        from spectramr.infrastructure.training.strategies.loss_folding import (
-            declared_inline_losses,
-        )
+        from spectramr.infrastructure.training.strategies.loss_folding import inline_losses_for
         from spectramr.models.losses.former_names import retired_loss_hint
+        from spectramr.models.losses.registry import LossRegistry
         from spectramr.models.losses.weights import canonical_loss_name
 
         strategy_cls = self._resolve_strategy_class(config)
-        inline = (declared_inline_losses(strategy_cls) if strategy_cls else None) or frozenset()
+        inline = (inline_losses_for(strategy_cls, config) if strategy_cls else None) or frozenset()
         for name, attr in all_names:
             # ``_loss_registry`` is lowercased and ``LossRegistry.create`` lower-cases its argument.
             if canonical_loss_name(name) in inline:
@@ -236,9 +235,9 @@ class LossDeclarationHealthChecks:
                     passed=False,
                     check_name="declared_losses_registered",
                     message=(
-                        f"losses.{attr} declares {name!r} but no loss is "
-                        "registered under that name. The loader will silently "
-                        f"drop it; the loss will never fire.{retired}"
+                        f"losses.{attr} declares {name!r}, which is "
+                        f"{LossRegistry.refusal_reason(name) or 'not a registered loss'}; "
+                        f"the builder refuses it.{retired}"
                     ),
                     severity="error",
                     category="declared_losses_registered",

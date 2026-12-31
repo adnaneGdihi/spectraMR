@@ -172,26 +172,3 @@ class VAEEncoder(nn.Module, IModel):
     def get_parameter_count(self) -> int:
         """Returns the total number of parameters in the encoder."""
         return sum(p.numel() for p in self.parameters())
-
-
-def create_vae_encoder(
-    in_channels: int = 1,
-    latent_dim: int = 128,
-    hidden_dims: tuple[int, ...] = (64, 128, 256, 512),
-) -> VAEEncoder:
-    """Factory function for creating VAE encoders.
-
-    Args:
-        in_channels: Number of input channels
-        latent_dim: Dimension of latent space
-        hidden_dims: Hidden dimensions for encoder layers
-
-    Returns:
-        Configured VAE encoder
-
-    """
-    return VAEEncoder(
-        in_channels=in_channels,
-        latent_dim=latent_dim,
-        hidden_dims=hidden_dims,
-    )

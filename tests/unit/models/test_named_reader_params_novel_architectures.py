@@ -55,7 +55,6 @@ READERS = {
     TemporalCoherence4DGenerator: {
         "feature_dim": 64,
         "num_3d_layers": 4,
-        "temporal_dim": 32,
         "frame_stack": 3,
     },
     XDiffusionLatentGenerator: {"features": None},

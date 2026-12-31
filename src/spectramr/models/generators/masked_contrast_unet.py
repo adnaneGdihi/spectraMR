@@ -10,28 +10,21 @@ passes straight through (normalised in, multiplied back out).
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.blocks.double_conv import gn_double_conv
 from spectramr.models.registry import register_model
+
+_ACT = partial(nn.LeakyReLU, 0.2)
 
 __all__ = ["MaskedContrastUNet"]
 
 _N = 3
-
-
-def _block(c_in: int, c_out: int) -> nn.Sequential:
-    return nn.Sequential(
-        nn.Conv2d(c_in, c_out, 3, padding=1),
-        nn.GroupNorm(min(8, c_out), c_out),
-        nn.LeakyReLU(0.2),
-        nn.Conv2d(c_out, c_out, 3, padding=1),
-        nn.GroupNorm(min(8, c_out), c_out),
-        nn.LeakyReLU(0.2),
-    )
 
 
 @register_model(name="masked_contrast_unet", training_mode="reconstruction", input_domain="image")
@@ -52,9 +45,9 @@ class MaskedContrastUNet(nn.Module):
         if in_channels != _N:
             raise ValueError(f"in_channels={in_channels}; the input is the 3-contrast triplet")
         c = base_channels
-        self.enc1, self.enc2, self.enc3 = _block(2 * _N, c), _block(c, 2 * c), _block(2 * c, 4 * c)
-        self.up2, self.dec2 = nn.ConvTranspose2d(4 * c, 2 * c, 2, stride=2), _block(4 * c, 2 * c)
-        self.up1, self.dec1 = nn.ConvTranspose2d(2 * c, c, 2, stride=2), _block(2 * c, c)
+        self.enc1, self.enc2, self.enc3 = gn_double_conv(2 * _N, c, _ACT), gn_double_conv(c, 2 * c, _ACT), gn_double_conv(2 * c, 4 * c, _ACT)
+        self.up2, self.dec2 = nn.ConvTranspose2d(4 * c, 2 * c, 2, stride=2), gn_double_conv(4 * c, 2 * c, _ACT)
+        self.up1, self.dec1 = nn.ConvTranspose2d(2 * c, c, 2, stride=2), gn_double_conv(2 * c, c, _ACT)
         self.head = nn.Conv2d(c, _N, 1)
 
     def render_triplet(

@@ -12,41 +12,9 @@ import torch
 from torch import nn
 
 
-def ensure_string_keys(data: dict[Any, Any]) -> dict[str, Any]:
-    """Ensure all dictionary keys are strings"""
-    return {str(k): v for k, v in data.items()}
-
-
 def safe_named_parameters(model: nn.Module) -> list[tuple]:
     """Get named parameters with guaranteed string names"""
     return [(str(name), param) for name, param in model.named_parameters()]
-
-
-def safe_gradient_dict(model: nn.Module) -> dict[str, torch.Tensor]:
-    """Create a safe gradient dictionary with string keys"""
-    grad_dict = {}
-
-    for name, param in model.named_parameters():
-        safe_name = str(name)
-        if param.grad is not None:
-            grad_dict[safe_name] = param.grad.clone()
-        else:
-            grad_dict[safe_name] = torch.zeros_like(param)
-
-    return grad_dict
-
-
-def safe_update_dict(
-    target_dict: dict[str, Any],
-    updates: dict[Any, Any],
-) -> dict[str, Any]:
-    """Safely update dictionary ensuring string keys"""
-    safe_updates = ensure_string_keys(updates)
-
-    result = target_dict.copy()
-    result.update(safe_updates)
-
-    return result
 
 
 class SafeGradientTracker:

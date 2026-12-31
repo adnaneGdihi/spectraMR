@@ -243,11 +243,11 @@ def _index(records: list[RenameRecord]) -> dict[str, RenameRecord]:
 #: below: 118 fold records, 17 drained, 101 still declared. **Run the gate over
 #: BOTH root sets before promoting** -- the default roots are `experiments/` plus
 #: the two reference templates, and a record drained there can still be declared
-#: under `tests/`, `src/spectramr/config/presets/` or `scripts/`, which the default
+#: under `tests/` or `scripts/`, which the default
 #: invocation never opens::
 #:
 #:     python scripts/ci/check_no_legacy_config_keys.py
-#:     python scripts/ci/check_no_legacy_config_keys.py tests src/spectramr/config/presets scripts
+#:     python scripts/ci/check_no_legacy_config_keys.py tests scripts
 #:
 #: (roots are POSITIONAL; `--roots` exits 2 on argparse, which reads as a gate
 #: failure in a repo whose convention is that warnings exit 2.) Those 17 were
@@ -313,7 +313,7 @@ def _index(records: list[RenameRecord]) -> dict[str, RenameRecord]:
 #:
 #: Test YAML fixtures ARE part of the corpus: 41 under `tests/` load at `1.0`
 #: (the audit corpus, `minimal_settings`, the operator-id smoke), so run the gate
-#: over `tests src/spectramr/config/presets scripts` as well as its default roots.
+#: over `tests scripts` as well as its default roots.
 #:
 #: So: measure the Python population before adding a name here. The countdown
 #: alone will tell you a record is free when it is not.
@@ -1634,8 +1634,7 @@ RENAMES: dict[str, RenameRecord] = _index(
         # materialised -- `Model(**cfg.model_dump())`, which marks every defaulted
         # key as author-set -- `build_loss_weight_table` saw two declarations of
         # one loss at two different defaults and raised. That is not theoretical:
-        # `presets/cli.py` and `pipeline_strategy.py` both round-trip a complete
-        # dump today.
+        # `pipeline_strategy.py` round-trips a complete dump today.
         #
         # `losses.physics` wins the election on every axis measured on 2026-08-23:
         # it holds the only readers (`physics_driven_strategy.py:362`,
@@ -1664,6 +1663,18 @@ RENAMES: dict[str, RenameRecord] = _index(
                 "schema default). The loss-weight table is the one owner: declare "
                 "`- {name: cut_patch_nce, weight: <w>}` on losses.image_losses. The 8 arms "
                 "that declared the field were migrated."
+            ),
+        ),
+        RenameRecord(
+            legacy="losses.registration",
+            canonical="losses.image_losses",
+            since="2026-12-17",
+            posture="raise",
+            reason=(
+                "The block weighed the two terms of b0_mapping where no list entry could reach them. "
+                "The loss-weight table is the one owner: declare "
+                "`- {name: local_cross_correlation_loss, weight: <w>}` for lambda_sim and "
+                "`- {name: smoothness_loss, weight: <w>}` for lambda_smooth on losses.image_losses."
             ),
         ),
         RenameRecord(
@@ -1893,6 +1904,14 @@ RENAMES: dict[str, RenameRecord] = _index(
             mount="data.split.few_shot",
             posture="raise",
             reason="Counts are `num_<thing>` (test_naming_convention).",
+        ),
+        RenameRecord(
+            legacy="data.scanner_twin.functional.hrf.undershoot_ratio",
+            canonical="data.scanner_twin.functional.hrf.undershoot_fraction",
+            since="2026-12-27",
+            mount="data.scanner_twin.functional.hrf",
+            posture="raise",
+            reason="Fractions in [0, 1] are `<thing>_fraction` (test_naming_convention).",
         ),
         RenameRecord(
             legacy="training.disentangled.use_fno_epg",

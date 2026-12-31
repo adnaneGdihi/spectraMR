@@ -26,6 +26,7 @@ from spectramr.infrastructure.training.strategies.concomitant_aware_recon_strate
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 
 
 def _make_strategy(field_strength: float = 0.064):
@@ -72,7 +73,7 @@ def test_concomitant_enabled_after_first_compute_losses(monkeypatch):
     s, _ = _make_strategy()
 
     # Stub the parent loss impl so we test only the configure/wrap behaviour.
-    def _parent(input_batch=None, target_batch=None, epoch=0, **kwargs):
+    def _parent(self, input_batch=None, target_batch=None, epoch=0, **kwargs):
         # Drive the wrapped generator so the corrected input reaches the forward.
         s.env.generator(input_batch)
         return {"g_total_loss": torch.tensor(0.0)}
@@ -80,7 +81,7 @@ def test_concomitant_enabled_after_first_compute_losses(monkeypatch):
     monkeypatch.setattr(
         ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        staticmethod(_parent),
+        shared_step_stub(_parent),
         raising=True,
     )
 
@@ -106,14 +107,14 @@ def test_corrected_input_reaches_forward(monkeypatch):
     network input) and the operator is configured exactly once."""
     s, captured = _make_strategy()
 
-    def _parent(input_batch=None, target_batch=None, epoch=0, **kwargs):
+    def _parent(self, input_batch=None, target_batch=None, epoch=0, **kwargs):
         s.env.generator(input_batch)
         return {"g_total_loss": torch.tensor(0.0)}
 
     monkeypatch.setattr(
         ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        staticmethod(_parent),
+        shared_step_stub(_parent),
         raising=True,
     )
 

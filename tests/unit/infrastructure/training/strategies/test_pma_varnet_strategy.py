@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import ast
 import inspect
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 
 from spectramr.infrastructure.training.strategies import pma_varnet_strategy
@@ -84,12 +86,13 @@ def test_validation_emits_the_val_psnr_the_pma_arms_select_on() -> None:
     target = torch.rand(2, 1, 16, 16) + 0.5
     pred = target + 0.01 * torch.randn_like(target)
 
-    def _losses(input_batch, target_batch, epoch):
+    def _losses(input_batch, target_batch, epoch, batch):
+        assert batch is not None  # the twin reads the acquired extent from it, as in training
         st._last_prediction = pred.to(torch.complex64)
         st._last_target = target.to(torch.complex64)
         return {"g_total_loss": torch.tensor(0.1)}
 
-    st._compute_losses_impl = _losses
+    st._compute_losses_impl = _losses  # ty: ignore[invalid-assignment]
     st._unpack_batch = lambda b: (b["input"], b["target"])
     st.snapshot_source = lambda phase: contextlib.nullcontext()
     st._capture_model_output = lambda **_: contextlib.nullcontext()
@@ -116,13 +119,14 @@ def test_validation_hands_the_loss_the_chained_target() -> None:
     raw = torch.rand(2, 1, 16, 16)
     seen = []
 
-    def _losses(input_batch, target_batch, epoch):
+    def _losses(input_batch, target_batch, epoch, batch):
+        assert batch is not None  # the twin reads the acquired extent from it, as in training
         seen.append(target_batch)
         st._last_prediction = target_batch.to(torch.complex64)
         st._last_target = target_batch.to(torch.complex64)
         return {"g_total_loss": torch.tensor(0.1)}
 
-    st._compute_losses_impl = _losses
+    st._compute_losses_impl = _losses  # ty: ignore[invalid-assignment]
     st._unpack_batch = lambda b: (b["input"], b["target"])
     st.snapshot_source = lambda phase: contextlib.nullcontext()
     st._capture_model_output = lambda **_: contextlib.nullcontext()
@@ -146,12 +150,13 @@ def test_validation_twin_draws_repeat_across_passes_and_leave_the_training_strea
     st.device = torch.device("cpu")
     target = torch.rand(2, 1, 8, 8) + 0.5
 
-    def _losses(input_batch, target_batch, epoch):
+    def _losses(input_batch, target_batch, epoch, batch):
+        assert batch is not None  # the twin reads the acquired extent from it, as in training
         noisy = (target_batch + torch.randn_like(target_batch)).to(torch.complex64)  # the twin's draw
         st._last_prediction, st._last_target = noisy, target_batch.to(torch.complex64)
         return {"g_total_loss": torch.tensor(0.1)}
 
-    st._compute_losses_impl = _losses
+    st._compute_losses_impl = _losses  # ty: ignore[invalid-assignment]
     st._unpack_batch = lambda b: (b["input"], b["target"])
     st.snapshot_source = lambda phase: contextlib.nullcontext()
     st._capture_model_output = lambda **_: contextlib.nullcontext()
@@ -166,3 +171,15 @@ def test_validation_twin_draws_repeat_across_passes_and_leave_the_training_strea
     torch.manual_seed(123)
     st.validation_step(batch, batch_idx=3)
     assert torch.equal(torch.rand(1), after_first)  # the caller's stream resumes where it was
+
+
+@pytest.mark.parametrize("arm", ["00_no_marker", "01_baseline", "02_b0_corruption", "03_full_m4raw"])
+def test_the_pma_arms_count_one_network_channel_per_coil_image(arm: str) -> None:
+    """The arms declared 8 real channels for 4 coil images, so the step-1 width guard raised."""
+    from spectramr.config.settings import TrainingSettings
+
+    root = Path(__file__).resolve().parents[5]
+    config = TrainingSettings.from_yaml(str(root / f"experiments/inprogress/pma/experiment_pma_{arm}.yaml"))
+    coils = config.data.coils.num_virtual_coils
+    assert (config.model.in_channels, config.model.out_channels) == (coils, coils)
+    assert ConcretePMAVarNetStrategy.target_width_guard_deferral(config) is not None

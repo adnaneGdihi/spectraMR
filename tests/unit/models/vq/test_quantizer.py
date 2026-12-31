@@ -266,3 +266,28 @@ def test_the_generator_uses_the_one_quantiser_and_its_commitment_weight() -> Non
     (grad,) = torch.autograd.grad(loss, z)
     code = gen.quantizer.quantize_indices(gen.quantizer(z)[2]).view(2, 3, 3, 4).permute(0, 3, 1, 2)
     torch.testing.assert_close(grad, 0.25 * 2 * (z - code).detach() / z.numel())
+
+
+def test_first_update_keeps_the_unused_codes_in_place() -> None:
+    """A code that no latent selected must not move when the EMA averages are applied."""
+    torch.manual_seed(0)
+    q = VectorQuantizer(num_embeddings=64, embedding_dim=4).train()
+    before = q.embeddings.clone()
+
+    _z_q, _loss, idx = q(torch.randn(8, 4, 2, 2) * 0.01)
+
+    unused = torch.ones(64, dtype=torch.bool)
+    unused[idx.unique()] = False
+    assert unused.any()
+    torch.testing.assert_close(q.embeddings[unused], before[unused], rtol=1e-2, atol=1e-4)
+
+
+def test_the_generator_returns_its_commitment_loss() -> None:
+    """The VQ-VAE strategy reads ``vq_loss`` from the output; a bare tensor drops the term."""
+    from spectramr.models.generators.vqvae_generator import VQVAEGenerator
+
+    gen = VQVAEGenerator(latent_dim=4, num_embeddings=8, hidden_dims=(4, 4))
+    out = gen(torch.rand(2, 1, 8, 8))
+    assert out["reconstruction"].shape == (2, 1, 8, 8)
+    out["vq_loss"].backward()
+    assert gen.encoder[0].weight.grad.abs().sum() > 0  # ty: ignore[missing-union-attribute, not-callable]

@@ -87,6 +87,23 @@ def validate_collation_consistency(data: "DataConfigSchema") -> None:
         )
 
 
+def validate_val_whole_volume(data: "DataConfigSchema") -> None:
+    """``sampling.val_whole_volume`` is read only by the NIfTI route that cuts slice windows.
+
+    Raises:
+        ValueError: It is set where nothing reads it.
+    """
+    served = ("nifti", "nifti_paired", "dicom")
+    if data.sampling.val_whole_volume and not (
+        data.sampling.enable_slice_2d and data.dataset_type in served
+    ):
+        raise ValueError(
+            "data.sampling.val_whole_volume needs enable_slice_2d true and a dataset_type "
+            f"of {served}; got enable_slice_2d={data.sampling.enable_slice_2d}, "
+            f"dataset_type={data.dataset_type!r}."
+        )
+
+
 def validate_contrast_aware_requirements(data: "DataConfigSchema") -> None:
     """Validate that ``contrast_aware_paired`` has required contrast configs.
 

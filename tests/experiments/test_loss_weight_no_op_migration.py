@@ -33,6 +33,7 @@ re-introduced a default table.
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 from pathlib import Path
@@ -122,6 +123,14 @@ SUPERSEDED: dict[str, str] = {
         "0a0b7ad74f -- the frozen rectified_flow 1.0 was a declared term the old strategy "
         "never supervised. The arm now trains FlowMatchingStrategy, which regresses the "
         "velocity inline and declares an empty loss list."
+    ),
+    "experiments/inprogress/diffusion/experiment_60_divergence_free_4d_flow.yaml": (
+        "b2929e582a -- FlowMatchingStrategy computes its velocity MSE itself, so the arm "
+        "declares an empty loss list."
+    ),
+    "experiments/inprogress/diffusion/experiment_73_laplace_diffusion.yaml": (
+        "b2929e582a -- the arm now declares the l1 loss that its hypothesis pairs with "
+        "Laplace noise, in place of the frozen l2."
     ),
     "experiments/inprogress/diffusion/experiment_87_latent_flow_matching.yaml": (
         "180c819a0a -- the frozen l2 1.0 belonged to DiffusionTrainingStrategy. The arm now "
@@ -742,6 +751,42 @@ def test_no_arm_is_migrated_to_an_empty_objective() -> None:
     )
 
 
+def _computer_folds(step_computer) -> bool:
+    """True when the hook builds the image fold, or a subclass whose ``compute`` extends it."""
+    from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+        FoldedImageLosses,
+    )
+
+    names = step_computer.__code__.co_names
+    if {"InlineObjectiveMixin", "_step_computer"} <= set(names):  # narrows the default fold
+        return True
+    named = (step_computer.__globals__.get(n) for n in names)
+    folds = [c for c in named if inspect.isclass(c) and issubclass(c, FoldedImageLosses)]
+    return any(
+        c.compute is FoldedImageLosses.compute or "super().compute(" in inspect.getsource(c.compute)
+        for c in folds
+    )
+
+
+def test_a_computer_folds_only_when_it_reaches_the_image_fold() -> None:
+    from spectramr.infrastructure.training.strategies import (
+        cut_strategy,
+        cycle_bloch_strategy,
+        domain_adaptation,
+    )
+    from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+        InlineObjectiveMixin,
+    )
+    from spectramr.infrastructure.training.strategies.target_role_fold import target_role_computer
+
+    assert _computer_folds(InlineObjectiveMixin._step_computer)
+    assert _computer_folds(target_role_computer)
+    assert _computer_folds(cycle_bloch_strategy.CycleBlochStrategy._step_computer)
+    assert not _computer_folds(cut_strategy.CUTTrainingStrategy._step_computer)
+    da = domain_adaptation.DomainAdaptationTrainingStrategy
+    assert not _computer_folds(da._step_computer)
+
+
 def test_folding_strategy_set_matches_the_source() -> None:
     """``FOLDING_STRATEGIES`` must track the strategies that actually fold. Anti-drift.
 
@@ -755,6 +800,12 @@ def test_folding_strategy_set_matches_the_source() -> None:
     import inspect
     import textwrap
 
+    from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+        InlineObjectiveMixin,
+    )
+    from spectramr.infrastructure.training.strategies.loss_folding import (
+        declared_folds_image_losses,
+    )
     from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
 
     fold_names = {"_apply_builder_image_losses", "fold_builder_image_losses"}
@@ -815,7 +866,11 @@ def test_folding_strategy_set_matches_the_source() -> None:
             cls = getattr(importlib.import_module(module), cls_name)
         except Exception:  # pragma: no cover - an unimportable strategy is another bug
             continue
-        if any(calls_fold(k) for k in cls.__mro__):  # an inherited fold still folds
+        if issubclass(cls, InlineObjectiveMixin):  # its declaration drives the fold
+            folds = declared_folds_image_losses(cls) and _computer_folds(cls._step_computer)
+        else:
+            folds = any(calls_fold(k) for k in cls.__mro__)  # an inherited fold still folds
+        if folds:
             derived.add(key)
 
     assert derived == set(FOLDING_STRATEGIES), (

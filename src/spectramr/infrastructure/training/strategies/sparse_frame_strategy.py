@@ -19,8 +19,7 @@ resolved values + initial coherence are stamped into provenance.
 
 The coherence term is the registered ``frame_coherence`` loss (a parameter
 penalty, wired here via ``frame=`` so it is never inert, #16); tightness is the
-model's own ``parseval_penalty()``. The penalty is added to the canonical
-grad-carrying ``g_total_loss`` key (the key the loop reads for backward).
+model's own ``parseval_penalty()``. Both are terms of the step engine, logged unweighted.
 """
 
 from __future__ import annotations
@@ -30,10 +29,13 @@ from typing import Any, ClassVar
 
 import torch
 
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.losses.entry_kwargs import resolve_entry_kwargs
 from spectramr.models.losses.registry import create_loss
 from spectramr.models.losses.weights import listed_entry_kwargs
 
+from .engine import LossTerm
+from .engine.terms import Term
 from .reconstruction import ReconstructionTrainingStrategy
 
 
@@ -89,45 +91,32 @@ class SparseFrameStrategy(ReconstructionTrainingStrategy):
                 f"initial mutual_coherence={mu:.4g}"
             )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        losses = super()._compute_losses_impl(
-            input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
-        )
-        gen = getattr(self.env, "generator", None)
-        total = losses.get("g_total_loss") if isinstance(losses, dict) else None
-        if gen is None or not (isinstance(total, torch.Tensor) and total.requires_grad):
-            return losses
-
-        extra: torch.Tensor | None = None
-        lam_c = getattr(self, "_lambda_coherence", 0.0)
-        lam_p = getattr(self, "_lambda_parseval", 0.0)
-        if lam_c > 0.0:
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """The two frame penalties, on a step that trains: they read parameters, not the batch."""
+        step, terms = super()._plan_step(step)
+        if not torch.is_grad_enabled():
+            return step, terms
+        gen: Any = self.env.generator
+        own: list[LossTerm] = []
+        if (lam_c := self._lambda_coherence) > 0.0:
             if not hasattr(gen, "atoms"):
                 raise ValueError(
                     f"lambda_coherence={lam_c} > 0 but generator {type(gen).__name__} exposes "
                     "no atoms(); the coherence penalty has nothing to act on."
                 )
-            coh = self._coherence_loss(frame=gen)
-            losses["frame_coherence"] = coh.detach()
-            extra = lam_c * coh if extra is None else extra + lam_c * coh
-        if lam_p > 0.0:
+            own.append(
+                Term("frame_coherence", lambda _: self._coherence_loss(frame=gen), lam_c)
+            )
+        if (lam_p := self._lambda_parseval) > 0.0:
             if not hasattr(gen, "parseval_penalty"):
                 raise ValueError(
                     f"lambda_parseval={lam_p} > 0 but generator {type(gen).__name__} exposes "
                     "no parseval_penalty(); the tightness penalty has nothing to act on."
                 )
-            par = gen.parseval_penalty()
-            losses["frame_parseval"] = par.detach()
-            extra = lam_p * par if extra is None else extra + lam_p * par
-        if extra is not None:
-            losses["g_total_loss"] = total + extra
-        return losses
+            own.append(Term("frame_parseval", lambda _: gen.parseval_penalty(), lam_p))
+        return step, (*terms, *own)
 
     def _validation_witnesses(
         self, input_batch: Any, target_batch: Any, batch_context: Any

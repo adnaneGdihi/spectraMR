@@ -8,9 +8,9 @@ import pytest
 
 from spectramr.config.schemas.data.processing import DataProcessingConfigSchema
 from spectramr.data.chain.normalization_plan import CHAIN_FIELD_OF_KNOB
+from spectramr.infrastructure.solver_seats.masks import SAMPLINGS
 from spectramr.infrastructure.training.utils import domain_inference
 from spectramr.infrastructure.validation.witness.checks import classical_recon_checks as crc
-from spectramr.infrastructure.validation.witness.checks.classical_recon_masks import SAMPLINGS
 
 META = {
     "name": "cg_sense",
@@ -55,7 +55,11 @@ def _settings(
     )
     return SimpleNamespace(
         model=SimpleNamespace(
-            model_type="classical_recon", in_channels=8, out_channels=2, spatial_dims=2
+            model_type="classical_recon",
+            in_channels=8,
+            out_channels=2,
+            spatial_dims=2,
+            model_kwargs={},
         ),
         physics=SimpleNamespace(digital_twin=None),
         data=SimpleNamespace(
@@ -73,6 +77,7 @@ def _settings(
             phase_contrast=SimpleNamespace(enabled=False),
             dataset_type="m4raw",
             quantitative=SimpleNamespace(
+                input_holds="magnitude",
                 enabled=False, input_source=None, target_maps=[], input_maps=[]
             ),
         ),
@@ -153,6 +158,8 @@ _FIT = {
     "input_domain": "image",
     "output_domain": "image",
     "outputs": [("t2", "float32", "ms"), ("valid", "float32", "ratio")],
+    "needs_phase": "none",
+    "magnitude_when": None,
 }
 
 
@@ -161,6 +168,7 @@ def _quantitative(targets: tuple[str, ...] = ("t2",), dataset: str = "quantitati
     settings.model.out_channels = len(targets)
     settings.data.dataset_type = dataset
     settings.data.quantitative = SimpleNamespace(
+        input_holds="magnitude",
         enabled=True, input_source="contrasts", target_maps=list(targets), input_maps=[]
     )
     return settings
@@ -176,7 +184,12 @@ def test_an_echo_series_loader_meets_the_axis_rule(monkeypatch) -> None:
     [
         (_FIT, _quantitative(dataset="m4raw"), "set data.dataset_type: quantitative"),
         ({**_FIT, "coupled": ["transient"]}, _quantitative(), "'transient'"),
-        ({**_FIT, "input_domain": "coil_images"}, _quantitative(), "no loader delivers"),
+        (
+            {**_FIT, "input_domain": "coil_images", "coupled": ["saturation"]},
+            _quantitative(),
+            "no loader delivers",
+        ),
+        ({**_FIT, "input_domain": "coil_images"}, _quantitative(), "input_holds: complex"),
     ],
 )
 def test_planted_a_coupled_axis_no_loader_delivers(meta, settings, says) -> None:

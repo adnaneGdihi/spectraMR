@@ -340,3 +340,36 @@ class TestStatefulStageLossIsRefused:
         s = self._strategy(monkeypatch, {"l1": nn.L1Loss()})
         s._build_stage_losses()
         assert set(s._stage_losses["stage_a"]) == {"l1"}
+
+
+@pytest.mark.parametrize("routed", [False, True])
+def test_a_stage_with_its_own_optimizer_can_feed_a_later_trainable_stage(routed: bool) -> None:
+    """The first stage steps in place before the trainer's backward through the second one."""
+    from spectramr.config.schemas.training.pipeline import ActionSchema
+
+    torch.manual_seed(0)
+    s = object.__new__(MultiTrainingStrategy)
+    s.device = torch.device("cpu")
+    s._all_unfrozen = False
+    s.multi_stages = {"a": nn.Linear(4, 4), "b": nn.Linear(4, 4)}
+    live = types.SimpleNamespace(freeze_all=False, inject_lora=False)
+    s.stage_configs = {name: types.SimpleNamespace(training_state=live) for name in s.multi_stages}  # ty: ignore[invalid-assignment]
+    s.stage_order = ["a", "b"]
+    s._state_stage = {}
+    s._stage_optimizers = {"a": torch.optim.SGD(s.multi_stages["a"].parameters(), lr=0.1)}
+    s._compute_stage_losses = lambda stage, pred, tgt: {f"{stage}/mse": (pred - tgt).square().mean()}  # ty: ignore[invalid-assignment]
+    x, target = torch.randn(2, 4), torch.zeros(2, 4)
+    if routed:
+        s.routines = {
+            "train": [
+                ActionSchema(action="call", node="a", inputs={"input": "batch.input"}),
+                ActionSchema(action="call", node="b", inputs={"input": "state.a"}),
+            ]
+        }
+        state = s.run_routine("train", {"input": x})
+    else:
+        _, state = s._execute_sequential(x)
+    before = s.multi_stages["a"].weight.detach().clone()
+    s._aggregate_stage_losses(state, target, epoch=0)["g_total_loss"].backward()
+    assert not torch.equal(s.multi_stages["a"].weight, before)
+    assert s.multi_stages["b"].weight.grad.abs().sum() > 0  # ty: ignore[missing-union-attribute]

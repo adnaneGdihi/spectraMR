@@ -525,16 +525,21 @@ class MAEGenerator(nn.Module, IGenerator):
 
         return x
 
-    def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:  # ty: ignore[incompatible-method-override]
         """Full forward pass for reconstruction.
 
         Args:
             x: Input tensor [B, C, H, W, D] or [B, C, H, W]
             **kwargs: ``disable_spatial_masking=True`` encodes every patch (the
-                      k-space MAE path masks the input itself); ``mask_seed`` pins the patch draw; other keys from the
-                      strategy dispatch (``batch``, ``iteration``) are ignored."""
+                      k-space MAE path masks the input itself); ``mask_seed`` pins the patch draw;
+                      ``return_mask=True`` also returns the dropped pixels (1 = dropped), which the
+                      masked loss needs; other keys from the strategy dispatch (``batch``,
+                      ``iteration``) are ignored."""
         ratio = 0.0 if kwargs.get("disable_spatial_masking", False) else self.mask_ratio
-        return self.generate(x, mask_ratio=ratio, mask_seed=kwargs.get("mask_seed"))
+        seed = kwargs.get("mask_seed")
+        if not kwargs.get("return_mask", False):
+            return self.generate(x, mask_ratio=ratio, mask_seed=seed)
+        return self._reconstruct(x, ratio, seed)
 
     def generate(
         self,
@@ -545,11 +550,19 @@ class MAEGenerator(nn.Module, IGenerator):
     ) -> torch.Tensor:
         """Generate reconstruction from input."""
         mask_ratio = mask_ratio if mask_ratio is not None else self.mask_ratio
-        latent, _mask, ids_restore = self.forward_encoder(x, mask_ratio, mask_seed)
-        pred = self.unpatchify(self.forward_decoder(latent, ids_restore))
+        return self._reconstruct(x, mask_ratio, mask_seed)[0]
+
+    def _reconstruct(
+        self, x: torch.Tensor, mask_ratio: float, mask_seed: int | Sequence[int] | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(prediction, dropped-pixel mask)``, both shaped like the input."""
+        latent, mask, ids_restore = self.forward_encoder(x, mask_ratio, mask_seed)
+        tokens = self.forward_decoder(latent, ids_restore)
+        pred = self.unpatchify(tokens)
+        pixels = self.unpatchify(mask.to(tokens.dtype).unsqueeze(-1).expand_as(tokens))
         # A 2-D [B,C,H,W] input is embedded as depth 1; return it at the input's rank so a
         # loss against the 4-D target does not broadcast to [B,B,H,W,W].
-        return pred.squeeze(-1) if x.dim() == 4 else pred
+        return (pred.squeeze(-1), pixels.squeeze(-1)) if x.dim() == 4 else (pred, pixels)
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
         """Get output shape for given input shape."""

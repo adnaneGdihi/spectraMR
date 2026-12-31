@@ -38,8 +38,9 @@ def _linear_kspace(self, kspace_complex: torch.Tensor) -> torch.Tensor:
 
 
 def _compressed_coils(self, kspace_complex: torch.Tensor) -> torch.Tensor:
-    """``log1p`` on the reference and target coils; trailing S-map spectra stay linear."""
-    if kspace_complex.dim() == 3:  # one complex coil
+    """``log1p`` on the reference and target coils, and on the S-map spectra when ``matched``."""
+    # Linear spectra peak ~30x above the compressed coils they were level-matched to.
+    if kspace_complex.dim() == 3 or self.network_log_scale == "matched":
         return compress_kspace_log(kspace_complex)
     n_k = max(1, (self.input_channels + self.reference_channels) // 2)
     if kspace_complex.shape[1] < n_k:
@@ -48,6 +49,16 @@ def _compressed_coils(self, kspace_complex: torch.Tensor) -> torch.Tensor:
             f"{kspace_complex.shape[1]}."
         )
     return torch.cat([compress_kspace_log(kspace_complex[:, :n_k]), kspace_complex[:, n_k:]], dim=1)
+
+
+def _restore_input_scale(prediction: torch.Tensor, coils: torch.Tensor) -> torch.Tensor:
+    """``prediction`` times the per-sample RMS modulus of ``coils``, both Re/Im-interleaved.
+
+    ``ComplexRMSNorm`` divides that scale out of every stage. Left at unit scale the prediction
+    overshoots the compressed range, and ``expm1`` turns the overshoot into values near 1e13.
+    """
+    power = 2.0 * coils.square().mean(dim=(1, 2, 3), keepdim=True)
+    return prediction * power.sqrt()
 
 
 def _measured_coil_count(self, kspace_complex: torch.Tensor) -> int | None:

@@ -26,6 +26,7 @@ from spectramr.infrastructure.physics.pinn import PINNModule
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 from spectramr.infrastructure.training.kspace_line_saliency_recorder import attached_recorder
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategy_helpers import (
     StrategyInitializationHelper,
 )
@@ -39,15 +40,31 @@ from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
 from spectramr.models.losses.weights import canonical_loss_name
 
 from ..utils.fitted_map_views import fitted_map_views
+from ..utils.seated_pair import coil_target_metrics, graded_pair
 from ..utils.support_metrics import known_sample_means
 from ..utils.training_utils import clamp_to_range, output_range_enforced
+from .engine import LossTerm, StepEngine
+from .engine.step import compute_step_losses
+from .engine.reconstruction_parts import (
+    BatchInputs,
+    EpistemicVarianceReporter,
+    LocalityForward,
+    PinnResidual,
+    ReconstructionLossInputs,
+    TrainingMetricsReporter,
+)
 from .equivariant_imaging_metrics import aligned_validation_context
 from .generator_artifact_hooks import (
     auxiliary_loss_keys,
     corrupted_input_metrics,
-    fold_auxiliary_losses,
 )
-from .loss_folding import declared_loss_weights, drop_inline, fold_skip_set, scheduled_overrides
+from .loss_folding import (
+    STEP_HOOKS,
+    declared_loss_weights,
+    drop_inline,
+    fold_skip_set,
+    scheduled_overrides,
+)
 from .loss_folding_apply import fold_builder_image_losses
 from .mixins.contrast_forwarding import (
     AcquisitionLookup,
@@ -61,7 +78,6 @@ from .mixins.reconstruction import AUX_KEY_MAPPING, _as_aux_mapping
 from .mixins.solve_report import SolveReportMixin
 from .mixins.utils import _callable_accepts_kwarg, _names_parameter, pick_present
 from .mixins.validation_objective import UNEVALUATED_AT_VALIDATION
-from .tall_locality import add_tall_locality, arm_tall_locality, tall_locality_term
 
 if TYPE_CHECKING:
     pass
@@ -72,6 +88,26 @@ logger = logging.getLogger(__name__)
 from .base import BaseTrainingStrategy
 from .mixins.model_validation import ModelValidationMixin
 from .mixins.reconstruction import ReconstructionMixin
+
+#: The generator kwargs ``_prepare_generator_inputs`` fills from the measurement in the batch.
+_ACQUISITION_KWARGS = ("kspace_measured", "mask", "sensitivity_maps", "k_trajectory")
+
+#: Batch keys a loss reads and the model never does.
+_LOSS_MASK_KEYS: tuple[str, ...] = ("loss_mask", "lesion_mask")
+
+
+def _lift_loss_masks(raw: Any, context: dict[str, Any], device: torch.device) -> None:
+    """Copy the batch's loss-only masks into ``context`` on ``device``."""
+    if not isinstance(raw, dict):
+        return
+    if raw.get("available") is not None:
+        context["available"] = raw["available"]
+    for key in _LOSS_MASK_KEYS:
+        value = raw.get(key)
+        if isinstance(value, dict):
+            value = value.get("data")
+        if isinstance(value, torch.Tensor):
+            context[key] = value.to(device, non_blocking=True)
 
 
 class ReconstructionStepMixin:
@@ -94,6 +130,12 @@ class ReconstructionStepMixin:
     # parallel_compat: the backends the step's own generator calls
     # (forward_with_intermediates) were audited for; each strategy still declares its permission.
     parallel_compat = frozenset({"replicated", "sharded"})
+
+    # A class that declares terms claims post_model like one that overrides the step.
+    _POST_MODEL_METHODS = (
+        *BaseTrainingStrategy._POST_MODEL_METHODS,
+        *STEP_HOOKS[1:],
+    )
 
     #: The prediction seam is read by derived strategies within one step; validation must not move it.
     validation_restored_state: ClassVar[tuple[str, ...]] = ("_last_prediction", "_last_target")
@@ -239,154 +281,69 @@ class ReconstructionStepMixin:
 
     # _is_implicit_model and _generate_coordinate_grid handled by ReconstructionMixin
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute reconstruction losses for the training step.
+    _compute_losses_impl = compute_step_losses
 
-        This method orchestrates the reconstruction training process:
-        1.  **Preparation:** Extracts context (mask, sensitivity maps) from the batch.
-        2.  **Forward Pass:** Generates reconstruction from the model.
-        3.  **Physics Consistency:** Applies data consistency (DC) layers if enabled.
-        4.  **Loss Computation:** Calculates L1, Perceptual, Frequency, and PINN losses.
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """The inputs the step runs on and the strategy's loss terms; an override extends ``super()``'s."""
+        return step, ()
 
-        Args:
-            input_batch: The input tensor (e.g., undersampled k-space).
-            target_batch: The target tensor (e.g., fully-sampled image).
-            epoch: Current epoch index.
-            **kwargs: Additional batch context (e.g., `mask`, `sensitivity_maps`).
+    @classmethod
+    def runs_plain_step(cls) -> bool:
+        """True when the step and its plan are the mixin's."""
+        return all(
+            getattr(cls, name) is getattr(ReconstructionStepMixin, name)
+            for name in STEP_HOOKS
+        )
 
-        Returns:
-            A dictionary of computed losses, including `g_total_loss`.
+    def _step_engine(self, terms: tuple[LossTerm, ...] = ()) -> StepEngine:
+        """This step's engine, built per call: it reads env.losses as they are now.
+
+        A strategy with its own forward composes ``InlineObjectiveMixin`` instead.
         """
-        # Extract batch context (CC=2)
-        batch_context = self._prepare_batch_context(input_batch, target_batch, **kwargs)
-
-        # Prepare input tensors and forward kwargs (CC=4)
-        lr_image, forward_kwargs = self._prepare_generator_inputs(batch_context, input_batch)
-
-        # TALL locality weight (0.0 unless model_type is tall_sr; validated at config load).
-        tall_cfg = self.config.training.tall_sr
-        locality_weight = tall_cfg.lambda_locality if tall_cfg is not None else 0.0
-        arm_tall_locality(cast(nn.Module, self.env.generator), locality_weight)
-
-        # Generate predictions with intermediates (CC=3)
-        hr_fakes, intermediate_outputs = self._generate_predictions(
-            lr_image, forward_kwargs, batch_context
-        )
-        # Read the TALL traversal now: any later generator call overwrites it.
-        locality = tall_locality_term(cast(nn.Module, self.env.generator), locality_weight)
-
-        # Apply physics constraints and compute specialized losses (CC=5)
-
-        # Compute PINN loss if enabled and module is available
-        pinn_loss = None
-        if self.pinn_module is not None:
-            try:
-                pinn_loss = self.pinn_module(hr_fakes, batch_context)
-                if isinstance(pinn_loss, torch.Tensor) and pinn_loss.requires_grad:
-                    # Guard the .item() (a GPU sync) behind the DEBUG level check
-                    # so it does NOT run every step at INFO/WARNING — the f-string
-                    # argument is otherwise evaluated before log_debug filters it.
-                    # backlog_wasted_compute_audit_2026_05_29 TRAIN-9.
-                    if self.logging_service and self.logging_service.logger.isEnabledFor(
-                        logging.DEBUG
-                    ):
-                        self.logging_service.log_debug(
-                            f"PINN loss computed: {pinn_loss.item():.6f}"
-                        )
-            except Exception as e:
-                # Do not swallow: an *enabled* pinn_module (self.pinn_module is
-                # not None) that errors would otherwise silently drop the PINN
-                # constraint from the gradient and train as plain reconstruction
-                # (pitfall #9/#10). Surface it loudly.
-                if self.logging_service:
-                    self.logging_service.log_warning(f"PINN loss computation failed: {e!s}")
-                raise
-
-        # Get losses from training environment (built by LossBuilder from config)
-        env_losses: dict[str, Any] = {}
+        losses: Any = None
         if self.env and hasattr(self.env, "losses"):
-            env_losses = self.env.losses or {}
-        elif hasattr(self, "context") and self.context and hasattr(self.context, "loss_fn"):
-            env_losses = self.context.loss_fn or {}
+            losses = self.env.losses
+        elif getattr(self, "context", None) and hasattr(self.context, "loss_fn"):
+            losses = self.context.loss_fn
         # A term the strategy weighs inline (inline_losses) is never handed to the computer too.
-        env_losses = drop_inline(env_losses, type(self))
-
-        target = batch_context["hr"]
-
-        eval_fakes, loss_context = self._loss_inputs(hr_fakes, target, batch_context)
-        nig_params = loss_context.get("nig_params")
-
-        # Dynamic loss-schedule overrides are published to ``self.loss_computer``
-        # by the paradigm-agnostic ``BaseTrainingStrategy.sync_scheduled_loss_weights``
-        # (called by the training loop each step) -- no per-strategy copy needed.
-        # Thread the live ``iteration`` (supplied by the trainer via train_step ->
-        # g_closure -> kwargs) so the spatial-loss warm-up gate advances; dropping it
-        # froze those terms at 0 for the whole run (pitfall #16).
-        iteration = int(kwargs.get("iteration", 0) or 0)
-
-        loss_output = self.loss_computer.compute(
-            pred=eval_fakes,
-            target=target,
-            epoch=epoch,
-            iteration=iteration,
-            losses_dict=env_losses,
-            pinn_loss=pinn_loss,
-            intermediate_outputs=intermediate_outputs,
-            **loss_context,
+        declared = drop_inline(losses or {}, type(self))
+        tall_cfg = self.config.training.tall_sr  # ty: ignore[missing-attribute]
+        pinn = self.pinn_module
+        return StepEngine(
+            preparer=BatchInputs(self._prepare_batch_context, self._prepare_generator_inputs),
+            predictor=LocalityForward(
+                self._generate_predictions,
+                lambda: cast(nn.Module, self.env.generator),
+                tall_cfg.lambda_locality if tall_cfg is not None else 0.0,
+            ),
+            loss_inputs=ReconstructionLossInputs(
+                split=self._loss_inputs,
+                declared=declared,
+                model_config=self.config.model,  # ty: ignore[missing-attribute]
+                forward=self._generate_predictions,
+                graded_pair=self._graded_training_pair,
+                pinn=None if pinn is None else PinnResidual(pinn, self.logging_service),
+            ),
+            computer=self.loss_computer,
+            declared_losses=declared,
+            terms=terms,
+            reporters=(
+                EpistemicVarianceReporter(),
+                TrainingMetricsReporter(
+                    self._compute_training_metrics, self.config, self.device
+                ),
+            ),
         )
 
-        total_loss = loss_output.total
-        components = loss_output.components
-
-        # Build result dict from computed losses
-        self._loss_dict_reuse.clear()
-        total_loss = add_tall_locality(total_loss, self._loss_dict_reuse, locality)
-        total_loss = fold_auxiliary_losses(self.env.generator, total_loss, self._loss_dict_reuse)
-        self._loss_dict_reuse["g_total_loss"] = total_loss
-        self._loss_dict_reuse.update(components)
-        if nig_params is not None:
-            # Epistemic variance beta / (nu (alpha - 1)), on device and detached.
-            nu, alpha, beta = nig_params[:, 1:2], nig_params[:, 2:3], nig_params[:, 3:4]
-            self._loss_dict_reuse["nig_epistemic_var"] = (
-                (beta / (nu * (alpha - 1.0)).clamp(min=1e-6)).mean().detach()
-            )
-
-        # Ensure 'loss' exists (alias for g_total_loss)
-        if "loss" not in self._loss_dict_reuse:
-            self._loss_dict_reuse["loss"] = total_loss
-
-        # Compute training metrics (PSNR, SSIM, MAE) for monitoring. Use the live
-        # loop iteration (already resolved above) — ``self.env.step`` is frozen at
-        # 0, so it would defeat the train_metric_interval throttle and recompute
-        # SSIM/PSNR/MAE every step (pitfall #16).
-        train_metrics = self._compute_training_metrics(
-            pred=eval_fakes,
-            target=target_batch,
-            config=self.config,
-            current_step=iteration,
-            batch_data=kwargs.get("batch"),
-        )
-        # Convert metrics to tensor for consistent return type
-        for k, v in train_metrics.items():
-            self._loss_dict_reuse[k] = torch.tensor(v, device=self.device)
-
-        # Prediction seam for subclasses (e.g. SyntheticPathologyAugStrategy) that
-        # need the grad-carrying generator output to compute region-weighted losses.
-        # The model prediction is never written back into the passed batch dict, so
-        # subclasses read it from here instead of a nonexistent batch["prediction"]
-        # key. We deliberately expose the *grad-carrying* eval_fakes (NOT detached)
-        # and the loss target so derived strategies can fold an extra term into
-        # g_total_loss that still backprops to the generator.
-        self._last_prediction = eval_fakes
-        self._last_target = target
-
-        return self._loss_dict_reuse
+    def _graded_training_pair(
+        self, pred: torch.Tensor, target: torch.Tensor, batch: Any
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The pair the training losses grade; a solver over a k-space loader regrades it."""
+        if self._solves_from_acquisition():
+            return graded_pair(self, pred, target, batch)
+        return pred, target
 
     def _loss_inputs(
         self, hr_fakes: torch.Tensor, target: torch.Tensor, batch_context: dict[str, Any]
@@ -395,7 +352,7 @@ class ReconstructionStepMixin:
 
         Evidential UNets output 4 parameters (gamma, nu, alpha, beta); structural losses
         see the mean and the full NIG tensor rides as ``nig_params``. Coil maps and the
-        loss mask travel as loss kwargs, which ``_call_safe_loss`` filters by signature.
+        loss and lesion masks travel as loss kwargs, which ``_call_safe_loss`` filters by signature.
         """
         nig_params = None
         if (
@@ -409,8 +366,11 @@ class ReconstructionStepMixin:
         loss_context: dict[str, Any] = {}
         if batch_context.get("coil_sensitivities") is not None:
             loss_context["coil_sensitivities"] = batch_context["coil_sensitivities"]
-        if batch_context.get("loss_mask") is not None:
-            loss_context["loss_mask"] = batch_context["loss_mask"]
+        for key in _LOSS_MASK_KEYS:
+            if batch_context.get(key) is not None:
+                loss_context[key] = batch_context[key]
+        if batch_context.get("available") is not None:
+            loss_context["available"] = batch_context["available"]
         if batch_context.get("group_index") is not None:
             loss_context["group_index"] = batch_context["group_index"]
         if nig_params is not None:
@@ -429,18 +389,14 @@ class ReconstructionStepMixin:
     ) -> torch.Tensor | KnownSampleMean:
         """The declared losses on the prediction in hand, as ``_compute_losses_impl`` scores them.
 
-        Covers a class that keeps this mixin's training step; one that overrides it
-        computes its own objective, so ``NotImplemented`` sends it to its own step.
+        Covers a class that keeps this mixin's training step; one that overrides it or adds
+        terms computes its own objective, so ``NotImplemented`` sends it to its own step.
         """
-        if type(self)._compute_losses_impl is not ReconstructionStepMixin._compute_losses_impl:
+        if not self.runs_plain_step():
             return NotImplemented
         context = dict(batch_context)
         raw = _as_aux_mapping(batch_data) if batch_data is not None else {}
-        loss_mask = raw.get("loss_mask") if isinstance(raw, dict) else None
-        if isinstance(loss_mask, dict):
-            loss_mask = loss_mask.get("data")
-        if isinstance(loss_mask, torch.Tensor):
-            context["loss_mask"] = loss_mask.to(prediction.device)
+        _lift_loss_masks(raw, context, prediction.device)
         if isinstance(raw.get("group_index"), torch.Tensor):
             context["group_index"] = raw["group_index"]
         # The training context's spellings and order (complex maps first), so a
@@ -553,17 +509,12 @@ class ReconstructionStepMixin:
     ) -> dict[str, Any]:
         """Delegate to ReconstructionMixin, then lift the loss-only keys it does not map.
 
-        ``loss_mask`` (the CoNEX second-repetition lines, emitted by
-        ``complementary_rep_masking``) is read by a loss and never by the model,
-        so it is carried here rather than in the mixin's model-kwarg table.
+        ``loss_mask`` and ``lesion_mask`` are read by a loss and never by the model,
+        so they are carried here rather than in the mixin's model-kwarg table.
         """
         context = self._prepare_batch_context_reconstruction(input_batch, target_batch, **kwargs)
         raw = _as_aux_mapping(kwargs.get("batch", {}))
-        loss_mask = raw.get("loss_mask") if isinstance(raw, dict) else None
-        if isinstance(loss_mask, dict):
-            loss_mask = loss_mask.get("data")
-        if isinstance(loss_mask, torch.Tensor):
-            context["loss_mask"] = loss_mask.to(input_batch.device, non_blocking=True)
+        _lift_loss_masks(raw, context, input_batch.device)
         # Left on the loader's device: group_dro range-checks it on the host for free.
         if isinstance(raw.get("group_index"), torch.Tensor):
             context["group_index"] = raw["group_index"]
@@ -615,11 +566,37 @@ class ReconstructionStepMixin:
             return self._map_views(pred, target)
         return super()._metric_transform_views(pred, target, metrics_config, **kwargs)
 
+    def _compute_training_metrics(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        config: Any = None,
+        current_step: int = 0,
+        batch_data: Any = None,
+    ) -> dict[str, float]:
+        if self._solves_from_acquisition() and pred.shape != target.shape:
+            return coil_target_metrics(self, pred, target, config, current_step, batch_data)
+        return super()._compute_training_metrics(  # ty: ignore[missing-attribute]
+            pred, target, config=config, current_step=current_step, batch_data=batch_data
+        )
+
     def _map_views(self, pred: torch.Tensor, target: torch.Tensor) -> Any:
         return fitted_map_views(pred, target, self.config.data.quantitative.target_maps)
 
     def _forward_reads_batch_context(self) -> bool:
-        return self._owns_dc_layer() or self._solves_from_acquisition()
+        return (
+            self._owns_dc_layer()
+            or self._solves_from_acquisition()
+            or self._forward_names_acquisition()
+        )
+
+    def _forward_names_acquisition(self) -> bool:
+        """The generator's forward names an acquisition tensor, which training hands it by signature."""
+        generator = getattr(getattr(self, "env", None), "generator", None)
+        if not isinstance(generator, nn.Module):
+            return False
+        forward = unwrap_model(generator).forward
+        return any(_names_parameter(forward, name) for name in _ACQUISITION_KWARGS)
 
     def _needs_kspace_adjoint(self, batch_context: dict[str, Any]) -> bool:
         r"""Must this batch be ``ifft2c``'d before the network sees it?
@@ -1088,37 +1065,16 @@ class ReconstructionStepMixin:
         # passthrough when disabled; modulates lr_image on the configured domain
         # axes (contrast_id / field_strength / scanner_id / site_id) otherwise.
         lr_image = self._apply_input_conditioning(lr_image, batch_context)
-        hr_fakes = generator(lr_image, **forward_kwargs)
-
-        # Handle models that return tuples (e.g., DisentangledMRI returns (output, mu, logvar))
-        if isinstance(hr_fakes, tuple):
-            # First element is the main output, rest are auxiliary outputs (mu, logvar, etc.)
-            hr_fakes = hr_fakes[0]
-
         intermediate_outputs = None
         inner = unwrap_model(generator)
-        if hasattr(inner, "forward_with_intermediates") and inner is not generator:
-            # Calling the inner method bypasses DDP/DP.forward (no reducer arming, no
-            # gradient all-reduce), so it can never run under a wrapper. Deep
-            # supervision is refused when configured; otherwise the wrapper's forward
-            # output stands, since no loss consumes the intermediates.
-            if self.config.losses.lambda_deep_supervision > 0:
-                raise RuntimeError(
-                    "The generator is wrapped (DistributedDataParallel / DataParallel), "
-                    f"which hides forward_with_intermediates from the strategy, but "
-                    f"losses.lambda_deep_supervision={self.config.losses.lambda_deep_supervision} "
-                    "needs its intermediate outputs. Set losses.lambda_deep_supervision: 0 "
-                    "or run without DDP/DP."
-                )
-        elif hasattr(inner, "forward_with_intermediates"):
+        exposes = hasattr(inner, "forward_with_intermediates")
+        if exposes and inner is generator:
+            # A flat list whose last entry is the prediction; it replaces the plain forward.
             try:
                 intermediate_outputs = generator.forward_with_intermediates(
                     lr_image, **forward_kwargs
                 )
                 hr_fakes = intermediate_outputs[-1]
-                # Also handle tuple case for intermediates
-                if isinstance(hr_fakes, tuple):
-                    hr_fakes = hr_fakes[0]
             except Exception as e:
                 # A model that advertises ``forward_with_intermediates`` but
                 # errors would otherwise silently lose its deep-supervision loss
@@ -1130,21 +1086,37 @@ class ReconstructionStepMixin:
                         model_type=self.config.model.model_type,
                     )
                 raise
+        else:
+            # Calling the inner method bypasses DDP/DP.forward (no reducer arming, no
+            # gradient all-reduce), so it can never run under a wrapper. Deep
+            # supervision is refused when configured; otherwise the wrapper's forward
+            # output stands, since no loss consumes the intermediates.
+            if exposes and self.config.losses.lambda_deep_supervision > 0:
+                raise RuntimeError(
+                    "The generator is wrapped (DistributedDataParallel / DataParallel), "
+                    f"which hides forward_with_intermediates from the strategy, but "
+                    f"losses.lambda_deep_supervision={self.config.losses.lambda_deep_supervision} "
+                    "needs its intermediate outputs. Set losses.lambda_deep_supervision: 0 "
+                    "or run without DDP/DP."
+                )
+            hr_fakes = generator(lr_image, **forward_kwargs)
 
-        hr_fakes = apply_post_model(
-            self.adapter_chains,
-            hr_fakes,
+        # A tuple output (e.g. DisentangledMRI's (output, mu, logvar)) leads with the image.
+        if isinstance(hr_fakes, tuple):
+            hr_fakes = hr_fakes[0]
+
+        return self._finish_prediction(hr_fakes), intermediate_outputs
+
+    def _finish_prediction(self, prediction: torch.Tensor) -> torch.Tensor:
+        """The declared ``post_model`` chain, then the declared output range."""
+        prediction = apply_post_model(
+            self.adapter_chains,  # ty: ignore[missing-attribute]
+            prediction,
             getattr(self, "_post_model_context", None) or PostModelContext(),
         )
-
-        if output_range_enforced(self.config):
-            hr_fakes = clamp_to_range(hr_fakes, enable=True, telemetry=False)
-
-        # [DC CONSOLIDATION] DC is now applied internally by the generator if enabled.
-        # This prevents "double DC" application and maintains SSOT in the model layer.
-        pass
-
-        return hr_fakes, intermediate_outputs
+        if output_range_enforced(self.config):  # ty: ignore[missing-attribute]
+            prediction = clamp_to_range(prediction, enable=True, telemetry=False)
+        return prediction
 
     def _validation_forward(
         self,
@@ -1297,9 +1269,7 @@ class ReconstructionTrainingStrategy(
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         if "forwards_loss_components" not in cls.__dict__:
-            cls.forwards_loss_components = (
-                cls._compute_losses_impl is ReconstructionStepMixin._compute_losses_impl
-            )
+            cls.forwards_loss_components = cls.runs_plain_step()
         if "kspace_line_saliency_forward" not in cls.__dict__:
             same = all(
                 getattr(cls, name) is getattr(ReconstructionTrainingStrategy, name)
@@ -1342,7 +1312,8 @@ class ReconstructionTrainingStrategy(
         stays behind ``validates_on_batch_context``, except for a generator that
         owns a data-consistency layer: training hands it the measurement and the
         mask, and a bare context would grade it with the layer switched off. A
-        generator that declares ``reads_acquisition`` is handed the same context.
+        generator that declares ``reads_acquisition``, or whose forward names an
+        acquisition tensor (``varnet``), is handed the same context.
         """
         if (
             kwargs.get("batch_context") is None

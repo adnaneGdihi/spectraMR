@@ -28,7 +28,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.physics.fft_ops import centred_freqs, fft2c, ifft2c
+from spectramr.models.generators.vf_layout import block_to_complex
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.layers.complex_conv import ComplexConv2d
 from spectramr.models.layers.complex_layers import ComplexBatchNorm2d, ComplexReLU
@@ -54,12 +55,10 @@ def _from_ri(real: torch.Tensor, imag: torch.Tensor) -> torch.Tensor:
     return torch.cat([real, imag], dim=1)
 
 
-def _to_complex(x: torch.Tensor) -> torch.Tensor:
-    """Convert any input format to native complex64."""
-    if torch.is_complex(x):
-        return x
-    C = x.shape[1]
-    return torch.complex(x[:, : C // 2], x[:, C // 2 :])
+def _image_from_kspace_ri(real: torch.Tensor, imag: torch.Tensor) -> torch.Tensor:
+    """Real-stacked image ``[B, 2C, H, W]`` of a (real, imag) k-space pair."""
+    image = ifft2c(torch.complex(real, imag))
+    return _from_ri(image.real, image.imag)
 
 
 def _zero_init_complex_conv(layer: ComplexConv2d) -> None:
@@ -156,7 +155,7 @@ class _KSpaceMarkerIsolator(nn.Module):
         """
         is_real = not torch.is_complex(kspace)
         if is_real:
-            kspace_c = _to_complex(kspace)
+            kspace_c = block_to_complex(kspace)
         else:
             kspace_c = kspace
 
@@ -257,16 +256,16 @@ class KSpacePhaseRampConjugator(_KSpaceMixin, IGenerator, nn.Module):
         return "kspace_phase_ramp"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        x_real, x_imag = _to_ri(x)
+        x_k = fft2c(block_to_complex(x))
+        x_real, x_imag = x_k.real, x_k.imag
         B, C, H, W = x_real.shape
 
         # 1. Isolate marker k-space
         marker_prior = kwargs.get("marker_prior")
         if marker_prior is not None:
-            mp_complex = _to_complex(marker_prior)
+            mp_complex = block_to_complex(marker_prior)
             mp_k = fft2c(mp_complex)
             # Phase difference: corrupted_marker / marker_prior
-            x_k = fft2c(torch.complex(x_real, x_imag))
             mk_k = self.isolator.isolate_marker_kspace(x_k)
             # Feed phase difference magnitude to shift estimator
             phase_diff = mk_k * mp_k.conj()
@@ -284,8 +283,8 @@ class KSpacePhaseRampConjugator(_KSpaceMixin, IGenerator, nn.Module):
         delta_x = shift[:, 1:2] * alpha
 
         # 3. Construct conjugate phase ramp
-        ky = torch.linspace(-0.5, 0.5, H, device=x_real.device)
-        kx = torch.linspace(-0.5, 0.5, W, device=x_real.device)
+        ky = centred_freqs(H, x_real.device)
+        kx = centred_freqs(W, x_real.device)
         ky_grid, kx_grid = torch.meshgrid(ky, kx, indexing="ij")
 
         phase = (
@@ -304,7 +303,7 @@ class KSpacePhaseRampConjugator(_KSpaceMixin, IGenerator, nn.Module):
         out_real = x_real * cos_p - x_imag * sin_p
         out_imag = x_real * sin_p + x_imag * cos_p
 
-        return _from_ri(out_real, out_imag)
+        return _image_from_kspace_ri(out_real, out_imag)
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -322,17 +321,19 @@ class MTFDeApodizationOperator(_KSpaceMixin, IGenerator, nn.Module):
 
     .. math::
 
-        \mathcal{O}_{MTF}(Y) = Y(k) \odot \frac{H^*_{MTF}(k)}
+        \mathcal{O}_{MTF}(Y) = Y(k) \odot \frac{(1 + \lambda_{noise}) H^*_{MTF}(k)}
         {|H_{MTF}(k)|^2 + \lambda_{noise}}
 
-    Uses complex convolutions to estimate H_MTF from marker k-space.
+    Complex convolutions estimate :math:`H_{MTF} - 1` from marker k-space, so an untrained
+    head means "no decay", for which the :math:`1 + \lambda` scale leaves the signal as it
+    was. The equalised spectrum is the output; the refinement is a residual on it.
 
     Reference: Campisi et al., Blind Image Deconvolution, CRC Press 2007.
 
     Args:
         in_channels: Input channels.
         out_channels: Output channels.
-        lambda_noise: Tikhonov regularisation parameter.
+        lambda_noise: Initial Tikhonov regularisation, learnable and kept positive.
     """
 
     def __init__(
@@ -351,7 +352,10 @@ class MTFDeApodizationOperator(_KSpaceMixin, IGenerator, nn.Module):
         # opt out of the Tier-2 identity-collapse FP (other probe checks apply).
         self.synthetic_forward_probe_skip = {"identity_collapse"}
         ch = in_channels // 2 if in_channels > 1 else 1
-        self.lambda_noise = nn.Parameter(torch.tensor(lambda_noise))
+        if not lambda_noise > 0.0:
+            raise ValueError(f"lambda_noise must be > 0, got {lambda_noise}")
+        # Stored through the inverse of the softplus that forward applies.
+        self.lambda_noise = nn.Parameter(torch.tensor(math.log(math.expm1(lambda_noise))))
         self.isolator = _KSpaceMarkerIsolator()
 
         # Complex envelope estimator (readout-oriented kernels)
@@ -373,16 +377,16 @@ class MTFDeApodizationOperator(_KSpaceMixin, IGenerator, nn.Module):
         return "mtf_deapodization"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        x_real, x_imag = _to_ri(x)
+        x_k = fft2c(block_to_complex(x))
+        x_real, x_imag = x_k.real, x_k.imag
 
         # 1. Isolate marker k-space for MTF estimation
         marker_prior = kwargs.get("marker_prior")
         if not self.use_marker:
             marker_prior = None  # no-de-apodization baseline (no marker MTF)
         if marker_prior is not None:
-            x_k = fft2c(torch.complex(x_real, x_imag))
             mk_k = self.isolator.isolate_marker_kspace(x_k)
-            mp_k = fft2c(_to_complex(marker_prior))
+            mp_k = fft2c(block_to_complex(marker_prior))
             mp_k_isolated = self.isolator.isolate_marker_kspace(mp_k)
             # MTF H(k) = Y_marker / M_prior  (proper complex division)
             denom = mp_k_isolated.real**2 + mp_k_isolated.imag**2 + 1e-8
@@ -395,13 +399,14 @@ class MTFDeApodizationOperator(_KSpaceMixin, IGenerator, nn.Module):
         h_r, h_i = self.mtf_block1(ratio_r, ratio_i)
         h_r, h_i = self.mtf_block2(h_r, h_i)
         h_r, h_i = self.mtf_head(h_r, h_i)
+        h_r = 1.0 + h_r
 
-        # 3. Tikhonov-regularized inverse: H* / (|H|² + λ)
+        # 3. Tikhonov-regularized inverse, unit gain at H = 1: (1 + λ) H* / (|H|² + λ)
         h_mag_sq = h_r**2 + h_i**2
         lambda_reg = F.softplus(self.lambda_noise)
         denom = h_mag_sq + lambda_reg
-        inv_r = h_r / denom
-        inv_i = -h_i / denom  # conjugate
+        inv_r = (1.0 + lambda_reg) * h_r / denom
+        inv_i = -(1.0 + lambda_reg) * h_i / denom  # conjugate
 
         # 4. Apply de-apodization (gated complex multiplication)
         alpha = self.gate.sigmoid()
@@ -411,10 +416,10 @@ class MTFDeApodizationOperator(_KSpaceMixin, IGenerator, nn.Module):
         out_r = x_real * boost_r - x_imag * boost_i
         out_i = x_real * boost_i + x_imag * boost_r
 
-        # 5. Complex refinement + global residual
+        # 5. Complex refinement, residual on the equalised spectrum
         ref_r, ref_i = self.refine(out_r, out_i)
         ref_r, ref_i = self.refine_head(ref_r, ref_i)
-        return _from_ri(ref_r + x_real, ref_i + x_imag)
+        return _image_from_kspace_ri(ref_r + out_r, ref_i + out_i)
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -476,7 +481,7 @@ class PhaseNavigatorLock(_KSpaceMixin, IGenerator, nn.Module):
         if marker_prior is not None:
             x_k = fft2c(torch.complex(x_real, x_imag))
             mk_k = self.isolator.isolate_marker_kspace(x_k)
-            mp_k = fft2c(_to_complex(marker_prior))
+            mp_k = fft2c(block_to_complex(marker_prior))
             # Matched filter: inner product
             matched = mk_k * mp_k.conj()
             phase_input_r, phase_input_i = matched.real, matched.imag
@@ -571,14 +576,14 @@ class MarkerGRAPPAConvolution(_KSpaceMixin, IGenerator, nn.Module):
         return "marker_grappa_conv"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        x_real, x_imag = _to_ri(x)
+        x_k = fft2c(block_to_complex(x))
+        x_real, x_imag = x_k.real, x_k.imag
 
         # 1. Isolate marker for calibration target
         marker_prior = kwargs.get("marker_prior")
         if not self.use_marker:
             marker_prior = None  # native-calibration baseline (no marker ACS)
         if marker_prior is not None:
-            x_k = fft2c(torch.complex(x_real, x_imag))
             mk_k = self.isolator.isolate_marker_kspace(x_k)
             # Use marker calibration as input conditioning
             calib_r, calib_i = mk_k.real, mk_k.imag
@@ -595,7 +600,7 @@ class MarkerGRAPPAConvolution(_KSpaceMixin, IGenerator, nn.Module):
         out_r = x_real + alpha * synth_r
         out_i = x_imag + alpha * synth_i
 
-        return _from_ri(out_r, out_i)
+        return _image_from_kspace_ri(out_r, out_i)
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -663,14 +668,14 @@ class DifferentiableTrajectoryOptimizer(_KSpaceMixin, IGenerator, nn.Module):
         return "diff_trajectory_opt"
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        x_real, x_imag = _to_ri(x)
+        x_k = fft2c(block_to_complex(x))
+        x_real, x_imag = x_k.real, x_k.imag
         B, C, H, W = x_real.shape
         alpha = self.correction_gate.sigmoid()
 
         # 1. Extract marker calibration features
         marker_prior = kwargs.get("marker_prior")
         if marker_prior is not None:
-            x_k = fft2c(torch.complex(x_real, x_imag))
             mk_k = self.isolator.isolate_marker_kspace(x_k)
             feat_r, feat_i = self.marker_block(mk_k.real, mk_k.imag)
         else:
@@ -693,8 +698,8 @@ class DifferentiableTrajectoryOptimizer(_KSpaceMixin, IGenerator, nn.Module):
         self.last_trajectory_estimate = delta_k.detach()
 
         # 4. Construct per-line phase correction from trajectory deviation
-        kx = torch.linspace(-0.5, 0.5, W, device=x_real.device)
-        ky = torch.linspace(-0.5, 0.5, H, device=x_real.device)
+        kx = centred_freqs(W, x_real.device)
+        ky = centred_freqs(H, x_real.device)
 
         phase_correction = (
             2
@@ -718,7 +723,7 @@ class DifferentiableTrajectoryOptimizer(_KSpaceMixin, IGenerator, nn.Module):
         # 5. Complex refinement + global residual
         ref_r, ref_i = self.refine(corr_r, corr_i)
         ref_r, ref_i = self.refine_head(ref_r, ref_i)
-        return _from_ri(ref_r + x_real, ref_i + x_imag)
+        return _image_from_kspace_ri(ref_r + x_real, ref_i + x_imag)
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

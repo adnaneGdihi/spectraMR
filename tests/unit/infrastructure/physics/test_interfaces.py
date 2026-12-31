@@ -23,7 +23,6 @@ import torch
 
 from spectramr.infrastructure.physics.interfaces import (
     BasePhysicsOperator,
-    IDataConsistency,
     IPhysicsOperator,
     IPhysicsOperatorABC,
     PhysicsOperator,
@@ -95,21 +94,3 @@ def test_full_subclass_can_be_instantiated() -> None:
 # ---------------------------------------------------------------------------
 # IDataConsistency
 # ---------------------------------------------------------------------------
-
-
-def test_data_consistency_cannot_be_instantiated() -> None:
-    """``IDataConsistency`` is abstract — direct construction fails."""
-    with pytest.raises(TypeError, match="abstract"):
-        IDataConsistency()  # type: ignore[abstract]
-
-
-def test_data_consistency_subclass_works() -> None:
-    """Concrete subclass overriding ``enforce_consistency`` is instantiable."""
-
-    class _DC(IDataConsistency):
-        def enforce_consistency(self, _current_img, _measured_data, mask=None):
-            return _current_img
-
-    dc = _DC()
-    x = torch.randn(1, 1, 4, 4)
-    assert torch.equal(dc.enforce_consistency(x, x), x)

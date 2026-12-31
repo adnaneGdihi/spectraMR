@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
-
 import pytest
 import torch
 
@@ -12,21 +10,12 @@ from spectramr.infrastructure.training.strategies.mixins.utils import (
     timestep_kwarg_for,
 )
 from spectramr.models.child_slots import child_node_defects
-
-
-def _factory():
-    from spectramr.models.init_registry import populate_model_registry
-
-    populate_model_registry()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        from spectramr.models.factories.model_factory import ModelFactory
-
-        return ModelFactory()
+from spectramr.models.construction.construct import construct_generator
+from spectramr.models.init_registry import populate_model_registry
 
 
 def _create(model_type: str, **kwargs):
-    return _factory().create_generator(
+    return construct_generator(
         model_type=model_type, in_channels=2, out_channels=1, **kwargs
     )
 
@@ -56,7 +45,7 @@ class _TinyBackbone(torch.nn.Module):
 def tiny() -> str:
     from spectramr.models.registry import MODEL_REGISTRY
 
-    _factory()
+    populate_model_registry()
     entry = {**MODEL_REGISTRY["configurable_unet"], "class": _TinyBackbone}
     mp = pytest.MonkeyPatch()
     mp.setitem(MODEL_REGISTRY, "_tiny_backbone", entry)
@@ -121,7 +110,7 @@ class _TimedBackbone(_TinyBackbone):
 def timed(monkeypatch: pytest.MonkeyPatch) -> str:
     from spectramr.models.registry import MODEL_REGISTRY
 
-    _factory()
+    populate_model_registry()
     entry = {**MODEL_REGISTRY["configurable_unet"], "class": _TimedBackbone}
     monkeypatch.setitem(MODEL_REGISTRY, "_timed_backbone", entry)
     return "_timed_backbone"

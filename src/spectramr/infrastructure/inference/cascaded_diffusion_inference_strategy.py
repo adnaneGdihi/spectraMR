@@ -13,6 +13,7 @@ import torch
 from torch import nn
 
 from spectramr.config.schemas.enums import TrainingModeTypes
+from spectramr.infrastructure.training.strategies.rng_streams import validation_seed
 from spectramr.infrastructure.training.utils.cascade_sampler import (
     CascadeSampler,
     resolve_cascade_schedule,
@@ -53,7 +54,7 @@ class CascadedDiffusionInferenceStrategy(BaseInferenceStrategy):
         self.sampler = CascadeSampler(model, schedule.build_scheduler(device), schedule)
         self.out_channels = int(_section(self.config, "model", "out_channels"))
         # The validation seed, so infer reproduces the sample validation scored.
-        self.seed = int(_section(self.config, "run", "seed")) + 1
+        self.seed = validation_seed("cascaded_diffusion")
 
     @property
     def training_mode(self) -> TrainingModeTypes:

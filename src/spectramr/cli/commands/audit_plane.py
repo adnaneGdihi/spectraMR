@@ -21,11 +21,14 @@ def _preflight(config: Any) -> None:
     from spectramr.infrastructure.builders.directors.domain_overrides import (
         _apply_domain_overrides,
     )
+    from spectramr.infrastructure.builders.directors.mixed import real_settings
 
     multi_domain = getattr(config.data, "multi_domain", None)
     if multi_domain is not None and multi_domain.enabled:
         # A multi-domain run builds one sub-director per domain, never the parent as a whole.
         configs = [_apply_domain_overrides(config, d) for d in multi_domain.domains]
+    elif getattr(getattr(config.data, "mixed", None), "real", None) is not None:
+        configs = [config, real_settings(config)]
     else:
         configs = [config]
     for cfg in configs:

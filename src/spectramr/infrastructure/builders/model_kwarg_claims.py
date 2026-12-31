@@ -130,7 +130,7 @@ def taken_by(key: str, claims: KeyClaims, decl: Declaration) -> Taken | None:
 def undeclared_fate(model_type: str, schema: ConstructorSchema, name: str | None) -> Fate:
     """The refusal of a key the constructor does not declare; ``name`` is its mapped name."""
     if name is None:
-        why = f"the ParameterMapper filter list drops it for {model_type!r}"
+        why = f"map_generator_params drops it for {model_type!r}"
     else:
         why = f"{model_type!r} ({schema.cls.__name__}.__init__) does not declare it"
     return Fate(FateKind.REFUSED, reason=why)

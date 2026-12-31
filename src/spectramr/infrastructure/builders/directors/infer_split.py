@@ -102,7 +102,9 @@ def _refuse_retrospective_degradation(config: Any) -> None:
         )
 
 
-def config_for_inference(config: Any, index_path: str | Path) -> Any:
+def config_for_inference(
+    config: Any, index_path: str | Path, read_as: str | None = None
+) -> Any:
     """A copy of ``config`` whose input index (both halves) is the synthesized ``index_path``.
 
     The director always builds a training half too, so it is pointed at the same index: an
@@ -111,7 +113,8 @@ def config_for_inference(config: Any, index_path: str | Path) -> Any:
 
     For ``acquired`` inputs the copy's undersampling is switched off, so the val chain serves the
     file's own lines. The copy goes to the director only: the model and the strategy are built
-    from ``config``, so their acceleration is unchanged.
+    from ``config``, so their acceleration is unchanged. ``read_as`` is the dataset type of the
+    index, where the inputs are of another format than the arm's training data.
 
     ``data.coils.keep_measurement`` rides along on ``retrospective`` inputs: the inferred files
     are served as validation scans, so ``data.coil_maps_root`` must hold their maps (the
@@ -140,6 +143,7 @@ def config_for_inference(config: Any, index_path: str | Path) -> Any:
             "index_path": index,
             "validation_index_path": index,
             "test_index_path": None,
+            "paired_manifest_path": None,
         }
     )
     split = config.data.split.model_copy(update={"max_val_subjects": None})
@@ -149,6 +153,22 @@ def config_for_inference(config: Any, index_path: str | Path) -> Any:
     data = config.data.model_copy(
         update={"source": source, "split": split, "enable_test_split": False, "staging": staging}
     )
+    dataset_type = str(getattr(data.dataset_type, "value", data.dataset_type))
+    if read_as is not None:
+        if sampling != "acquired":
+            raise ValueError(
+                f"data.dataset_type: {dataset_type} infers with input_sampling: acquired."
+            )
+        # The contrast filter reads file names, which an input chooses freely, and the slice view
+        # of training hides which files are served: a 2-D arm is fed the volume slice by slice.
+        any_name = {"contrasts": None, "target_contrasts": None}
+        data = data.model_copy(
+            update={
+                "dataset_type": read_as,
+                "pairing": data.pairing.model_copy(update=any_name),
+                "sampling": data.sampling.model_copy(update={"enable_slice_2d": False}),
+            }
+        )
     update: dict[str, Any] = {"data": data}
     if sampling == "acquired":
         # The file is the measurement: masking it again would be a second undersampling.

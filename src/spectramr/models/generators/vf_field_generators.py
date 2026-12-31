@@ -28,15 +28,17 @@ Reference
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.physics.mrf_fingerprint import mrf_dictionary
 from spectramr.infrastructure.physics.multi_acquisition import invert_bssfp_banding
 from spectramr.models.blocks.conv_bn import DoubleConvBNReLU
+from spectramr.models.generators.vf_layout import block_to_complex
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -366,7 +368,8 @@ class DAMTrigFitGenerator(_Task3Mixin, IGenerator, nn.Module):
             r = s_2alpha - 2 * s_alpha * torch.cos(alpha)
             J = 2 * s_alpha * torch.sin(alpha)
             delta = J * r / (J.pow(2) + self.damping.abs() + 1e-8)
-            alpha = alpha + delta
+            # The residual falls as alpha grows, so the Gauss-Newton step on r is -J * r / J**2.
+            alpha = alpha - delta
 
         return self.output_proj(alpha) + x
 
@@ -441,7 +444,9 @@ class SiameseEPITracker(_Task3Mixin, IGenerator, nn.Module):
         # Peak location → shift
         shift_idx = cc.mean(dim=1).argmax(dim=-1).float()  # [B]
         H = x_pe.shape[-1]
-        shift = (shift_idx - H // 2) / H * 2  # normalise to [-1, 1]
+        # The correlation is not fftshifted: lag 0 sits at index 0, negative lags wrap.
+        lag = torch.where(shift_idx > H // 2, shift_idx - H, shift_idx)
+        shift = lag / H * 2  # normalise to [-1, 1]
         return shift
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
@@ -501,7 +506,8 @@ class PhaseTrackingLSTM(_Task3Mixin, IGenerator, nn.Module):
         num_layers: int = 2,
     ) -> None:
         super().__init__()
-        self.stem = nn.Conv2d(in_channels, hidden_dim, 3, padding=1)
+        # +1: marker phase-difference channel (zeros without a marker).
+        self.stem = nn.Conv2d(in_channels + 1, hidden_dim, 3, padding=1)
         self.rnn = nn.GRU(
             input_size=hidden_dim,
             hidden_size=hidden_dim,
@@ -527,13 +533,10 @@ class PhaseTrackingLSTM(_Task3Mixin, IGenerator, nn.Module):
         if marker_prior is not None:
             # Extract temporal phase drift from marker along PE (rows)
             marker_phase = _extract_marker_phase(marker_prior)  # [B, 1, H, W]
-            input_phase = _extract_marker_phase(x)
-            phase_diff = input_phase - marker_phase
-            # Concatenate phase_diff with features
-            augmented = torch.cat([x, phase_diff.expand_as(x[:, :1])], dim=1)
-            h = self.stem(augmented[:, :C])
+            phase_diff = _extract_marker_phase(x) - marker_phase
         else:
-            h = self.stem(x)
+            phase_diff = x.new_zeros(B, 1, H, W)
+        h = self.stem(torch.cat([x, phase_diff], dim=1))
 
         # Process each ROW as a temporal sequence (fixed from column)
         h_rnn = h.permute(0, 2, 3, 1).reshape(B * H, W, -1)
@@ -635,15 +638,21 @@ class ReciprocityDivisor(_Task3Mixin, IGenerator, nn.Module):
 class MRFDictMatcher(_Task3Mixin, IGenerator, nn.Module):
     """Differentiable MRF dictionary matching via batched matmul.
 
-    Learnable dictionary D is matched against input signal
-    via normalised inner product.
+    The dictionary samples T1 and T2 on a two-dimensional grid. A voxel's estimate is the
+    softmax-weighted mean of its best-matching atoms' ``(T1, T2)``, both normalised to
+    ``[0, 1]`` on their log ranges. Atoms and parameter table stay learnable.
 
     Args:
         in_channels: Input channels (signal length).
-        out_channels: Output channels (parameter maps).
-        dict_size: Number of dictionary atoms.
+        out_channels: Output channels (parameter maps); channels past the two tissue
+            parameters start at zero.
+        dict_size: Upper bound on the number of dictionary atoms.
         atom_length: Length of each dictionary atom.
     """
+
+    #: Softmax sharpness: neighbouring fingerprints differ by ~1e-4 in correlation, so a value
+    #: near 1 averages the whole dictionary.
+    match_sharpness: ClassVar[float] = 1e4
 
     def __init__(
         self,
@@ -653,60 +662,16 @@ class MRFDictMatcher(_Task3Mixin, IGenerator, nn.Module):
         atom_length: int | None = None,
     ) -> None:
         super().__init__()
-        al = atom_length or in_channels
-
-        # Build physics-grounded Bloch dictionary instead of random noise
-        with torch.no_grad():
-            bloch_dict = self._build_bloch_dictionary(dict_size, al)
-
-        self.dictionary = nn.Parameter(bloch_dict)
-        self.param_map = nn.Linear(dict_size, out_channels)
-        # Zero-init param_map so dictionary matching contributes nothing at init
+        atoms, params = mrf_dictionary(atom_length or in_channels, dict_size)
+        self.dictionary = nn.Parameter(atoms)
+        self.param_map = nn.Linear(atoms.shape[0], out_channels)
         nn.init.zeros_(self.param_map.weight)
         nn.init.zeros_(self.param_map.bias)
+        with torch.no_grad():
+            k = min(2, out_channels)
+            self.param_map.weight[:k] = params[:, :k].T
         self._in_ch = in_channels
         self._out_ch = out_channels
-
-    def _build_bloch_dictionary(self, dict_size: int, atom_length: int) -> torch.Tensor:
-        """Builds an MRF dictionary using DifferentiableBlochLayer with varying flip angles."""
-        import math
-
-        from spectramr.infrastructure.physics.differentiable_bloch import (
-            DifferentiableBlochLayer,
-        )
-
-        # Log-uniform sampling of T1 and T2 typical ranges
-        t1_vals = torch.exp(torch.linspace(math.log(100), math.log(3000), dict_size)).view(
-            dict_size, 1, 1, 1
-        )
-        t2_vals = torch.exp(torch.linspace(math.log(20), math.log(500), dict_size)).view(
-            dict_size, 1, 1, 1
-        )
-        pd_map = torch.ones_like(t1_vals)
-
-        bloch = DifferentiableBlochLayer(sequence_type="SPGR")
-
-        # Transient-like fingerprint via sinusoidally varying flip angles
-        fa_schedule = torch.sin(torch.linspace(0.1, torch.pi, atom_length)) * (
-            60.0 * math.pi / 180.0
-        )
-
-        signals = []
-        for fa in fa_schedule:
-            sig = bloch(
-                t1_map=t1_vals,
-                t2_map=t2_vals,
-                pd_map=pd_map,
-                tr=10.0,
-                te=2.0,
-                flip_angle_rad=fa.item(),
-            )
-            signals.append(sig.view(dict_size))
-
-        dict_tensor = torch.stack(signals, dim=1)  # [dict_size, atom_length]
-        # Avoid zero vectors
-        dict_tensor = dict_tensor + 1e-6
-        return dict_tensor
 
     @property
     def name(self) -> str:
@@ -722,10 +687,10 @@ class MRFDictMatcher(_Task3Mixin, IGenerator, nn.Module):
         x_norm = F.normalize(x_flat, dim=-1)
 
         scores = torch.matmul(x_norm, D_norm.T)  # [B, HW, dict_size]
-        weights = F.softmax(scores * 3.0, dim=-1)
+        weights = F.softmax(scores * self.match_sharpness, dim=-1)
         params = self.param_map(weights)
 
-        result = params.permute(0, 2, 1).reshape(B, self._out_ch, H, W) + x
+        result = params.permute(0, 2, 1).reshape(B, self._out_ch, H, W)
         if marker_prior is not None and self.training:
             self._last_marker_anchor = _ensure_real_stacked(marker_prior)
 
@@ -742,7 +707,7 @@ class BSSFPPeakFinder(_Task3Mixin, IGenerator, nn.Module):
     """2D FFT magnitude peak extraction for bSSFP banding B0.
 
     When marker_prior is available, extracts the dominant banding
-    frequency from the marker's power spectrum to estimate ΔB0.
+    frequency from the observed marker's power spectrum to estimate ΔB0.
 
     Args:
         in_channels: Input channels.
@@ -772,20 +737,15 @@ class BSSFPPeakFinder(_Task3Mixin, IGenerator, nn.Module):
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         marker_prior = kwargs.get("marker_prior")
 
+        source = block_to_complex(x)
         if marker_prior is not None:
-            # Use marker power spectrum for B0 estimation
-            M_fft = fft2c(marker_prior)
-            power_real = M_fft.real.pow(2)
-            power_imag = M_fft.imag.pow(2)
-            power = torch.cat([power_real, power_imag], dim=-3)
-        else:
-            X_fft = fft2c(x)
-            power_real = X_fft.real.pow(2)
-            power_imag = X_fft.imag.pow(2)
-            power = torch.cat([power_real, power_imag], dim=-3)
-
-        if power.shape[1] != x.shape[1]:
-            power = power[:, : x.shape[1]]
+            # The observed marker carries the off-resonance; the ideal prior is the same
+            # for every scan, so it only marks where to look.
+            magnitude = block_to_complex(marker_prior).abs().amax(dim=1, keepdim=True)
+            peak = magnitude.amax(dim=(-2, -1), keepdim=True)
+            source = source * (magnitude > 0.01 * peak)
+        spectrum = fft2c(source)
+        power = torch.cat([spectrum.real.pow(2), spectrum.imag.pow(2)], dim=-3)
 
         # spec_net processes k-space peaks. Must invert to image space to prevent sinc wave artifacts.
         k_filtered = self.spec_net(power)

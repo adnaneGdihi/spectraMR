@@ -703,3 +703,14 @@ def test_composite_lpips_shares_the_entry_only_when_it_sets_a_net(monkeypatch) -
     assert with_net["adversarial"].lpips_loss.net == "squeeze"
     no_net = _gan_losses([{"name": "lpips", "weight": 0.1}])
     assert no_net["lpips"].net == "alex" and no_net["adversarial"].lpips_loss.net == "vgg"
+
+
+def test_a_strategy_only_term_cannot_be_listed_in_a_config() -> None:
+    LossBuilder._refuse_strategy_only("l1")
+    with pytest.raises(ConfigurationError, match="strategy's own term"):
+        LossBuilder._refuse_strategy_only("weighted_residual_mean")
+
+
+def test_a_config_that_lists_a_strategy_only_term_does_not_build() -> None:
+    with pytest.raises(ConfigurationError, match="strategy's own term"):
+        _gan_losses([{"name": "weighted_mse", "weight": 1.0}])

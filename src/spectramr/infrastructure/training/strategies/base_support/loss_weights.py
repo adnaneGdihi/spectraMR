@@ -8,6 +8,7 @@ import torch
 
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.loss_folding import scheduled_overrides
+from spectramr.infrastructure.training.strategies.required_losses import required_losses_for
 from spectramr.models.losses.reporting import active_loss_names, format_loss_objective
 from spectramr.models.losses.weights import (
     LossWeightTable,
@@ -48,7 +49,9 @@ def _declared_loss_keys(self) -> frozenset[str]:
             STRATEGY_MANAGED_LOSSES,
         )
 
-        keys = active_loss_names(self._weight_table) - STRATEGY_MANAGED_LOSSES
+        # A required loss is always computed, and its column carries the strategy's own name.
+        own = frozenset(required_losses_for(type(self), self.config))
+        keys = active_loss_names(self._weight_table) - STRATEGY_MANAGED_LOSSES - own
         self._declared_loss_key_cache = keys
     return keys
 

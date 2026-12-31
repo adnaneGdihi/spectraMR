@@ -18,12 +18,15 @@ from spectramr.config.schemas.sampler_sweep import SamplerSweepConfigSchema
 from spectramr.core import seeding
 from spectramr.core.run_artifacts import SAMPLER_SWEEP_JSON
 from spectramr.infrastructure.training.loop_state import LoopState
+from spectramr.infrastructure.training.strategies.eps_matching import (
+    make_alphas_cumprod,
+)
 from spectramr.infrastructure.training.strategies.field_guided_diffusion_strategy import (
     FieldGuidedDiffusionStrategy,
-    make_alphas_cumprod,
 )
 from spectramr.pipelines.sampler_sweep_pass import point_name, run_sampler_sweep
 from tests.utils.config_block_stub import block_stub
+from tests.utils.weight_table_stub import declare
 
 
 class _EpsStandIn(torch.nn.Module):
@@ -42,6 +45,7 @@ def _strategy(axis: str, values: list[float]) -> FieldGuidedDiffusionStrategy:
     strat._fgd_timesteps, strat._fgd_schedule = 100, "cosine"
     strat._fgd_guidance_prob, strat._fgd_guidance_scale, strat._fgd_sampling_steps = 0.1, 3.0, 8
     strat._acp_cache = {}
+    strat.device = torch.device("cpu")
     strat.loop_state = LoopState()  # the seam the training loop advances
     acp = make_alphas_cumprod(100, "cosine", device=torch.device("cpu"), dtype=torch.float32)
     strat.env = types.SimpleNamespace(generator=_EpsStandIn(acp))
@@ -56,7 +60,7 @@ def _strategy(axis: str, values: list[float]) -> FieldGuidedDiffusionStrategy:
     )
     strat.state = types.SimpleNamespace(config=cfg)
     strat.config = cfg
-    return strat
+    return declare(strat, eps_matching=1.0)
 
 
 class _Loop:

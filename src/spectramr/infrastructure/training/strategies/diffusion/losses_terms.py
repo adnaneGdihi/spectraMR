@@ -160,11 +160,12 @@ def loss_terms(self, ctx):
         if is_latent_diffusion and noise is not None
         else None
     )
-    train_metrics = self._compute_training_metrics(
-        pred=hr_fakes_for_loss,
-        target=target_for_loss,
-        config=self.config,
-        current_step=current_step,
-    )
-    self._loss_dict_reuse.update(train_metrics)
+    if ctx.train_pair_is_image:
+        train_metrics = self._compute_training_metrics(
+            pred=hr_fakes_for_loss,
+            target=target_for_loss,
+            config=self.config,
+            current_step=current_step,
+        )
+        self._loss_dict_reuse.update(train_metrics)
     ctx.current_step = current_step

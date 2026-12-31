@@ -31,7 +31,7 @@ import torch.nn as nn
 
 from spectramr.config.schemas.child_node import ChildNode, child_node
 from spectramr.models.child_slots import ChildSlot
-from spectramr.models.factories.child_builder import build_child
+from spectramr.models.construction.child_builder import build_child
 from spectramr.models.forwarded_signature import reports_backbone_signature
 from spectramr.models.registry import register_model
 
@@ -259,6 +259,11 @@ class SCASModel(_BackboneAlias):
 )
 class GenericDiffusion(_BackboneAlias):
     """Generic diffusion alias for EDM and similar variants."""
+
+    @property
+    def consumes_time(self) -> bool:
+        """Whether a noise level changes the output, as the backbone declares it."""
+        return bool(getattr(self.backbone, "consumes_time", True))
 
 
 __all__ = [

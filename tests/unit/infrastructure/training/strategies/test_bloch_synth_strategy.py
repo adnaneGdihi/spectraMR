@@ -69,7 +69,7 @@ def _batch():
 def test_inline_terms_present_and_finite() -> None:
     s = _make_strategy()
     out = s._compute_losses_impl(input_batch=_batch())
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
     for k in (
         "loss_bloch_source_consistency",
         "loss_dispersion_prior",
@@ -92,10 +92,10 @@ def test_curriculum_override_drives_seg_weight() -> None:
     batch = _batch()
 
     s.loop_state.loss_weight_overrides = {}
-    total_base = float(s._compute_losses_impl(input_batch=batch)["loss_total"])
+    total_base = float(s._compute_losses_impl(input_batch=batch)["g_total_loss"])
 
     s.loop_state.loss_weight_overrides = {"seg_consistency": 5.0}
-    total_hi = float(s._compute_losses_impl(input_batch=batch)["loss_total"])
+    total_hi = float(s._compute_losses_impl(input_batch=batch)["g_total_loss"])
 
     assert total_hi > total_base
 
@@ -171,7 +171,7 @@ def test_paired_l1_follows_its_declared_weight() -> None:
     one = s._compute_losses_impl(input_batch=batch)
     s._loss_weight_table = weight_table({"l1": 3.0})
     three = s._compute_losses_impl(input_batch=batch)
-    gap = float(three["loss_total"] - one["loss_total"])
+    gap = float(three["g_total_loss"] - one["g_total_loss"])
     assert gap == pytest.approx(2.0 * float(one["loss_paired"]), rel=1e-4)
 
 

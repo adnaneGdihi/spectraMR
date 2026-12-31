@@ -57,6 +57,7 @@ class _SpyComputer:
 def _s2v(iteration: int) -> tuple[Any, _SpyComputer]:
     """A strategy stitched with only what ``_compute_losses_impl`` touches."""
     s = SliceToVolumeStrategy.__new__(SliceToVolumeStrategy)
+    s.config = None
     spy = _SpyComputer()
     s.loss_computer = spy
     s.loop_state = LoopState(iteration=iteration, epoch=3)
@@ -235,3 +236,8 @@ def test_loss_computer_scores_the_acquired_slices_of_a_depth_last_batch() -> Non
     for b in range(2):
         for d in range(3):
             assert torch.equal(got[b * 3 + d], target[b, :, :, :, d])
+
+
+def test_declared_losses_are_folded_by_the_loss_computer() -> None:
+    assert SliceToVolumeStrategy.inline_losses == frozenset()
+    assert SliceToVolumeStrategy.folds_image_losses is True

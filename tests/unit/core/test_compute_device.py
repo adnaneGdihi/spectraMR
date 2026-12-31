@@ -231,3 +231,30 @@ class TestCudaIndexRange:
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
         assert resolve_torch_device("cuda", pipeline="train").device == "cuda"
+
+
+# ── SPECTRAMR_DEVICE: the device of a run that names none ─────────────
+
+
+def _named(spec, env, cuda=True):
+    return resolve_compute_device(
+        spec, pipeline="train", cuda_available=cuda, environ={"SPECTRAMR_DEVICE": env}
+    )
+
+
+def test_the_environment_names_the_device_of_a_run_that_names_none() -> None:
+    for spec in (None, "", "auto", " AUTO "):
+        d = _named(spec, " CPU ")
+        assert (d.device, d.cpu_opt_in, d.source) == ("cpu", True, "env:SPECTRAMR_DEVICE")
+    assert _named("auto", "").source == "unspecified"
+
+
+def test_a_device_the_run_names_wins_over_the_environment() -> None:
+    assert _named("cuda", "cpu").device == "cuda"
+
+
+def test_the_environment_is_held_to_the_same_rules() -> None:
+    with pytest.raises(AcceleratorRequiredError):
+        _named("auto", "cuda", cuda=False)
+    with pytest.raises(ValueError, match="tpu"):
+        _named("auto", "tpu")

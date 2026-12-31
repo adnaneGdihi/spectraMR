@@ -50,6 +50,7 @@ def calibration_fact(settings: Any) -> CalibrationFact | None:
     """The fact for an arm whose model takes coil maps; ``None`` for any other model."""
     from spectramr.infrastructure.physics.calibration_core import (
         calibration_admission,
+        calibration_rows,
         declared_calibration_region,
         effective_estimation,
     )
@@ -73,7 +74,7 @@ def calibration_fact(settings: Any) -> CalibrationFact | None:
         return read["core"]
 
     try:
-        admission = calibration_admission(True, region, estimation, core)
+        admission = calibration_admission(True, region, estimation, core, calibration_rows(doc))
         method, acs = read.get("estimation") or estimation()
     except Exception as exc:  # observe-only: the audit reports it itself
         return CalibrationFact(region, None, None, None, None, errors=(("admission", _error(exc)),))

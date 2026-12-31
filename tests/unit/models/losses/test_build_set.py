@@ -97,7 +97,7 @@ def test_stargan_diversity_is_computed_inline_not_built() -> None:
         # A written weight is a declaration even with the gate left at its default.
         ({"gan": {"lambda_r1": 1.0}}, "losses.gan.lambda_r1"),
         (
-            {"output_domain": "image", "image_losses": [{"name": "r1_regularization", "weight": 10.0}]},
+            {"policy": {"output_domain": "image"}, "image_losses": [{"name": "r1_regularization", "weight": 10.0}]},
             "losses.image_losses[r1_regularization].weight",
         ),
     ],
@@ -112,8 +112,8 @@ def test_each_shape_of_r1_request_is_reported(losses: dict, source: str) -> None
         {},
         {"gan": {"enable_r1": False, "lambda_r1": 1.0}},
         {"gan": {"enable_r1": True, "lambda_r1": 0.0}},
-        {"output_domain": "image", "image_losses": [{"name": "r1_regularization", "weight": 10.0, "enabled": False}]},
-        {"output_domain": "image", "image_losses": [{"name": "l2", "weight": 1.0}]},
+        {"policy": {"output_domain": "image"}, "image_losses": [{"name": "r1_regularization", "weight": 10.0, "enabled": False}]},
+        {"policy": {"output_domain": "image"}, "image_losses": [{"name": "l2", "weight": 1.0}]},
     ],
 )
 def test_an_inactive_or_absent_r1_is_not_a_request(losses: dict) -> None:
@@ -143,3 +143,13 @@ def test_a_declared_lambda_kl_builds_no_module() -> None:
     )
     assert declared_build_set(cfg) == {"l2": 1.0}
     assert build_loss_weight_table(cfg)["kl"].weight == pytest.approx(1e-4)
+
+
+@pytest.mark.parametrize(
+    "name", ["physics_informed", "parallel_imaging_kspace", "biophysical_flow", "snr_preserving"]
+)
+def test_loss_no_strategy_computes_is_not_exempt_from_the_builder(name):
+    """Listed as strategy-managed with no computing strategy, a declaration was dropped silently."""
+    from spectramr.models.losses.build_set import STRATEGY_MANAGED_LOSSES
+
+    assert name not in STRATEGY_MANAGED_LOSSES

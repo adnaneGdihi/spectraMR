@@ -16,8 +16,16 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from spectramr.infrastructure.reporting.legend import sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
-from spectramr.infrastructure.reporting.style import save_figure, use_default_style
+from spectramr.infrastructure.reporting.palette import INK, REFERENCE, SERIES
+from spectramr.infrastructure.reporting.style import (
+    column_width,
+    panel_label,
+    panel_letter,
+    save_figure,
+    use_default_style,
+)
 
 
 def _normal_qq(residuals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -65,52 +73,56 @@ def make(
     residuals = pred - targ
 
     use_default_style()
-    fig, axes = plt.subplots(2, 2, figsize=(4.8, 4.0))
+    fig, axes = plt.subplots(2, 2, figsize=(column_width("onehalf"), 3.7))
     (ax_rf, ax_qq), (ax_hi, ax_ac) = axes
 
     # (a) residuals vs fitted
-    ax_rf.scatter(pred, residuals, s=8, alpha=0.6)
-    ax_rf.axhline(0, color="#888", linewidth=0.6)
-    ax_rf.set_xlabel("fitted")
+    ax_rf.scatter(pred, residuals, s=6, color=SERIES, alpha=0.45, linewidths=0, rasterized=True)
+    ax_rf.axhline(0, color=REFERENCE, linewidth=0.6)
+    ax_rf.set_xlabel("fitted value")
     ax_rf.set_ylabel("residual")
-    ax_rf.set_title("(a) residuals vs fitted", fontsize=8)
+    ax_rf.set_title("Residual vs fitted")
 
     # (b) Q-Q plot
-    th, sr = _normal_qq(residuals)
-    ax_qq.scatter(th, sr, s=8, alpha=0.6)
+    mu, sig = float(residuals.mean()), float(residuals.std(ddof=1)) if residuals.size > 1 else 0.0
+    # raw residuals against N(0, 1) leave the diagonal for their scale alone
+    th, sr = _normal_qq((residuals - mu) / sig if sig > 0 else residuals - mu)
+    ax_qq.scatter(th, sr, s=6, color=SERIES, alpha=0.45, linewidths=0, rasterized=True)
     lim = [min(th.min(), sr.min()), max(th.max(), sr.max())]
-    ax_qq.plot(lim, lim, "--", color="#888", linewidth=0.6)
-    ax_qq.set_xlabel("theoretical (N(0,1))")
-    ax_qq.set_ylabel("sample")
-    ax_qq.set_title("(b) Q-Q plot", fontsize=8)
+    ax_qq.plot(lim, lim, "--", color=REFERENCE, linewidth=0.6)
+    ax_qq.set_xlabel("normal quantile")
+    ax_qq.set_ylabel("standardised residual")
+    ax_qq.set_title("Normal Q-Q")
 
     # (c) histogram + normal fit
-    ax_hi.hist(residuals, bins=40, density=True, alpha=0.7, color="#56B4E9")
-    mu, sig = residuals.mean(), residuals.std()
+    ax_hi.hist(residuals, bins=40, density=True, color=SERIES, alpha=0.35)
     if sig > 0:
         x = np.linspace(residuals.min(), residuals.max(), 200)
         ax_hi.plot(
             x,
             np.exp(-0.5 * ((x - mu) / sig) ** 2) / (sig * np.sqrt(2 * np.pi)),
-            color="black",
-            linewidth=0.8,
+            color=INK,
+            linewidth=1.0,
         )
     ax_hi.set_xlabel("residual")
     ax_hi.set_ylabel("density")
-    ax_hi.set_title(f"(c) histogram (μ={mu:.2g}, σ={sig:.2g})", fontsize=8)
+    ax_hi.set_title("Distribution")
 
     # (d) ACF
     acf = _acf(residuals, n_lags=min(30, len(residuals) // 4))
-    ax_ac.bar(np.arange(len(acf)), acf, width=0.7, color="#0072B2")
-    ax_ac.axhline(0, color="#888", linewidth=0.6)
+    ax_ac.bar(np.arange(len(acf)), acf, width=0.6, color=SERIES)
+    ax_ac.axhline(0, color=REFERENCE, linewidth=0.6)
     if len(residuals) > 0:
         ci95 = 1.96 / np.sqrt(len(residuals))
-        ax_ac.axhline(ci95, linestyle=":", color="#888", linewidth=0.6)
-        ax_ac.axhline(-ci95, linestyle=":", color="#888", linewidth=0.6)
+        ax_ac.axhline(ci95, linestyle=":", color=REFERENCE, linewidth=0.6)
+        ax_ac.axhline(-ci95, linestyle=":", color=REFERENCE, linewidth=0.6)
     ax_ac.set_xlabel("lag")
-    ax_ac.set_ylabel("ACF")
-    ax_ac.set_title("(d) residual ACF", fontsize=8)
+    ax_ac.set_ylabel("autocorrelation")
+    ax_ac.set_title("Autocorrelation")
 
+    for i, ax in enumerate(axes.ravel()):
+        panel_label(ax, panel_letter(i))
+        sparse_ticks(ax)
     fig.tight_layout()
     if metadata is not None:
         stamp_figure(fig, metadata)

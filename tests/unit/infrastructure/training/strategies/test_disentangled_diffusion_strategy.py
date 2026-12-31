@@ -75,6 +75,16 @@ def test_validation_samples_with_the_registered_model_and_scores_it():
     assert "val_psnr" in metrics
 
 
+def test_val_mse_is_the_registered_mse_and_val_loss_the_configured_loss():
+    strategy = _make_strategy()
+    metrics = strategy.validation_step({"input": torch.ones(2, 1, 8, 8)})
+    call = vars(strategy)["loss_computer"].compute.call_args.kwargs
+    expected = (call["pred"] - call["target"]).pow(2).mean().item()
+    assert metrics["val_loss"] == 0.25
+    assert abs(metrics["val_mse"] - expected) < 1e-6
+    assert metrics["val_mse"] != metrics["val_loss"]
+
+
 def test_validation_loss_is_weighted_at_the_live_iteration():
     """A loss warmup gates on the iteration, so a defaulted 0 would hold it closed."""
     strategy = _make_strategy()

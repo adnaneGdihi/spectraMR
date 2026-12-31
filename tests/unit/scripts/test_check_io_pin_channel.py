@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import tomllib
 
 SPEC = importlib.util.spec_from_file_location(
     "check_io_pin_channel",
@@ -70,3 +71,33 @@ def test_read_pin_shapes():
     idx = {"project": {"dependencies": ["numpy", "spectramr_io>=0.1,<0.2"]}}
     assert gate.read_pin(idx)["kind"] == "index"
     assert gate.read_pin({})["kind"] == "missing"
+
+
+def lock(asked: str = DEVC, resolved: str = DEVC, required: str = DEVC) -> dict:
+    url = "https://github.com/adnaneGdihi/spectramr_io?rev="
+    needs = [{"name": "spectramr-io", "git": url + required}]
+    return {
+        "package": [
+            {"name": "spectramr", "metadata": {"requires-dist": needs}},
+            {"name": "spectramr-io", "source": {"git": f"{url}{asked}#{resolved}"}},
+        ]
+    }
+
+
+def test_a_lock_on_the_pinned_commit_is_valid():
+    assert gate.lock_violations(git(DEVC), lock()) == []
+    assert gate.lock_violations({"kind": "index", "spec": "spectramr-io>=0.1"}, {}) == []
+
+
+def test_a_lock_that_names_another_commit_is_refused():
+    assert "resolves to `cccc" in gate.lock_violations(git(DEVC), lock(resolved=SIDE))[0]
+    assert "resolves to ``" in gate.lock_violations(git(DEVC), lock(resolved=""))[0]
+    assert "asks for `cccc" in gate.lock_violations(git(DEVC), lock(asked=SIDE))[0]
+    assert "asks for `cccc" in gate.lock_violations(git(DEVC), lock(required=SIDE))[0]
+    assert "0 entries" in gate.lock_violations(git(DEVC), {"package": []})[0]
+
+
+def test_the_tracked_lock_is_on_the_pin():
+    root = pathlib.Path(__file__).resolve().parents[3]
+    pin, tracked = (tomllib.loads((root / n).read_text()) for n in ("pyproject.toml", "uv.lock"))
+    assert gate.lock_violations(gate.read_pin(pin), tracked) == []

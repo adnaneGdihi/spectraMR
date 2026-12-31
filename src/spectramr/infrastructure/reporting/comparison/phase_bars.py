@@ -15,7 +15,9 @@ import numpy as np
 import pandas as pd
 from matplotlib.patches import Patch
 
+from ..legend import reserve_legend_space
 from ..metadata import RunMetadata
+from ..palette import MUTED
 from ._bars import GAP, HATCH, arm_colours, decorate, draw_bar, grouped_positions, wrap_label
 from ._grid import MAX_PANELS, new_grid, write_chunks
 from .metric_bars import _label
@@ -59,21 +61,21 @@ def _draw(chunk, table, arms):
                 )
         decorate(ax, positions, spans, layout, tick_labels=False, headers=False)
         ax.set_xticks([sum(spans[PHASE_NAMES[p]]) / 2 for p in phases])
-        ax.set_xticklabels([_tick(one, p) for p in phases], fontsize=6)
+        ax.set_xticklabels([_tick(one, p) for p in phases])
         ax.set_ylabel(wrap_label(_label(metric)))
     fig.legend(
-        handles=[Patch(facecolor=colours[a], edgecolor="#555555", label=a) for a in arms],
+        handles=[Patch(facecolor=colours[a], edgecolor=MUTED, label=a) for a in arms],
         loc="lower center",
         ncol=min(len(arms), 6),
         frameon=False,
-        fontsize="x-small",
+        fontsize="small",
     )
     fig.suptitle(
         "bars start at zero; whisker: one SD of rows, slices or cases; hatched: inference; "
         "read differences between arms, not between phases",
-        fontsize="x-small",
+        fontsize="small",
     )
-    fig.tight_layout(rect=(0, 0.07, 1, 0.93))
+    fig.tight_layout(rect=(0, reserve_legend_space(fig), 1, 1))
     return fig
 
 

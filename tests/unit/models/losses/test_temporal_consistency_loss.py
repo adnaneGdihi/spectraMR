@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.config.schemas.loss import LossComponentConfig, LossConfigSchema
+from spectramr.config.settings import TrainingSettings
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.training.builders.loss_builder import LossBuilder
 from spectramr.models.losses.registry import LossRegistry
@@ -20,21 +20,19 @@ def _moving_series(frames: int = 4, size: int = 8) -> torch.Tensor:
     return series
 
 
-class _ConfigShim:
-    def __init__(self, losses: LossConfigSchema) -> None:
-        self.losses = losses
-        self.objectives = None
-        self.training = None
-        self.training_mode = "reconstruction"
-        self.deep_supervision_weight = 0.0
-
-
 def _build(**kwargs: object) -> LossBuilder:
-    entry = LossComponentConfig(
-        name="temporal_consistency", weight=1.0, enabled=True, kwargs=kwargs
+    entry = {"name": "temporal_consistency", "weight": 1.0, "kwargs": kwargs}
+    config = TrainingSettings.settings_from_dict(
+        {
+            "model": {"model_type": "unet"},
+            "data": {"dataset_type": "synthetic"},
+            "optimization": {},
+            "logging": {},
+            "training": {"training_mode": "reconstruction"},
+            "losses": {"policy": {"output_domain": "image"}, "image_losses": [entry]},
+        }
     )
-    losses = LossConfigSchema(policy={"output_domain": "image"}, image_losses=[entry])
-    builder = LossBuilder(_ConfigShim(losses), device="cpu")  # type: ignore[arg-type]
+    builder = LossBuilder(config, device="cpu")
     builder._build_list_based_losses()
     return builder
 

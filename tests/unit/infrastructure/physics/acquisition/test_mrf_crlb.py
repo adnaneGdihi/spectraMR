@@ -14,9 +14,6 @@ from spectramr.infrastructure.physics.acquisition.mrf_crlb import (
     relative_crlb,
     sample_log_uniform_prior,
 )
-from spectramr.infrastructure.physics.fisher_efficient_fingerprinting import (
-    cramer_rao_lower_bound,
-)
 
 
 def _pulse(n: int = 6) -> torch.Tensor:
@@ -85,13 +82,6 @@ def test_t2_sensitivity_is_not_collinear_with_the_signal() -> None:
     assert relative_crlb(jac).max() < 1e3 < relative_crlb(spoiled).min()
 
 
-def test_relative_crlb_matches_the_general_certificate() -> None:
-    pulse = _pulse(12)
-    t1 = torch.tensor([800.0], dtype=torch.float64)
-    t2 = torch.tensor([80.0], dtype=torch.float64)
-    _, jac = ir_fisp_signal_and_jacobian(pulse, t1, t2, te_ms=2.0)
-    general = cramer_rao_lower_bound(jac[0]).double()[:2].sum()
-    assert relative_crlb(jac)[0].item() == pytest.approx(general.item(), rel=1e-4)
 
 
 def test_objective_carries_gradient_to_the_pulse() -> None:

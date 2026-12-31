@@ -5,10 +5,11 @@ import argparse
 import pytest
 
 from spectramr.cli.adapter_bank_flags import (
+    ADAPTER_BANK_FLAGS,
     adapter_bank_from_args,
     add_adapter_bank_flags,
-    refuse_adapter_bank,
 )
+from spectramr.cli.flag_refusal import refuse_flags
 
 pytestmark = pytest.mark.unit
 
@@ -56,10 +57,12 @@ def test_an_unknown_axis_is_refused_by_the_parser():
 
 def test_a_route_that_ignores_the_bank_refuses_it():
     with pytest.raises(SystemExit, match="--test-split"):
-        refuse_adapter_bank(
-            _args("--adapter-bank", "d", "--adapter-match", "field"), "--test-split"
+        refuse_flags(
+            _args("--adapter-bank", "d", "--adapter-match", "field"),
+            "--test-split",
+            ADAPTER_BANK_FLAGS,
         )
-    refuse_adapter_bank(_args(), "--test-split")
+    refuse_flags(_args(), "--test-split", ADAPTER_BANK_FLAGS)
 
 
 def _cold(code: str):

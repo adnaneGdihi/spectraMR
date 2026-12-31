@@ -60,19 +60,19 @@ _KEPT_MEASUREMENT = {
     "keep_measurement": "validation",
 }
 
-_HEAD = ["EnsureSpatialConsistency", "_ResampleToReferenceTransform"]
+_HEAD = ["_ResampleToReferenceTransform", "EnsureSpatialConsistency"]
 _TAIL = ["EnsureSpatialConsistency", "_SyncSubjectAttributes"]
 
 EXPECTED = {
     ("multi_echo_graph", "train"): [
-        "EnsureSpatialConsistency", "BundleMultiEcho", "_ResampleToReferenceTransform",
+        "BundleMultiEcho", "_ResampleToReferenceTransform", "EnsureSpatialConsistency",
         "_EnsureMinimumSpatialSize", "ComplexToRealTransform", "KSpaceNormalizationTransform",
         "PhysicsInformedMasking", "GraphEncodingTransform", "EnsureSpatialConsistency",
         "SyntheticLesionTransform", "RetrospectiveImageUndersampling",
         "_SyncSubjectAttributes",
     ],
     ("multi_echo_graph", "val"): [
-        "EnsureSpatialConsistency", "BundleMultiEcho", "_ResampleToReferenceTransform",
+        "BundleMultiEcho", "_ResampleToReferenceTransform", "EnsureSpatialConsistency",
         "_EnsureMinimumSpatialSize", "ComplexToRealTransform", "KSpaceNormalizationTransform",
         "PhysicsInformedMasking", "GraphEncodingTransform", "_ValDebugStats",
         "EnsureSpatialConsistency", "RetrospectiveImageUndersampling",
@@ -125,7 +125,7 @@ def _names(chain: tio.Compose) -> list[str]:
 
 @pytest.mark.parametrize(("config", "role"), sorted(EXPECTED))
 def test_the_table_builds_the_recorded_chain(config: str, role: str) -> None:
-    chain = build_transform_chain(TransformChainConfig(**CONFIGS[config]), role)
+    chain = build_transform_chain(TransformChainConfig(**CONFIGS[config]), role)  # ty: ignore[invalid-argument-type]
     assert _names(chain) == EXPECTED[(config, role)]
 
 

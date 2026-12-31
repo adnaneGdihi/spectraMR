@@ -29,7 +29,7 @@ from spectramr.data.plane.project.traced_compose import TracedCompose
 from spectramr.data.plane.samplers import UniformSampler
 from spectramr.data.plane.subject import Subject
 from spectramr.data.plane.transform import Transform
-from spectramr.data.plane_spec.queue_guards import first_per_layout, header_layouts
+from spectramr.data.plane_spec.header_layouts import first_per_layout, header_layouts
 from spectramr.data.precision import active_precision
 from spectramr.data.stage_common.stage_keys import COIL_MAPS_KEY
 from spectramr.data.subject_keys import ACS_SAMPLED_FRACTION_KEY, CALIBRATION_SOURCE_KEY

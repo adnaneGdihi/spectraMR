@@ -642,6 +642,7 @@ def run_baseline_evaluation(
 
     results: list[BaselineResult] = []
 
+    networks: dict = {}
     for task in tasks:
         loaded = load_baseline_generator(
             task.spec.method,
@@ -651,6 +652,7 @@ def run_baseline_evaluation(
             target_domain=task.target_domain,
             resnet_kwargs=resnet_kwargs,
             stargan_kwargs=stargan_kwargs,
+            cache=networks,
         )
         prov = {
             **base_provenance,

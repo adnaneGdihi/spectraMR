@@ -211,27 +211,7 @@ class MetaTTA(nn.Module):
         return self.base_model(x)
 
 
-def create_meta_tta(
-    base_model: nn.Module,
-    meta_hidden_dim: int = 20,
-) -> MetaTTA:
-    """Factory function for Meta-TTA.
-
-    Args:
-        base_model: Model to wrap
-        meta_hidden_dim: Meta-optimizer dimension
-
-    Returns:
-        Configured Meta-TTA wrapper
-    """
-    return MetaTTA(
-        base_model=base_model,
-        meta_hidden_dim=meta_hidden_dim,
-    )
-
-
 __all__ = [
     "MetaOptimizer",
     "MetaTTA",
-    "create_meta_tta",
 ]

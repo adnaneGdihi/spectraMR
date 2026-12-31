@@ -639,6 +639,14 @@ def build_optimizer_from_spec(spec: OptimizerSpec, model_or_params: Any) -> Any:
         params = model_or_params
         kwargs = dict(spec.params)
 
+    decay = float(spec.params.get("weight_decay", 0.0))
+    if isinstance(model_or_params, nn.Module) and (decay > 0 or spec.param_groups):
+        from spectramr.infrastructure.training.weight_decay_exclusion import (
+            exempt_from_weight_decay,
+        )
+
+        params = exempt_from_weight_decay(params, model_or_params, decay)
+
     if spec.weight_decay_exclude:
         if not isinstance(model_or_params, nn.Module):
             raise OptimizerConfigurationError(
@@ -653,7 +661,7 @@ def build_optimizer_from_spec(spec: OptimizerSpec, model_or_params: Any) -> Any:
             params,
             model_or_params,
             spec.weight_decay_exclude,
-            default_weight_decay=float(spec.params.get("weight_decay", 0.0)),
+            default_weight_decay=decay,
         )
 
     optimizer = OptimizerRegistry.create(spec.name, params, lr=spec.lr, **kwargs)

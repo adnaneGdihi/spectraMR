@@ -123,7 +123,7 @@ def _build_physics_transform(
         raise ValueError(
             f"[PHYSICS] trajectory_type={config.trajectory_type!r} is accepted but "
             f"has no simulation path. Add it to NON_CARTESIAN_TRAJECTORIES and to "
-            f"trajectory_dispatch.get_trajectory, or remove it from TRAJECTORY_TYPES."
+            f"spectramr_io.masks.trajectory, or remove it from TRAJECTORY_TYPES."
         )
     # [SSOT] If acceleration is 1 (default), use key rename transform (no masking).
     # The actual masking is done by training strategies (e.g., DiffusionTrainingStrategy).

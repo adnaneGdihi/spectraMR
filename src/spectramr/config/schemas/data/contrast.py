@@ -35,9 +35,7 @@ class MultiContrastConfigSchema(BaseModel):
       where every sample contains *all* contrasts). Does not use ``contrast_idx``.
     """
 
-    # extra="ignore" so v6.1 additive sub-fields don't break v6.0 YAMLs that
-    # carry stray keys; explicit fields below still type-check at load time.
-    model_config = ConfigDict(protected_namespaces=(), extra="ignore", frozen=True)
+    model_config = ConfigDict(protected_namespaces=(), extra="forbid", frozen=True)
 
     enabled: bool = Field(
         default=False,
@@ -179,7 +177,7 @@ class ContrastConfigSchema(BaseModel):
           keywords: ['64mt', 'ulf', 'lf']
     """
 
-    model_config = ConfigDict(protected_namespaces=(), extra="ignore", frozen=True)
+    model_config = ConfigDict(protected_namespaces=(), extra="forbid", frozen=True)
 
     name: str = Field(
         ..., description="Contrast identifier (e.g., 'T1w', 'T2w', 'ULF_64mT', 'HF_3T')"
@@ -229,7 +227,7 @@ class ManifestRoleConfigSchema(BaseModel):
               key: "sensitivity_maps"
     """
 
-    model_config = ConfigDict(protected_namespaces=(), extra="ignore", frozen=True)
+    model_config = ConfigDict(protected_namespaces=(), extra="forbid", frozen=True)
 
     # Input manifests (can be multiple for SSL)
     inputs: list[dict[str, str]] = Field(

@@ -216,7 +216,7 @@ def train_one_step(ctx: LoopContext, iteration) -> StepOutcome | None:
             logger.error(f"[Pipeline] Training Step Failed at iter {iteration}: {e}")
         logger.error("Training Step Failed", exc_info=True)
         raise
-    ctx.batch = batch
+    ctx.batch = None
     ctx.diverged_at = diverged_at
     ctx.losses_history = losses_history
     return StepOutcome.CONTINUE

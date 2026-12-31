@@ -258,6 +258,7 @@ class TrainingEnvironmentDirector(ParallelResolutionMixin):
             device=self._device,
             config=self._config,
             ema=ema_model,
+            generator_weights=model_builder.generator_weights,
         )
 
         logger.info("Training environment built successfully!")

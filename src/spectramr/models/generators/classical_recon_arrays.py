@@ -1,6 +1,6 @@
 """Who owns each array a ``spectramr_io`` solver reads: a config block or a batch key.
 
-An array with no owner here is refused; so is a coupled axis no loader delivers.
+An array with no owner here is refused.
 """
 
 from __future__ import annotations
@@ -11,79 +11,43 @@ from typing import Any, NamedTuple
 import torch
 
 from spectramr.data.index.quantitative_records import INPUT_MAP_KEYS
-from spectramr.data.index.scan_records import inline_defaults
+from spectramr.data.index.scan_records import RECORD_SERIES, inline_defaults
 from spectramr.infrastructure.physics.signal_models.flow_encoding import encoding_directions
+from spectramr.models.generators.classical_recon_axes import DELIVERED_AXES
 from spectramr.models.generators.classical_recon_scan import scan_values
+from spectramr.models.generators.classical_recon_thermometry import DRIFT_REFERENCE
 
 __all__ = [
     "ARRAY_OWNERS",
-    "DELIVERED_AXES",
-    "KSPACE_SERIES",
+    "SERIES_MAPS",
     "ArrayOwner",
-    "AxisOwner",
     "arrays_to_collect",
+    "map_channels",
     "mixed_units",
     "solver_arrays",
+    "stack_maps",
     "target_map_stack",
 ]
 
-
-class AxisOwner(NamedTuple):
-    """The loader route that serves a coupled axis as its own dim, to methods of ``domain``."""
-
-    domain: str
-    key: str
-    declared: Callable[[Any], bool]
+#: Maps with one plane per image of the series: such a map fills as many channels.
+SERIES_MAPS = frozenset({"temperature"})
 
 
-def _contrast_series(data: Any) -> bool:
-    # The quantitative loader stacks one input path per echo, b-value or flip angle on the
-    # channel axis.
-    block = data.quantitative
-    return data.dataset_type == "quantitative" and block.enabled and block.input_source != "maps"
-
-
-_CONTRAST_SERIES = AxisOwner(
-    "image",
-    "data.dataset_type: quantitative (quantitative.enabled, input_source: contrasts)",
-    _contrast_series,
-)
-
-#: The one loader of undersampled k-space series, with exact images to score against.
-KSPACE_SERIES = "flow_synthetic"
-
-_KSPACE_SERIES = AxisOwner(
-    "kspace",
-    f"data.dataset_type: {KSPACE_SERIES} (flow_synthetic.enabled)",
-    lambda data: data.dataset_type == KSPACE_SERIES and data.flow_synthetic.enabled,
-)
-
-#: The one map route whose loader serves the region mask such a method needs.
-_VOLUME = AxisOwner(
-    "image",
-    "data.dataset_type: quantitative (quantitative.enabled, target_maps: [chi])",
-    lambda data: _contrast_series(data) and "chi" in data.quantitative.target_maps,
-)
-
-DELIVERED_AXES: dict[str, AxisOwner] = {
-    "echo": _CONTRAST_SERIES,
-    "diffusion_encoding": _CONTRAST_SERIES,
-    "flip_angle": _CONTRAST_SERIES,
-    "frame": _KSPACE_SERIES,
-    "slice": _VOLUME,
-    "velocity_encoding": _KSPACE_SERIES,
-}
+def map_channels(maps: Sequence[str], images: int) -> int:
+    """The channels ``maps`` fill for a series of ``images``."""
+    return sum(images if name in SERIES_MAPS else 1 for name in maps)
 
 
 class ArrayOwner(NamedTuple):
-    """``unit`` is what the owner declares; ``key`` is what to set. ``trial(data)`` is a value for
-    the audit's solve of one item of 4 x 4 voxels, ``None`` where only the records know it."""
+    """``unit`` is what the owner declares; ``key`` is what to set. ``trial`` is a value for
+    the audit's solve of one item of 4 x 4 voxels, from the values one record states; it, or its
+    value, is ``None`` where neither says it."""
 
     unit: str
     key: str
     declared: Callable[[Any], bool]
     value: Callable[[Any, Mapping[str, Any]], torch.Tensor]
-    trial: Callable[[Any], torch.Tensor] | None = None
+    trial: Callable[[Any, Mapping[str, Any]], torch.Tensor | None] | None = None
 
 
 def _scan_values(field: str, unit: str = "ms") -> ArrayOwner:
@@ -94,7 +58,46 @@ def _scan_values(field: str, unit: str = "ms") -> ArrayOwner:
         return torch.tensor(scan_values(data)[field], dtype=torch.float32)
 
     key = f"data.acquisition_metadata (enabled, source: yaml_inline, defaults.{field})"
-    return ArrayOwner(unit, key, declared, value, lambda data: value(data, {}))
+    return ArrayOwner(unit, key, declared, value, value)
+
+
+def _series_values(record_key: str, unit: str, scale: float = 1.0) -> ArrayOwner:
+    """One value per image, stated in the config or by each record; ``scale`` gives ``unit``."""
+    batch_key, field, _ = RECORD_SERIES[record_key]
+
+    def known(data: Any, batch: Mapping[str, Any]) -> torch.Tensor | None:
+        if (own := batch.get(batch_key)) is not None:
+            return scale * _shared(own, record_key).to(torch.float32)
+        values = scan_values(data).get(field)
+        return None if values is None else scale * torch.tensor(values, dtype=torch.float32)
+
+    def value(data: Any, batch: Mapping[str, Any]) -> torch.Tensor:
+        if (values := known(data, batch)) is None:
+            raise ValueError(
+                f"classical_recon: the batch holds no {batch_key!r}: each record states "
+                f"{record_key}, or data.acquisition_metadata.defaults.{field} does for all."
+            )
+        return values
+
+    def declared(data: Any) -> bool:
+        block = data.acquisition_metadata
+        return field in inline_defaults(block) or (block.enabled and field in block.fields)
+
+    key = (
+        f"data.acquisition_metadata (enabled, source: yaml_inline, defaults.{field}; or fields: "
+        f"[{field}] and {record_key} in every record)"
+    )
+    return ArrayOwner(unit, key, declared, value, known)
+
+
+def _shared(values: torch.Tensor, name: str) -> torch.Tensor:
+    """The one row of a batch's ``values``, which its samples must share."""
+    if values.ndim < 2:
+        return values
+    # One row has nothing to differ from: no host read.
+    if len(values) > 1 and not bool((values == values[0]).all()):
+        raise ValueError(f"classical_recon: the samples of a batch must share their {name}.")
+    return values[0]
 
 
 def _input_map(name: str, unit: str) -> ArrayOwner:
@@ -115,7 +118,7 @@ def _input_map(name: str, unit: str) -> ArrayOwner:
         f"data.quantitative.input_maps: [{name}]",
         lambda data: name in data.quantitative.input_maps,
         value,
-        lambda data: torch.ones(1, 4, 4),
+        lambda data, batch: torch.ones(1, 4, 4),
     )
 
 
@@ -132,12 +135,7 @@ def _b_values(data: Any, batch: Mapping[str, Any]) -> torch.Tensor:
             "classical_recon: the batch holds no 'b_values' (.bval sidecars, or the "
             "quantitative manifest's per-record b_values)."
         )
-    if values.ndim == 2:
-        # One row has nothing to differ from: no host read.
-        if len(values) > 1 and not bool((values == values[0]).all()):
-            raise ValueError("classical_recon: the samples of a batch must share their b-values.")
-        values = values[0]
-    return values.to(torch.float32)
+    return _shared(values, "b-values").to(torch.float32)
 
 
 def _magnitude(data: Any, batch: Mapping[str, Any]) -> torch.Tensor:
@@ -150,13 +148,22 @@ def _magnitude(data: Any, batch: Mapping[str, Any]) -> torch.Tensor:
     return value
 
 
+_SLICES = DELIVERED_AXES["slice"]
+
 ARRAY_OWNERS: dict[str, ArrayOwner] = {
-    "magnitude": ArrayOwner("as_magnitude", _VOLUME.key, _VOLUME.declared, _magnitude),
+    "magnitude": ArrayOwner("as_magnitude", _SLICES.key, _SLICES.declared, _magnitude),
     "te": _scan_values("TE"),
     "ti": _scan_values("TI"),
     "flip_angle": _scan_values("FA", "deg"),
+    "tr": _scan_values("TR"),
+    "delay": _series_values("post_label_delay_ms", "s", 1e-3),
+    "label": _series_values("asl_label", "ratio"),
+    "offsets": _series_values("saturation_offset_ppm", "ppm"),
     "b1": _input_map("b1", "ratio"),
     "t1": _input_map("t1", "ms"),
+    "m0": _input_map("m0", ""),
+    "shift": _input_map("shift", "ppm"),
+    DRIFT_REFERENCE: _input_map(DRIFT_REFERENCE, ""),
     "b_values": ArrayOwner(
         "s/mm^2",
         "data.acquisition_metadata (enabled, fields: [b_value])",
@@ -164,13 +171,14 @@ ARRAY_OWNERS: dict[str, ArrayOwner] = {
             data.acquisition_metadata.enabled and "b_value" in data.acquisition_metadata.fields
         ),
         _b_values,
+        lambda data, batch: _b_values(data, batch) if "b_values" in batch else None,
     ),
     "venc": ArrayOwner(
         "as_venc",
         "data.phase_contrast (enabled, venc)",
         lambda data: data.phase_contrast.enabled,
         _venc,
-        lambda data: _venc(data, {}),
+        _venc,
     ),
 }
 
@@ -194,7 +202,14 @@ def target_map_stack(
 ) -> torch.Tensor:
     """``[B, M, ...]``: a fit's outputs named by ``data.quantitative.target_maps``, the order of
     the loader's ``target``. NaN where the method's ``valid`` is 0."""
-    names = [str(n) for n in data.quantitative.target_maps]
+    return stack_maps(outputs, [str(n) for n in data.quantitative.target_maps], meta)
+
+
+def stack_maps(
+    outputs: Mapping[str, torch.Tensor], names: Sequence[str], meta: Mapping[str, Any]
+) -> torch.Tensor:
+    """``[B, M, ...]`` of the outputs called ``names``, NaN where the method failed; one of
+    ``SERIES_MAPS`` fills a channel per image."""
     if not names:
         raise ValueError(
             "classical_recon: data.quantitative.target_maps is empty; name the maps to score "
@@ -207,7 +222,8 @@ def target_map_stack(
         )
     if reason := mixed_units(meta, names):
         raise ValueError(f"classical_recon: {reason}")
-    stack = torch.stack([outputs[n] for n in names], dim=1)
+    planes = [outputs[n] if n in SERIES_MAPS else outputs[n].unsqueeze(1) for n in names]
+    stack = torch.cat(planes, dim=1)
     valid = outputs.get("valid")
     return stack if valid is None else stack.masked_fill(valid.unsqueeze(1) == 0, float("nan"))
 

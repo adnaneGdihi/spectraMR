@@ -18,11 +18,9 @@ from .experiment_context import (
     PhysicsProfile,
     ResolvedExperimentContext,
 )
-from .model import ModelEntity
 
 __all__ = [
     # New SOLID entities
-    "ModelEntity",
     "DatasetEntity",
     # 3D Generation Entities
     "MRIVolume",

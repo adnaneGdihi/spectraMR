@@ -14,12 +14,29 @@ import numpy as np
 import torch
 
 from spectramr.config.schemas.enums import LifecycleStage
-from spectramr.data.batch_types import read_batch_field
 from spectramr.data.plane_spec.patch_plan import declared_patch_size
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+    ObjectiveComputer,
+)
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
+)
+from spectramr.infrastructure.training.strategies.pinn_step import (
+    GradientBalancedLoss,
+    coil_images,
+    measured_inputs,
+    measured_pair,
+    prior_terms,
 )
 from spectramr.infrastructure.training.strategies.pinn_terms import (
     FIXED_LOSS_KWARGS,
@@ -34,14 +51,16 @@ from spectramr.infrastructure.training.strategies.pinn_terms import (
 from spectramr.infrastructure.training.strategies.pinn_terms import (
     TABLE_NAME as _TABLE_NAME,
 )
+from spectramr.models.blocks.siren_inr import kspace_coordinate_grid
 from spectramr.models.capabilities import StrategyCapabilities
-from spectramr.models.generators.siren_pinn import SirenSensNet, get_last_shared_layer
+from spectramr.models.generators.siren_pinn import SirenSensNet
 from spectramr.models.losses.static_weight import static_loss_weight
 from spectramr.models.losses.weights import canonical_loss_name
 
 logger = logging.getLogger(__name__)
 
-class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
+
+class ConcretePINNSensitivityStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Strategy for training PINN for CSM estimation.
 
     This strategy orchestrates:
@@ -52,9 +71,13 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
     - Sensitivity map saving (magnitude/phase PNGs + raw tensors)
     """
 
+    #: The network is fed coordinates and emits coil maps, so the loader-width guards do not apply.
+    synthesises_model_input: ClassVar[bool] = True
+    model_input_is_coordinates: ClassVar[bool] = True
+
     capabilities = StrategyCapabilities(
         paradigm="pinn",
-        # validation_step reports every _compute_losses_impl term as val_<term>.
+        # validation_step reports every column of the step as val_<term>.
         emitted_metrics=frozenset(
             {
                 "val_g_total_loss",
@@ -139,12 +162,7 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
         patch = declared_patch_size(self.config.data.sampling, "the PINN strategy")
         self.H, self.W = patch[0], patch[1]
 
-        y, x = torch.meshgrid(
-            torch.linspace(-1, 1, self.H, device=self.device),
-            torch.linspace(-1, 1, self.W, device=self.device),
-            indexing="ij",
-        )
-        self.coords_full = torch.stack([x.flatten(), y.flatten()], dim=-1)
+        self.coords_full = kspace_coordinate_grid(self.H, self.W, self.device)
 
         # Sensitivity map output directory
         output_dir = (
@@ -191,158 +209,23 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
             )
         return listed
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute PINN losses including adaptive PDE scaling.
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """The coordinate grid and the measured k-space; the image pair is unused."""
+        return measured_inputs(self, step)
 
-        Note: For PINN, input_batch represents the undersampled k-space data y,
-        Target is unused.
-        """
-        batch = kwargs.get("batch")
-        kspace_y = read_batch_field(batch, "measured_kspace")
-        mask = read_batch_field(batch, "mask")
-        if kspace_y is None or mask is None:
-            raise ValueError(
-                "pinn requires batch['measured_kspace'] and batch['mask'] (the acquired data and "
-                "its sampling pattern); the loader published "
-                f"measured_kspace={'present' if kspace_y is not None else 'absent'}, "
-                f"mask={'present' if mask is not None else 'absent'}."
-            )
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        return coil_images(self, prepared)
 
-        # Per CLAUDE.md #2 (no raw torch.fft.* outside fft_ops), centered
-        # FFT/iFFT go through fft2c/ifft2c. They handle fftshift, ortho
-        # normalization, AMP-fp32 wrapping, and complex coercion in one
-        # place. See TODO/audit/06_strategies_specialised.md F10.
-        from spectramr.infrastructure.physics.fft_ops import _to_complex, ifft2c
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        return measured_pair(prepared, prediction)
 
-        # Convert potentially real-stacked k-space (e.g. [8, 256, 256]) to complex (e.g. [4, 256, 256])
-        kspace_y_complex = _to_complex(kspace_y)
+    def _step_computer(self, terms: tuple[LossTerm, ...]) -> tuple[Any, dict[str, Any]]:
+        return ObjectiveComputer(self, GradientBalancedLoss(self).compute), {}
 
-        # Collapse the leading batch dim to obtain [Coils, H, W]. k-space is
-        # [B, Coils, H, W] (loss_computation_helpers.py:93 contract); for any
-        # B >= 1 we select the FIRST sample on the LEADING axis. The previous
-        # ``squeeze(0)`` only handled B == 1 and the trailing ``[..., 0]`` loop
-        # collapsed W (not the batch dim) for B > 1, corrupting the spatial
-        # reshape into ``(num_coils, H, W)`` (audit 2026-06).
-        while kspace_y_complex.dim() > 3:
-            kspace_y_complex = kspace_y_complex[0]
-
-        mask_t = mask.squeeze()
-        while mask_t.dim() > 2:
-            mask_t = mask_t[0]
-
-        # -----------------------------------------------------------------
-        # TOPOLOGICAL FIX: Absolute Data Normalization
-        # -----------------------------------------------------------------
-        acs_img_raw = ifft2c(kspace_y_complex)
-        rsos_raw = torch.sqrt(torch.sum(torch.abs(acs_img_raw) ** 2, dim=0, keepdim=True))
-        scale_factor = torch.max(rsos_raw)
-
-        kspace_y_norm = kspace_y_complex / scale_factor
-        m_hat_norm = rsos_raw / scale_factor
-        m_hat_norm = m_hat_norm.squeeze(0)
-
-        # Ensure coordinate grid matches input spatial dimensions dynamically
-        current_H, current_W = kspace_y_complex.shape[-2:]
-        if current_H != self.H or current_W != self.W:
-            self.H, self.W = current_H, current_W
-            y, x = torch.meshgrid(
-                torch.linspace(-1, 1, self.H, device=self.device),
-                torch.linspace(-1, 1, self.W, device=self.device),
-                indexing="ij",
-            )
-            self.coords_full = torch.stack([x.flatten(), y.flatten()], dim=-1)
-
-        # 1. Compute Data Consistency (DC) Loss (Full Grid, 1st order graph)
-        # -----------------------------------------------------------------
-        coords_full = self.coords_full.clone().detach()  # No requires_grad for DC
-        S_r_full, S_i_full = self.model(coords_full)
-        S_c = torch.complex(S_r_full, S_i_full)
-
-        img_predicted = (S_c * m_hat_norm.flatten().view(-1, 1)).T.view(
-            self.num_coils, self.H, self.W
-        )
-
-        # The registered loss applies fft2c and the mask itself.
-        dc_mse = self.dc_criterion(img_predicted[None], kspace_y_norm[None], mask_t[None, None])
-        lambda_dc = self._live_weight("pinn_dc", self.lambda_dc)
-        lambda_norm = self._live_weight("unit_norm_coil", self.lambda_norm)
-        lambda_tv = self._live_weight("magnitude_tv", self.lambda_tv)
-        dc_loss = lambda_dc * dc_mse
-
-        # 2. Auxiliary Physics Priors
-        # -----------------------------------------------------------------
-        norm_loss = self.norm_criterion(S_r_full, S_i_full)
-
-        tv_loss = torch.tensor(0.0, device=self.device)
-        if lambda_tv > 0:
-            tv_loss = self.tv_criterion(S_r_full, S_i_full, shape=(self.H, self.W))
-
-        # 3. Total Loss Composition & Curriculum
-        # -----------------------------------------------------------------
-        if epoch < self.warmup_epochs:
-            # Phase 1: Pure Data Anchoring (Dirichlet Boundary Setup)
-            pde_loss = torch.tensor(0.0, device=self.device)
-            lambda_pde_clamped = torch.tensor(0.0, device=self.device)
-            total_loss = dc_loss + lambda_norm * norm_loss + lambda_tv * tv_loss
-        else:
-            # Phase 2: Physics-Informed Extrapolation
-            # Randomly sample collocation points to prevent CUDA OOM on the Laplacian
-            num_points = self.pinn_cfg.collocation_points
-            idx = torch.randperm(self.H * self.W, device=self.device)[:num_points]
-            coords_batch = self.coords_full[idx].clone().detach().requires_grad_(True)
-
-            S_r_batch, S_i_batch = self.model(coords_batch)
-            pde_loss = self.pde_criterion(S_r_batch, S_i_batch, coords_batch)
-
-            # Adaptive Gradient Weighting (Wang et al. ICML 2021) with EMA
-            shared_weights = get_last_shared_layer(self.model)
-
-            grad_dc = torch.autograd.grad(dc_loss, shared_weights, retain_graph=True)[0]
-            grad_pde = torch.autograd.grad(pde_loss, shared_weights, retain_graph=True)[0]
-
-            max_grad_dc = torch.max(torch.abs(grad_dc)).detach()
-            mean_grad_pde = torch.mean(torch.abs(grad_pde)).detach()
-
-            # EMA Update to stabilize denominator
-            if self.ema_grad_pde is None:
-                self.ema_grad_pde = mean_grad_pde
-            else:
-                self.ema_grad_pde = (
-                    self.alpha_ema * self.ema_grad_pde + (1 - self.alpha_ema) * mean_grad_pde
-                )
-
-            lambda_pde_val = max_grad_dc / (self.ema_grad_pde + 1e-8)
-            pde_cap = (
-                self._declared_pde_cap
-                if self._declared_pde_cap is not None
-                else self._live_weight("pde", self.lambda_pde_max)
-            )
-            lambda_pde_clamped = torch.clamp(lambda_pde_val, max=pde_cap)
-
-            total_loss = (
-                dc_loss
-                + lambda_pde_clamped.detach() * pde_loss
-                + lambda_norm * norm_loss
-                + lambda_tv * tv_loss
-            )
-
-        # Build loss dictionary for logging (detach components)
-        losses = {
-            "g_total_loss": total_loss,
-            "dc_loss": dc_loss,
-            "pde_loss": pde_loss,
-            "norm_loss": norm_loss,
-            "tv_loss": tv_loss,
-            "lambda_pde": lambda_pde_clamped.detach(),
-        }
-
-        return losses
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return prior_terms(self)
 
     # ------------------------------------------------------------------
     # Sensitivity Map Saving
@@ -612,8 +495,8 @@ class ConcretePINNSensitivityStrategy(BaseTrainingStrategy):
 
             self.env.generator.eval()
 
-            # Formally calculate losses. _compute_losses_impl handles coordinate mesh generation
-            # and setting requires_grad=True for the PDE computations.
+            # Formally calculate losses. The step handles the coordinate grid
+            # and sets requires_grad=True for the PDE computations.
             #
             # #1190: calling ``_compute_losses_impl`` directly bypasses the
             # ``_compute_losses`` wrapper that emits the ``model_output``

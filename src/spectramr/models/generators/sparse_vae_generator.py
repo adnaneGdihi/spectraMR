@@ -18,7 +18,6 @@ Features:
 - Sparsity statistics tracking
 """
 
-from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -29,21 +28,6 @@ from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
 from ..vae import create_sparse_vae
-
-
-@dataclass
-class SparseVAEGeneratorConfig:
-    """Configuration for Sparse VAE Generator parameters."""
-
-    in_channels: int = 1
-    out_channels: int = 1
-    latent_dim: int = 256
-    hidden_dims: tuple[int, ...] = (32, 64, 128, 256)
-    beta_kl: float = 0.001  # Weak KL weight for sparse VAE
-    sparsity_lambda: float = 0.001  # Sparsity regularization weight
-    sparsity_target: float = 0.05  # Target sparsity (fraction of zeros)
-    use_batch_norm: bool = True
-    dropout_rate: float = 0.0
 
 
 @register_model(name="sparse_vae_generator", training_mode="vae")
@@ -319,44 +303,3 @@ class SparseVAEGenerator(nn.Module, IGenerator):
     def name(self) -> str:
         """Returns the model name."""
         return "SparseVAEGenerator"
-
-
-def create_sparse_vae_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    latent_dim: int = 256,
-    hidden_dims: tuple[int, ...] = (32, 64, 128, 256),
-    beta_kl: float = 0.001,
-    sparsity_lambda: float = 0.001,
-    sparsity_target: float = 0.05,
-    use_batch_norm: bool = True,
-    dropout_rate: float = 0.0,
-) -> SparseVAEGenerator:
-    """Factory function for creating Sparse VAE Generators.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output channels
-        latent_dim: Dimension of latent space
-        hidden_dims: Hidden dimensions for encoder/decoder
-        beta_kl: Weight for KL divergence loss
-        sparsity_lambda: Weight for sparsity regularization
-        sparsity_target: Target sparsity level
-        use_batch_norm: Whether to use batch normalization
-        dropout_rate: Dropout rate for regularization
-
-    Returns:
-        Configured Sparse VAE Generator
-
-    """
-    return SparseVAEGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        latent_dim=latent_dim,
-        hidden_dims=hidden_dims,
-        beta_kl=beta_kl,
-        sparsity_lambda=sparsity_lambda,
-        sparsity_target=sparsity_target,
-        use_batch_norm=use_batch_norm,
-        dropout=dropout_rate,
-    )

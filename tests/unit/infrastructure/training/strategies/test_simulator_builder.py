@@ -172,12 +172,12 @@ def test_mask_kwarg_activates_data_consistency() -> None:
     torch.manual_seed(0)
     layer = _HardDCLayer()
     x_cnn = torch.randn(1, 2, 32, 32)
-    x_input = torch.randn(1, 2, 32, 32)  # the "measurement" (≠ CNN estimate)
+    k_input = torch.randn(1, 1, 32, 32, dtype=torch.complex64)  # the measurement (≠ CNN estimate)
     mask = torch.zeros(1, 1, 32, 1)
     mask[:, :, 12:20, :] = 1.0  # sampled centre band
 
-    out_plain = layer(x_cnn, x_input, **undersampling_mask_kwargs(_Sim(None)))
-    out_masked = layer(x_cnn, x_input, **undersampling_mask_kwargs(_Sim(mask)))
+    out_plain = layer(x_cnn, k_input, **undersampling_mask_kwargs(_Sim(None)))
+    out_masked = layer(x_cnn, k_input, **undersampling_mask_kwargs(_Sim(mask)))
 
     assert torch.allclose(out_plain, x_cnn), "no-mask path must be a DC no-op"
     assert not torch.allclose(out_plain, out_masked), "DC did not fire with the mask"

@@ -324,7 +324,6 @@ class TestApplyLevel:
 _VERBS_THAT_APPLY_THE_CONFIG_LEVEL = [
     ("spectramr.main", "__common_train_setup"),
     ("spectramr.main", "begin_inference_run"),
-    ("spectramr.main", "experiment_command"),
     ("spectramr.pipelines.distributed", "run_distributed_training"),
     ("spectramr.pipelines.ablation", "run_ablation_pipeline"),
     ("spectramr.pipelines.ablation", "run_ablation_study"),
@@ -340,7 +339,8 @@ def test_every_config_loading_verb_applies_the_declared_level(module, func):
     """A verb that loads a config but never applies its level is the original bug.
 
     Bulk audit and the ``hpo`` parent are left out on purpose: one level cannot
-    stand for many configs, and each hpo trial applies its own.
+    stand for many configs, and each hpo trial applies its own. ``experiment`` runs
+    ``__common_train_setup``.
     """
     import ast
     import importlib

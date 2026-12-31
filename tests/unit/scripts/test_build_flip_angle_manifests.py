@@ -82,7 +82,7 @@ def test_planted_a_reference_on_another_grid_and_an_empty_reference(tmp_path) ->
     for name, affine in (("a", np.eye(4)), ("b", np.diag([-1.0, 1.0, 1.0, 1.0]))):
         nib.save(nib.Nifti1Image(np.ones((2, 2), np.float32), affine), folder / f"{name}.nii.gz")
     with pytest.raises(ValueError, match="not on the grid"):
-        build._one_affine([folder / "a.nii.gz", folder / "b.nii.gz"])
+        build.one_affine([folder / "a.nii.gz", folder / "b.nii.gz"])
     empty = {"images": np.ones((1, 2, 2, 1)), "maps": {"t1": np.full((2, 2, 1), np.nan)}}
     build.SETS["empty"] = lambda source: {**empty, "affine": np.eye(4)}
     try:

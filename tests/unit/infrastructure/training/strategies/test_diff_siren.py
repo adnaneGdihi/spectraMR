@@ -20,6 +20,8 @@ from spectramr.infrastructure.training.loop_state import LoopState  # noqa: E402
 from spectramr.infrastructure.training.strategies.diff_siren import (  # noqa: E402
     DIFFSirenStrategy,
 )
+from spectramr.infrastructure.training.strategies.engine.step import compute_step_losses  # noqa: E402
+from tests.utils.weight_table_stub import weighted_computer  # noqa: E402
 
 
 class _StubLossOutput:
@@ -29,7 +31,8 @@ class _StubLossOutput:
 
 
 class _RecordingLossComputer:
-    def __init__(self) -> None:
+    def __init__(self, **weights: float) -> None:
+        vars(self).update(vars(weighted_computer(**weights)))
         self.last_iteration: int | None = None
 
     def compute(self, *, pred, target, epoch, iteration, losses_dict):  # noqa: ANN001
@@ -44,16 +47,14 @@ class _IdentityModel:
         return x.clone().requires_grad_(True)
 
 
-def _strategy(lncc):
+def _strategy(lncc, weight: float = 1.0):
     s = DIFFSirenStrategy.__new__(DIFFSirenStrategy)
     s.loop_state = LoopState()
     s.device = torch.device("cpu")
     s.env = SimpleNamespace(losses={})
     s.model = _IdentityModel()
-    s.loss_computer = _RecordingLossComputer()
-    s.lncc = lncc
-    s.lambda_img = 1.0
-    s.lambda_pde = 1e-3
+    s.loss_computer, s.config = _RecordingLossComputer(lncc=weight), None
+    s._listed_losses = {"lncc": lncc}
     s.curriculum_switch_epoch = 10
     s.is_stage_2 = True
     return s
@@ -92,7 +93,6 @@ def test_lncc_success_contributes_to_total() -> None:
 def test_the_weighted_reconstruction_total_is_not_weighted_again(monkeypatch) -> None:
     """The computer's total is already weighted; ``lambda_l1`` (default 10) multiplied it again."""
     from spectramr.config.settings import TrainingSettings
-    from spectramr.infrastructure.training.strategies import diff_siren
     from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 
     settings = TrainingSettings.settings_from_dict(
@@ -103,7 +103,10 @@ def test_the_weighted_reconstruction_total_is_not_weighted_again(monkeypatch) ->
             "logging": {},
             "losses": {
                 "policy": {"output_domain": "image"},
-                "image_losses": [{"name": "mse", "weight": 1.0}],
+                "image_losses": [
+                    {"name": "mse", "weight": 1.0},
+                    {"name": "lncc", "weight": 0.1, "kwargs": {"window_size": 9}},
+                ],
             },
         }
     )
@@ -119,13 +122,17 @@ def test_the_weighted_reconstruction_total_is_not_weighted_again(monkeypatch) ->
     pred_in, target = torch.randn(1, 1, 8, 8), torch.randn(1, 1, 8, 8)
 
     out = s._compute_losses_impl(pred_in, target, epoch=0)
-    expected = torch.nn.functional.mse_loss(pred_in, target) + out["loss_lncc"]
+    expected = torch.nn.functional.mse_loss(pred_in, target) + 0.1 * out["loss_lncc"]
     torch.testing.assert_close(out["g_total_loss"].detach(), expected.detach())
-    assert diff_siren.LAMBDA_LNCC == 0.1 and s.curriculum_switch_epoch == 10
+    assert s.curriculum_switch_epoch == 10
 
 
 def test_total_is_reconstruction_plus_weighted_lncc() -> None:
-    s = _strategy(lncc=lambda p, t: (p - t).abs().mean() + 1.0)
+    s = _strategy(lncc=lambda p, t: (p - t).abs().mean() + 1.0, weight=0.1)
     x = torch.randn(1, 1, 8, 8)
     out = s._compute_losses_impl(x, x, epoch=0, batch=None)
-    assert torch.equal(out["g_total_loss"], out["loss_recon"] + out["loss_lncc"])
+    assert torch.equal(out["g_total_loss"], out["loss_recon"] + 0.1 * out["loss_lncc"])
+
+
+def test_the_step_runs_through_the_engine() -> None:
+    assert DIFFSirenStrategy._compute_losses_impl is compute_step_losses

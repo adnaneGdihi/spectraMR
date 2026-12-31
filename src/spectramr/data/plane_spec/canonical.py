@@ -71,10 +71,14 @@ def plain(value: Any, path: str = "$") -> Any:
 OPERATOR_CHOICES = frozenset({"nufft_backend"})
 
 
+#: Chain facts a declared step is checked against. A step that reads one carries it in its kwargs.
+CHECKED_FACTS = frozenset({"served_contrasts", "reads_measurement", "repetition_time_s"})
+
+
 def plain_plan(value: Any, path: str) -> Any:
-    """``plain`` of a block or kwargs that may carry an operator choice, without it."""
-    out = plain(value, path)
-    return {k: v for k, v in out.items() if k not in OPERATOR_CHOICES}
+    """``plain`` of a block or kwargs without its operator choices and its checked facts."""
+    skip = OPERATOR_CHOICES | CHECKED_FACTS
+    return {k: v for k, v in plain(value, path).items() if k not in skip}
 
 
 def declared_data(data: Any, exclude: Set[str]) -> dict[str, Any]:

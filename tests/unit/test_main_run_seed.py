@@ -26,7 +26,7 @@ from spectramr.config.settings import TrainingSettings
 def _settings(seed: int) -> TrainingSettings:
     return TrainingSettings.settings_from_dict(
         {
-            "data": {"train_path": "/tmp/t", "val_path": "/tmp/v"},
+            "data": {},
             "optimization": {"optimizer": {"learning_rate": 1e-4}},
             "logging": {},
             "model": {"model_type": "unet"},

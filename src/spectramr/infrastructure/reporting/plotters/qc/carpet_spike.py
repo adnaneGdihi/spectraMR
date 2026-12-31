@@ -20,7 +20,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from spectramr.infrastructure.reporting.legend import cell_axes
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.palette import SECOND, SERIES
 from spectramr.infrastructure.reporting.style import (
     column_width,
     save_figure,
@@ -81,11 +83,12 @@ def make(
         gridspec_kw={"width_ratios": [3, 1]},
     )
     im = ax_c.imshow(carpet, aspect="auto", cmap="magma", vmin=0, vmax=1, interpolation="nearest")
-    ax_c.set_title("Column-error carpet", fontsize=7)
-    ax_c.set_xlabel("image column (resampled)", fontsize=6)
+    cell_axes(ax_c)
+    ax_c.set_title("Column-error carpet")
+    ax_c.set_xlabel("image column (resampled)")
     ax_c.set_yticks(range(len(labels)))
-    ax_c.set_yticklabels(labels, fontsize=4)
-    fig.colorbar(im, ax=ax_c, shrink=0.7, label="norm. |error|")
+    ax_c.set_yticklabels(labels)
+    fig.colorbar(im, ax=ax_c, shrink=0.7, label="|error|, row maximum = 1")
 
     y = np.arange(len(spikes_arr))
     # flag cases whose spike score is a Tukey outlier
@@ -94,17 +97,16 @@ def make(
         thr = q3 + 1.5 * (q3 - q1)
     else:
         thr = np.inf
-    colours = ["#D55E00" if s > thr else "#0072B2" for s in spikes_arr]
+    colours = [SECOND if s > thr else SERIES for s in spikes_arr]
     ax_s.barh(y, spikes_arr, color=colours, height=0.7)
-    ax_s.set_title("Spike / ghost score", fontsize=7)
-    ax_s.set_xlabel("p95 / median error", fontsize=6)
+    ax_s.set_title("Spike score")
+    ax_s.set_xlabel("p95 / median error")
     ax_s.set_yticks(y)
     ax_s.set_yticklabels([])
     ax_s.invert_yaxis()
     ax_c.invert_yaxis()
 
-    fig.suptitle("Carpet + spike diagnostics", fontsize=8)
-    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    fig.tight_layout()
     if metadata is not None:
         stamp_figure(fig, metadata)
     out_path = Path(out_path)

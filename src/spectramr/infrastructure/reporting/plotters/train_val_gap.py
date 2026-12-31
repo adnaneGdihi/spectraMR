@@ -21,17 +21,15 @@ from spectramr.infrastructure.reporting.legend import (
     sparse_ticks,
 )
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.metric_names import quality_metrics
+from spectramr.infrastructure.reporting.palette import REFERENCE, TRAIN, VALIDATION
 from spectramr.infrastructure.reporting.style import (
-    colour_for,
     panel_label,
     panel_letter,
     pretty_label,
     save_figure,
     use_default_style,
 )
-
-# preferred panel order — headline quality metrics first, losses last
-_PREFERRED = ("psnr", "ssim", "nmse", "mae", "hfen", "loss")
 
 
 def _series_by_base(sub: pd.DataFrame, drop_prefix: str, skip_prefix: str) -> dict[str, pd.Series]:
@@ -74,9 +72,9 @@ def make(
     common = set(train) & set(val)
     if not common:
         return None
-    ordered = [m for m in _PREFERRED if m in common]
-    ordered += sorted(common - set(ordered))
-    ordered = ordered[:max_panels]
+    # quality metrics first, then the loss; a counter only when nothing else is shared
+    ordered = quality_metrics(common) + (["loss"] if "loss" in common else [])
+    ordered = (ordered or sorted(common))[:max_panels]
 
     use_default_style()
     n = len(ordered)
@@ -84,14 +82,12 @@ def make(
     for i, base in enumerate(ordered):
         ax = axes[0][i]
         t, v = train[base], val[base]
-        colour = colour_for(base, fallback_index=i)
-        ax.plot(t.index, t.values, color=colour, linewidth=1.0, label="train")
+        ax.plot(t.index, t.values, color=TRAIN, linewidth=1.0, label="train")
         ax.plot(
             v.index,
             v.values,
-            color=colour,
+            color=VALIDATION,
             linewidth=1.0,
-            linestyle="--",
             marker="o",
             markersize=2,
             label="validation",
@@ -103,17 +99,16 @@ def make(
         vi = v.reindex(union).interpolate(method="index", limit_area="inside")
         both = ti.notna() & vi.notna()
         if both.sum() >= 2:
-            ax.fill_between(union[both], ti[both], vi[both], color=colour, alpha=0.15, linewidth=0)
+            ax.fill_between(union[both], ti[both], vi[both], color=REFERENCE, alpha=0.2, linewidth=0)
         ax.set_title(pretty_label(base))
         ax.set_xlabel(pretty_label("step"))
         if n > 1:
             panel_label(ax, panel_letter(i))
         sparse_ticks(ax)
-    # colour names the metric; line style names the split
     shared_legend(
         fig,
-        [Line2D([], [], color="#555555", lw=1.0), Line2D([], [], color="#555555", lw=1.0, ls="--")],
-        ["train", "validation"],
+        [Line2D([], [], color=TRAIN, lw=1.0), Line2D([], [], color=VALIDATION, lw=1.0, marker="o", ms=2)],
+        ["training", "validation"],
     )
     fig.tight_layout(rect=(0, reserve_legend_space(fig), 1, 1))
     if metadata is not None:

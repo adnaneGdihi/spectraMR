@@ -24,6 +24,7 @@ from spectramr.core.metrics.registry import MetricsRegistry, get_metric
 from spectramr.core.native_extension import extension_for, extension_submodule
 from spectramr.core.rank_select import kth_scalar
 from spectramr.data.nifti_export import parse_ismrmrd_geometry
+from spectramr.infrastructure.physics.kspace_resample import resample_inplane_kspace
 
 _dispatch = extension_submodule("quality_descriptors area resampling", "dispatch")
 extension_for("quality_descriptors area resampling", ("resample_area",))
@@ -159,6 +160,8 @@ def resample_to_spacing(
     dst_spacing_mm: tuple[float, float, float],
     *,
     return_to_source_grid: bool = True,
+    method: str = "area",
+    apodization: float | None = None,
 ) -> torch.Tensor:
     """Impose ``dst_spacing_mm`` on an ``[S, H, W]`` volume, all three axes.
 
@@ -178,13 +181,21 @@ def resample_to_spacing(
     measures, since partial volume IS signal averaging across the slab. Only the
     opposite direction invents data.
 
+    ``method='kspace'`` replaces the in-plane average by a k-space cut with a Hamming window of
+    strength ``apodization``; the slice axis is still averaged.
+
     Raises:
-        ValueError: any target spacing is FINER than the source. Interpolating up
+        ValueError: an unknown ``method``, an ``apodization`` that does not belong to it, or any target spacing is FINER than the source. Interpolating up
             would invent resolution that was never acquired, in-plane or
             through-plane, and a synthetic "low-quality" volume carrying invented
             detail is worse than useless.
     """
     import torch.nn.functional as F
+
+    if method not in ("area", "kspace"):
+        raise ValueError(f"unknown resampling method {method!r}; choose 'area' or 'kspace'")
+    if (apodization is None) != (method == "area"):
+        raise ValueError(f"method={method!r} with apodization={apodization}: only 'kspace' has one")
 
     vol = _as_slice_stack(volume)
     n_slices, rows, cols = vol.shape
@@ -215,6 +226,17 @@ def resample_to_spacing(
     )
     if new_shape == (n_slices, rows, cols):
         return vol
+
+    if apodization is not None:
+        vol = resample_inplane_kspace(
+            vol,
+            new_shape[1:],
+            apodization=apodization,
+            return_to_source_grid=return_to_source_grid,
+        )
+        new_shape = (new_shape[0], *vol.shape[1:])
+        if new_shape == tuple(vol.shape):
+            return vol
 
     # 5-D [N, C, S, H, W] so one call handles all three axes uniformly. `area` is
     # the correct downsampler: it AVERAGES, which is what both a larger in-plane

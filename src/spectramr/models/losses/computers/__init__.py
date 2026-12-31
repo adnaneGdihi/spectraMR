@@ -1,4 +1,4 @@
-from .adapter import DictLossOutputAdapter, LossComputerAdapter
+from .adapter import LossComputerAdapter
 from .base import BaseLossComputer, LossOutput
 from .unified_diffusion_reconstruction import (
     UnifiedDiffusionLossComputer,
@@ -11,7 +11,6 @@ from .unified_vae import UnifiedVAELossComputer, UnifiedVQVAELossComputer
 
 __all__ = [
     "BaseLossComputer",
-    "DictLossOutputAdapter",
     "LossComputerAdapter",
     "LossOutput",
     "UnifiedDiffusionLossComputer",

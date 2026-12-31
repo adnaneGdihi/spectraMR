@@ -33,6 +33,7 @@ PARTS: tuple[str, ...] = (
     "rng",
     "strategy",
     "early_stopping",
+    "condition_controller",
     "ops",
 )
 REQUIRED_PARTS: tuple[str, ...] = ("meta", "models")
@@ -47,10 +48,8 @@ ROLES: tuple[str, ...] = ("step", "best")
 #: Why a file was written; a best file's reason is always ``best``.
 REASONS: tuple[str, ...] = ("periodic", "final", "loss_schedule", "yield", "best")
 
-
-#: Top-level keys of the two pre-1.0 envelopes, and the prefixes the service's
-#: safetensors files flattened them to. A file holding none of them, under a name no
-#: pre-1.0 run used, was not written by spectramr and the converter cannot apply to it.
+#: Keys of the two pre-1.0 envelopes and their flattened safetensors prefixes. A file holding
+#: none, under a name no pre-1.0 run used, was not written by spectramr: no converter applies.
 LEGACY_ENVELOPE_KEYS = frozenset(
     {
         "global_step",
@@ -172,6 +171,7 @@ class RunState(TypedDict, total=False):
     rng: dict[str, Any]
     strategy: dict[str, Any]
     early_stopping: dict[str, Any]
+    condition_controller: dict[str, Any]
     #: Tensors an operation or strategy produced, keyed by producer name (``manifest.lifecycle.history``).
     ops: dict[str, Any]
 

@@ -77,7 +77,7 @@ def test_validation_pass_feeds_the_twin_the_marked_anatomy(monkeypatch) -> None:
 def test_the_twin_is_only_called_through_twin_input() -> None:
     cls = vfs.ConcreteVirtualFiducialStrategy
     assert "self._twin_input(" in inspect.getsource(cls._reconstruct)
-    for fn in (cls._compute_losses_impl, cls._score_at_current_twin):
+    for fn in (cls._step_inputs, cls._score_at_current_twin):
         source = inspect.getsource(fn)
         assert "self._reconstruct(" in source and "self.simulator(" not in source
 

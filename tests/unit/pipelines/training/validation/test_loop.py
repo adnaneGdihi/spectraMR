@@ -44,6 +44,15 @@ class _Loader:
             yield item
 
 
+def _config(model):
+    return SimpleNamespace(
+        logging=None,
+        model=model,
+        validation=SimpleNamespace(scoring=SimpleNamespace(compute=None)),
+        metrics=SimpleNamespace(compute=["psnr"]),
+    )
+
+
 def _vp(depth, cap=None):
     return SimpleNamespace(
         _ema_swap_context=nullcontext,
@@ -72,7 +81,7 @@ def _run(monkeypatch, loader, device, vp):
     pipeline = SimpleNamespace(
         data_loaders={"val": loader},
         device=device,
-        config=SimpleNamespace(logging=None),
+        config=_config(SimpleNamespace(model_type=None, spatial_dims=2)),
         batch_layout_check=None,
     )
     loop.run_validation_batches(
@@ -107,12 +116,15 @@ def test_a_capped_pass_closes_the_feed(monkeypatch, fake) -> None:
     assert len(fake.built) == 1 and fake.built[0].closed
 
 
-@pytest.mark.parametrize("rows", [None, object()])
-def test_per_slice_scoring_is_on_exactly_when_rows_are_written(monkeypatch, fake, rows) -> None:
+@pytest.mark.parametrize(("rows", "dims"), [(None, 2), (object(), 2), (object(), 3)])
+def test_per_slice_scoring_is_on_exactly_when_rows_are_written(
+    monkeypatch, fake, rows, dims
+) -> None:
     from spectramr.core.metrics.sample_scores import scoring_per_sample
 
     flags = []
-    monkeypatch.setattr(loop, "expand_depth", lambda x: x)
+    cut = []
+    monkeypatch.setattr(loop, "expand_depth", lambda x: cut.append(1) or x)
 
     def _stage(batch, *_):
         flags.append(scoring_per_sample())
@@ -125,18 +137,53 @@ def test_per_slice_scoring_is_on_exactly_when_rows_are_written(monkeypatch, fake
     pipeline = SimpleNamespace(
         data_loaders={"val": _Loader(2)},
         device=torch.device("cpu"),
-        config=SimpleNamespace(logging=None),
+        config=_config(SimpleNamespace(model_type=None, spatial_dims=dims)),
         batch_layout_check=None,
     )
     loop.run_validation_batches(
         vp, None, pipeline, object(), 0, "val", {}, {}, {}, 0, 0, 0, 0, None, None
     )
     assert flags == [rows is not None] * 2
+    assert bool(cut) == (rows is not None and dims == 2), "a 3-D model keeps its volumes"
     assert not scoring_per_sample(), "the scope closes with the pass"
 
 
-@pytest.mark.parametrize(("on_device", "order"), [(False, ["cut", "feed"]), (True, ["feed", "cut"])])
-def test_rows_are_cut_after_the_feed_when_the_chain_runs_there(monkeypatch, on_device, order) -> None:
+@pytest.mark.parametrize("rows", [None, object()])
+def test_a_scan_whose_images_are_joined_is_one_batch_of_rows(monkeypatch, fake, rows) -> None:
+    seen = []
+
+    def _stage(batch, *_):
+        seen.append(batch["input"][:, 0, 0, 0].tolist())
+        raise ValueError("stop here")
+
+    monkeypatch.setattr(loop, "_stage_validation_batch", _stage)
+    monkeypatch.setattr(loop, "split_padded_batches", lambda x: x)
+    loader = _Loader(1)
+    x = torch.arange(6.0).reshape(2, 1, 1, 1, 3).expand(2, 2, 4, 4, 3)
+    loader.items = [{"input": x}]
+    model = SimpleNamespace(
+        model_type="unrolled_reconstruction", spatial_dims=2, model_kwargs={"joint_images": 3}
+    )
+    pipeline = SimpleNamespace(
+        data_loaders={"val": loader},
+        device=torch.device("cpu"),
+        config=_config(model),
+        batch_layout_check=None,
+    )
+    vp = _vp(0)
+    vp.batch_rows = rows
+    loop.run_validation_batches(
+        vp, None, pipeline, object(), 0, "val", {}, {}, {}, 0, 0, 0, 0, None, None
+    )
+    assert seen == [[0, 1, 2, 3, 4, 5]]
+
+
+@pytest.mark.parametrize(
+    ("on_device", "order"), [(False, ["cut", "feed"]), (True, ["feed", "cut"])]
+)
+def test_rows_are_cut_after_the_feed_when_the_chain_runs_there(
+    monkeypatch, on_device, order
+) -> None:
     """The device chain takes whole loader batches, so a cut before it would split its draws."""
     seen = []
 
@@ -145,15 +192,38 @@ def test_rows_are_cut_after_the_feed_when_the_chain_runs_there(monkeypatch, on_d
             pass
 
     monkeypatch.setattr(loop, "chain_on_device", lambda loader: on_device)
-    monkeypatch.setattr(loop, "_scored_rows", lambda x, per_slice: seen.append("cut") or x)
+    monkeypatch.setattr(loop, "_scored_rows", lambda x, **_: seen.append("cut") or x)
     monkeypatch.setattr(loop, "open_feed", lambda x, *a, **k: seen.append("feed") or _Feed())
     pipeline = SimpleNamespace(
         data_loaders={"val": _Loader(2)},
         device=torch.device("cpu"),
-        config=SimpleNamespace(logging=None),
+        config=_config(SimpleNamespace(model_type=None, spatial_dims=2)),
         batch_layout_check=None,
     )
     loop.run_validation_batches(
         _vp(0), None, pipeline, object(), 0, "val", {}, {}, {}, 0, 0, 0, 0, None, None
     )
     assert seen == order
+
+
+def test_a_real_validation_batch_takes_the_form_of_a_real_training_batch(monkeypatch) -> None:
+    """``val_real`` is not served by the mixed loader, which marks which answers a batch has."""
+    seen = []
+
+    def _stage(batch, *_):
+        seen.append(batch)
+        raise ValueError("stop here")
+
+    monkeypatch.setattr(loop, "_stage_validation_batch", _stage)
+    monkeypatch.setattr(loop, "split_padded_batches", lambda x: x)
+    train = SimpleNamespace(mark_real=lambda batch: {**batch, "data_side": "real"})
+    pipeline = SimpleNamespace(
+        data_loaders={"val_real": _Loader(1), "train": train},
+        device=torch.device("cpu"),
+        config=_config(SimpleNamespace(model_type=None, spatial_dims=2)),
+        batch_layout_check=None,
+    )
+    loop.run_validation_batches(
+        _vp(0), None, pipeline, object(), 0, "val_real", {}, {}, {}, 0, 0, 0, 0, None, None
+    )
+    assert seen == [{"input": 0, "data_side": "real"}]

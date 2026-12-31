@@ -180,31 +180,3 @@ class SliceToVolumeGenerator(nn.Module, IGenerator):
     def name(self) -> str:
         """Get generator name."""
         return "slice_to_volume"
-
-
-def create_slice_to_volume_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    num_slices: int = 64,
-    features: tuple[int, ...] = (64, 128, 256, 512),
-    **kwargs,
-) -> SliceToVolumeGenerator:
-    """Factory function for creating SliceToVolumeGenerator instances.
-
-    Args:
-        in_channels: Number of input channels for each 2D slice.
-        out_channels: Number of output channels for the 3D volume.
-        num_slices: Number of 2D slices in the input sequence.
-        features: Feature map sizes for each level of the encoder/decoder.
-        **kwargs: Additional arguments (ignored)
-
-    Returns:
-        Configured SliceToVolumeGenerator instance
-
-    """
-    return SliceToVolumeGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        num_slices=num_slices,
-        features=features,
-    )

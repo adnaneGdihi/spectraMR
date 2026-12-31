@@ -12,6 +12,7 @@ predict (the cold-diffusion inference strategy) alike.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 import torch
@@ -201,6 +202,7 @@ __all__ = [
     "anchor_map_phase",
     "declared_coil_count",
     "measurement_noise_sigma",
+    "probe_coil_maps",
     "raw_unit_noise_sigma",
     "supplies_noise_sigma",
     "unit_coil_rss",
@@ -208,3 +210,19 @@ __all__ = [
     "whitened_noise_sigma",
     "zca_whitener",
 ]
+
+
+def probe_coil_maps(coils: int, height: int, width: int, device: torch.device) -> torch.Tensor:
+    """``[coils, H, W]`` distinct smooth unit-RSS maps for synthetic forward probes; all-ones maps
+    would make the SENSE combine a plain coil sum."""
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, height, device=device),
+        torch.linspace(-1.0, 1.0, width, device=device),
+        indexing="ij",
+    )
+    theta = torch.arange(coils, device=device, dtype=torch.float32) * (2 * math.pi / coils)
+    cy, cx = theta.sin()[:, None, None], theta.cos()[:, None, None]
+    maps = torch.polar(
+        torch.exp(-((yy - cy) ** 2 + (xx - cx) ** 2)), math.pi * (cx * xx + cy * yy)
+    )
+    return unit_coil_rss(maps)

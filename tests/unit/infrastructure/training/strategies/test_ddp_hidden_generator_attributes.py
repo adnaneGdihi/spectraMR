@@ -171,6 +171,7 @@ def _check_vae_posterior_reaches_kl(rank: int) -> None:
     spy = _Spy()
     s = object.__new__(VAETrainingStrategy)
     s.env = SimpleNamespace(generator=_ddp(_BareTensorVAE()), losses={})
+    s.config = None
     s.precision_manager = SimpleNamespace(
         prepare_latent_for_kl_computation=lambda mu, logvar: (mu, logvar)
     )

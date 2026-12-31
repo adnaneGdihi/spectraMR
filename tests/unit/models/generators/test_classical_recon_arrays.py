@@ -9,11 +9,11 @@ import torch
 
 from spectramr.models.generators.classical_recon_arrays import (
     ARRAY_OWNERS,
-    DELIVERED_AXES,
     arrays_to_collect,
     solver_arrays,
     target_map_stack,
 )
+from spectramr.models.generators.classical_recon_axes import DELIVERED_AXES
 
 
 def _data(**blocks) -> SimpleNamespace:
@@ -91,6 +91,41 @@ def test_an_r2star_target_map_has_a_method_that_delivers_it_in_the_schema_s_unit
     assert ("r2star", "float32", "1/ms") in solver_meta("r2star_varpro")["outputs"]
 
 
+@pytest.mark.parametrize(
+    ("name", "key", "field", "row", "gives"),
+    [
+        ("delay", "post_label_delay_ms", "PLD", [500.0, 1800.0], [0.5, 1.8]),
+        ("label", "asl_label", "asl_label", [1.0, -1.0], [1.0, -1.0]),
+        ("offsets", "offsets_ppm", "offset_ppm", [-3.5, 3.5], [-3.5, 3.5]),
+    ],
+)
+def test_a_series_value_comes_from_the_records_before_the_config(
+    name, key, field, row, gives
+) -> None:
+    cpu = torch.device("cpu")
+    left = SimpleNamespace(enabled=True, source="yaml_inline", fields=[field], defaults={})
+    data = _data(acquisition_metadata=left)
+    out = solver_arrays([name], data, {key: torch.tensor([row, row])}, cpu)[name]
+    torch.testing.assert_close(out, torch.tensor(gives))
+    with pytest.raises(ValueError, match="share"):
+        solver_arrays([name], data, {key: torch.tensor([row, row[::-1]])}, cpu)
+    with pytest.raises(ValueError, match=f"no '{key}'"):
+        solver_arrays([name], data, {}, cpu)
+    trial = ARRAY_OWNERS[name].trial
+    assert trial(data, {}) is None  # ty: ignore[not-callable]
+    torch.testing.assert_close(trial(data, {key: torch.tensor(row)}), torch.tensor(gives))  # ty: ignore[not-callable]
+    left.defaults = {field: row}
+    torch.testing.assert_close(solver_arrays([name], data, {}, cpu)[name], torch.tensor(gives))
+
+
+def test_a_map_of_the_whole_series_fills_a_channel_per_image() -> None:
+    meta = {"outputs": [("temperature", "float32", "degC")]}
+    data = SimpleNamespace(quantitative=SimpleNamespace(target_maps=["temperature"]))
+    outputs = {"temperature": torch.ones(2, 3, 4, 4), "valid": torch.zeros(2, 4, 4)}
+    assert torch.isnan(target_map_stack(outputs, data, meta)).all()
+    assert target_map_stack(outputs, data, meta).shape == (2, 3, 4, 4)
+
+
 def _flip_angle_data(*maps: str) -> SimpleNamespace:
     scan = SimpleNamespace(enabled=True, source="yaml_inline", defaults={"FA": [5.0, 15.0, 30.0]})
     return _data(acquisition_metadata=scan, quantitative=SimpleNamespace(input_maps=list(maps)))
@@ -100,7 +135,7 @@ def test_the_owners_units_are_the_library_s() -> None:
     solvers = pytest.importorskip("spectramr_io.solvers")
     for method in solvers.list_solvers():
         for name, spec in solvers.solver_meta(method)["arrays"].items():
-            if name in ("flip_angle", "b1", "t1"):
+            if name in ARRAY_OWNERS:
                 assert ARRAY_OWNERS[name].unit == spec["unit"], (method, name)
 
 

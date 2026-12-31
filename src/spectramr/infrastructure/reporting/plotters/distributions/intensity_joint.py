@@ -14,6 +14,7 @@ import pandas as pd
 from matplotlib.colors import LogNorm
 
 from spectramr.infrastructure.reporting.metadata import RunMetadata
+from spectramr.infrastructure.reporting.palette import DENSITY
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
 from spectramr.infrastructure.reporting.style import column_width, use_default_style
 
@@ -43,7 +44,7 @@ def make(
 
     width = column_width("single")
     fig, ax = plt.subplots(figsize=(width, width * 0.9))
-    h = ax.hist2d(target, pred, bins=96, range=[[0, top], [0, top]], norm=LogNorm(), cmap="viridis")
+    h = ax.hist2d(target, pred, bins=96, range=[[0, top], [0, top]], norm=LogNorm(), cmap=DENSITY)
     ax.plot([0, top], [0, top], color="white", lw=0.6, ls=":")
     ax.set_xlabel("target")
     ax.set_ylabel("prediction")

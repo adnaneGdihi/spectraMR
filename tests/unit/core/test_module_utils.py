@@ -290,3 +290,22 @@ class TestMidPathWrapperSegments:
 )
 def test_has_buffers_or_dropout(module: nn.Module, expected: bool) -> None:
     assert has_buffers_or_dropout(module) is expected
+
+
+@pytest.mark.parametrize("state", ["parameters", "buffers"])
+def test_refuse_shared_state_rejects_a_stateful_component(state: str) -> None:
+    from spectramr.core.module_utils import refuse_shared_state
+
+    module = nn.Module()
+    if state == "parameters":
+        module.weight = nn.Parameter(torch.zeros(1))
+    else:
+        module.register_buffer("table", torch.zeros(1))
+    with pytest.raises(ValueError, match="cannot be shared"):
+        refuse_shared_state("loss", "stateful", module)
+
+
+def test_refuse_shared_state_passes_a_stateless_component() -> None:
+    from spectramr.core.module_utils import refuse_shared_state
+
+    refuse_shared_state("loss", "l1", nn.L1Loss())

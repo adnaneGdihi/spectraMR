@@ -20,7 +20,11 @@ import math
 import pytest
 import torch
 
-from spectramr.core.metrics.computer import ValidationMetricsComputer
+from spectramr.core.metrics.computer import (
+    ValidationMetricsComputer,
+    create_validation_metrics_computer,
+)
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.core.metrics.types import (
     MetricMode,
     MetricSpec,
@@ -964,3 +968,11 @@ def test_skip_in_subsets_narrows_only_calls_and_leaves_the_full_call_whole() -> 
     assert subset == {"psnr": full["psnr"]}
     assert inside == full
     assert after == {"psnr": full["psnr"], "hfen": full["hfen"]}
+
+
+@pytest.mark.parametrize("name", ["relative_output_change", "Least_Squares_Gain"])
+def test_a_strategy_only_metric_cannot_be_named_in_a_metrics_list(name: str) -> None:
+    """Its arguments are not (prediction, target), so the list would report a wrong number."""
+    with pytest.raises(ValueError, match="computed by their own training strategy"):
+        create_validation_metrics_computer(["psnr", name])
+    assert shared_metric(name.lower(), torch.device("cpu")) is not None

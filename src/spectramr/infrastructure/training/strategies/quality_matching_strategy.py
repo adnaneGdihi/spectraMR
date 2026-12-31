@@ -11,9 +11,11 @@ production simulator rather than through anything defined here.
 
 from __future__ import annotations
 
+import itertools
+import json
 import logging
 import statistics
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
@@ -22,7 +24,6 @@ import torch
 import yaml
 
 from spectramr.core.seed_lookup import fixed_seed
-from spectramr.data.index.manifest_v1 import write_v1
 from spectramr.infrastructure.physics.chain_fitter import (
     DegenerateFitError,
     FitResult,
@@ -31,6 +32,14 @@ from spectramr.infrastructure.physics.chain_fitter import (
     fit_chain,
 )
 
+from .degradation_policy_objective import PolicyObjective
+from .qm_learned import (
+    chain_document,
+    chain_entries,
+    refuse_training_people,
+    synthesis_stamp,
+)
+from .qm_picker import ChainPicker, build_picker, contrast_volumes
 from .qm_selection import (
     ABSOLUTE_PATH_KEYS,
     acquisition_and_weighting,
@@ -465,6 +474,7 @@ def _paired_agreement_over(
     *,
     seed: int,
     dst_spacing_mm: tuple[float, float, float] | None,
+    resample: dict[str, Any],
     intensity_percentile: float,
     max_subjects: int | None = None,
 ) -> list[dict[str, float]]:
@@ -491,7 +501,7 @@ def _paired_agreement_over(
         hq_ref = load_reference_volume(hq_path)
         vol = hq_ref["data"].float()
         if dst_spacing_mm is not None:
-            vol = resample_to_spacing(vol, ref_spacing_mm(hq_path, hq_ref), dst_spacing_mm)
+            vol = resample_to_spacing(vol, ref_spacing_mm(hq_path, hq_ref), dst_spacing_mm, **resample)
         real_lq = normalise_intensity(load_reference_volume(lq_path)["data"].float(), intensity_percentile)
         for chain, per_subject in zip(chains, per_chain, strict=True):
             if chain is None:
@@ -523,8 +533,11 @@ def synthesise_pairs(
     *,
     seed: int,
     dst_spacing_mm: tuple[float, float, float] | None = None,
+    resample: dict[str, Any] | None = None,
     val_fraction: float = 0.1,
     max_volumes: int | None = None,
+    picker: ChainPicker | None = None,
+    contrast_step: Any = None,
 ) -> Path:
     """Apply the fitted chain to each HQ volume; write the pairs and their manifest v1.
 
@@ -544,77 +557,61 @@ def synthesise_pairs(
     Returns the manifest path, which the downstream arm consumes via
     ``data.paired_manifest_path``.
     """
-    from spectramr.data.nifti_export import (
-        VoxelGeometry,
-        verify_slice_last_nifti,
-        write_slice_last_nifti,
-    )
     from spectramr.data.reference_volume import load_reference_volume
+    from spectramr.data.synthetic_pairs import SyntheticPair, write_synthetic_pairs
     from spectramr.infrastructure.physics.quality_descriptors import resample_to_spacing
 
-    paths = list(hq_paths)
-    if max_volumes is not None:
-        paths = paths[:max_volumes]
-    if not paths:
+    paths = list(hq_paths)[:max_volumes]
+    if not paths and contrast_step is None:
         raise ValueError("cannot synthesise pairs from zero high-quality volumes")
 
-    out = Path(output_dir)
-    lq_dir, hq_dir = out / "lq", out / "hq"
-    lq_dir.mkdir(parents=True, exist_ok=True)
-    hq_dir.mkdir(parents=True, exist_ok=True)
-
     n_val = max(1, round(len(paths) * float(val_fraction))) if len(paths) > 1 else 0
-    records: list[dict[str, Any]] = []
 
-    for idx, src in enumerate(paths):
-        ref = load_reference_volume(src)
-        volume = ref["data"].float()
-        src_spacing = ref_spacing_mm(src, ref)
+    def volumes() -> Iterator[tuple[str, str, Any, Any, Any, str]]:
+        """``(stem, subject, input, clean, spacing, split)``."""
+        if contrast_step is not None:
+            made = contrast_volumes(contrast_step, seed=seed, device=torch.device("cpu"))
+            yield from itertools.islice(made, max_volumes)
+            return
+        for idx, src in enumerate(paths):
+            ref = load_reference_volume(src)
+            volume = ref["data"].float()
+            grid = ref_spacing_mm(src, ref)
+            if dst_spacing_mm is not None:
+                volume = resample_to_spacing(volume, grid, dst_spacing_mm, **(resample or {}))
+                grid = dst_spacing_mm
+            stem = _volume_stem(src)
+            yield stem, stem, volume, volume, grid, "val" if idx >= len(paths) - n_val else "train"
 
-        grid = src_spacing
-        if dst_spacing_mm is not None:
-            volume = resample_to_spacing(volume, src_spacing, dst_spacing_mm)
-            grid = dst_spacing_mm
+    def pairs() -> Iterator[SyntheticPair]:
+        for idx, (stem, subject, volume, clean, grid, split) in enumerate(volumes()):
+            link = chain
+            if picker is not None:
+                picker.refuse_people([subject])
+                link = picker(volume, stem)
+            # Per-volume seed: distinct artefact realisations across the cohort, but
+            # reproducible for a given (seed, index). One realisation reused for every
+            # subject would teach the restorer that artefact, not the degradation.
+            degraded = volume
+            if link is not None:
+                degraded = apply_chain(link, volume.unsqueeze(1), seed=seed + idx).squeeze(1)
+            yield SyntheticPair(
+                stem=stem,
+                subject_id=subject,
+                degraded=degraded,
+                clean=clean,
+                spacing_mm=grid,
+                contrast=SYNTH_LQ_CONTRAST,
+                target_contrast=SYNTH_HQ_CONTRAST,
+                split=split,
+                source="quality_matching_synthesis",
+            )
 
-        # Per-volume seed: distinct artefact realisations across the cohort, but
-        # reproducible for a given (seed, index). One realisation reused for every
-        # subject would teach the restorer that artefact, not the degradation.
-        degraded = apply_chain(chain, volume.unsqueeze(1), seed=seed + idx).squeeze(1)
-
-        stem = _volume_stem(src)
-        geom = VoxelGeometry(
-            slice_mm=float(grid[0]),
-            row_mm=float(grid[1]),
-            col_mm=float(grid[2]),
-            n_slices=int(volume.shape[0]),
-            rows=int(volume.shape[1]),
-            cols=int(volume.shape[2]),
-            slice_gap_assumed_zero=True,
-            source="quality_matching_synthesis",
-        )
-        lq_path = write_slice_last_nifti(lq_dir / f"{stem}.nii.gz", degraded, geom)
-        hq_path = write_slice_last_nifti(hq_dir / f"{stem}.nii.gz", volume, geom)
-        verify_slice_last_nifti(lq_path, degraded, geom.zooms())
-        verify_slice_last_nifti(hq_path, volume, geom.zooms())
-
-        records.append(
-            {
-                "path": Path(lq_path).relative_to(out).as_posix(),
-                "subject_id": stem,
-                "contrast": SYNTH_LQ_CONTRAST,
-                "target_path": Path(hq_path).relative_to(out).as_posix(),
-                "target_contrast": SYNTH_HQ_CONTRAST,
-                "pairing_status": "paired",
-                "split_hint": "val" if idx >= len(paths) - n_val else "train",
-            }
-        )
-
-    manifest = write_v1("manifest_from_pairs", out, "flat_nifti", records, out / SYNTH_MANIFEST)
-    logger.info(
-        "QualityMatching: wrote %d synthetic pairs and their manifest v1 to %s",
-        len(records),
-        manifest,
-    )
+    manifest = write_synthetic_pairs(pairs(), Path(output_dir), SYNTH_MANIFEST)
+    if picker is not None:
+        record = picker.stamp | {"picks": picker.picks}
+        (Path(output_dir) / "picks.json").write_text(json.dumps(record, indent=1) + "\n")
+    logger.info("QualityMatching: wrote synthetic pairs and their manifest v1 to %s", manifest)
     return manifest
 
 
@@ -663,8 +660,9 @@ def write_calibration_artifact(
     out.mkdir(parents=True, exist_ok=True)
     path = out / "calibration.yaml"
 
+    chain_doc = chain_document(result.chain)
     doc: dict[str, Any] = {
-        "chain": [{"axis": link.axis, "theta": float(link.theta)} for link in result.chain.links],
+        "chain": chain_doc["chain"],
         "fit": {
             "method": result.method,
             "seed": result.seed,
@@ -688,8 +686,10 @@ def write_calibration_artifact(
         # noise draw on top of it. The block still does not choose a ROUTE: an arm
         # consuming it sets physics.digital_twin.apply_as_transform (k-space
         # datasets) or selects a VF strategy that builds the simulator itself.
-        "digital_twin": result.chain.to_digital_twin_config(),
+        "digital_twin": chain_doc["digital_twin"],
     }
+    if "status" in chain_doc:
+        doc["status"] = chain_doc["status"]
     if spacing_mm is not None:
         doc["spacing_mm"] = [float(v) for v in spacing_mm]
     if source_spacing_mm is not None:
@@ -813,7 +813,10 @@ def _fit_volume(
             if qm_config.target.spacing_mm is not None
             else measure_cohort_spacing(cohort_paths or [])
         )
-        vols = [resample_to_spacing(v, sp, dst) for v, sp in zip(vols, spacings, strict=True)]
+        how = qm_config.spacing_resample.resolved()
+        vols = [
+            resample_to_spacing(v, sp, dst, **how) for v, sp in zip(vols, spacings, strict=True)
+        ]
 
     pct = float(qm_config.intensity_percentile)
     vols = [normalise_intensity(v, pct) for v in vols]
@@ -949,6 +952,7 @@ def run_quality_matching(
     )
 
     # ── geometric half + fit input ──
+    resample = qm_config.spacing_resample.resolved()
     src_spacing: tuple[float, float, float] | None = None
     dst_spacing: tuple[float, float, float] | None = None
     volume = hq_volume
@@ -978,7 +982,7 @@ def run_quality_matching(
                 if target_cfg.spacing_mm is not None
                 else measure_cohort_spacing(cohort_paths or [])
             )
-            volume = resample_to_spacing(hq_volume, src_spacing, dst_spacing)
+            volume = resample_to_spacing(hq_volume, src_spacing, dst_spacing, **resample)
         volume = normalise_intensity(volume, pct)
 
     # ── acquisition prior: a physics-derived warm start for the noise axis ──
@@ -1016,7 +1020,7 @@ def run_quality_matching(
         lq_acq = measure_cohort_acquisition(cohort_paths)
 
         snr_delta_db = predicted_snr_delta_db(hq_acq, lq_acq)
-        theta0 = acquisition_warm_start(list(qm_config.axes), snr_delta_db)
+        theta0 = acquisition_warm_start(qm_config.physics_axes, snr_delta_db)
         logger.info(
             "QualityMatching: acquisition prior %.2f T -> %.2f T predicts "
             "%+.2f dB SNR; theta0 = %s",
@@ -1026,12 +1030,19 @@ def run_quality_matching(
             [round(t, 4) for t in theta0],
         )
 
+    entries = chain_entries(qm_config.axes, hq_volume.device, target_cfg.contrast)
+    refuse_training_people(
+        entries,
+        [cohort_paths or (), hq_paths, synth_paths],
+        [target_cfg.cohort_manifest, hq_manifest],
+    )
+
     # ── fit over every seed; the lowest-residual chain is the deliverable, and only it is gated ──
     seeds = [fixed_seed("quality_matching_fit") + i for i in range(int(qm_config.fit_seeds))]
     fits = [
         fit_chain(
             volume,
-            axes=list(qm_config.axes),
+            axes=entries,
             target=target,
             attributes=list(target_cfg.attributes),
             theta0=theta0,
@@ -1063,6 +1074,7 @@ def run_quality_matching(
             eval_pairs,
             seed=fixed_seed("quality_matching_fit"),
             dst_spacing_mm=dst_spacing,
+            resample=resample,
             intensity_percentile=pct,
             max_subjects=qm_config.max_synth_volumes,
         )
@@ -1070,12 +1082,25 @@ def run_quality_matching(
 
     synth_dir = Path(qm_config.output_dir) / "synthetic"
     synth_seed = fixed_seed("quality_matching_fit")
-    synthesising = bool(qm_config.synthesise and synth_paths is not None)
+    synthesising = bool(
+        qm_config.synthesise and (synth_paths is not None or qm_config.contrast_step is not None)
+    )
+    picker = None
+    if synthesising:
+        picker = build_picker(qm_config, target, seed=synth_seed)
+    if picker is not None:
+        # The contrast step's volumes are named by its people file and refused one by one.
+        made = [] if qm_config.contrast_step is not None else [hq_paths, synth_paths]
+        picker.refuse_volumes(
+            [cohort_paths or (), *made], [target_cfg.cohort_manifest, hq_manifest]
+        )
     write_calibration_artifact(
         result,
         qm_config.output_dir,
         synthesis=(
             synthesis_provenance(synth_dir, seed=synth_seed, dst_spacing_mm=dst_spacing)
+            | synthesis_stamp(result.chain)
+            | (picker.stamp if picker is not None else {})
             if synthesising
             else None
         ),
@@ -1094,6 +1119,7 @@ def run_quality_matching(
             "max_residual": qm_config.max_residual,
             "min_gap_closed": float(qm_config.min_gap_closed),
             "fit_volumes": int(qm_config.fit_volumes),
+            "spacing_resample": resample if dst_spacing is not None else None,
         },
         held_out={
             "fraction": float(qm_config.held_out_fraction),
@@ -1108,11 +1134,14 @@ def run_quality_matching(
     if synthesising:
         synthesise_pairs(
             result.chain,
-            synth_paths,
+            synth_paths or [],
             synth_dir,
             seed=synth_seed,
             dst_spacing_mm=dst_spacing,
+            resample=resample,
             max_volumes=qm_config.max_synth_volumes,
+            picker=picker,
+            contrast_step=qm_config.contrast_step,
         )
     elif qm_config.synthesise:
         raise ValueError(
@@ -1145,20 +1174,49 @@ class QualityMatchingStrategy(ReconstructionTrainingStrategy):
     #: loss at all and folds nothing.
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = False
+    _policy: PolicyObjective | None = None  # set only for the arm that trains the picker
 
     def _setup_strategy_specific_components(self) -> None:
         self._verify_strategy_config()
-        self._qm_config = require_quality_matching_config(self.config)
+        policy_cfg = getattr(self.config.training, "degradation_policy", None)
         self._fit_result: FitResult | None = None
+        if policy_cfg is not None:
+            if getattr(self.config.training, "quality_matching", None) is not None:
+                raise ValueError(
+                    "set training.quality_matching (make pairs) or training.degradation_policy "
+                    "(train the picker), not both"
+                )
+            self._policy = PolicyObjective(policy_cfg, self.env.generator)
+            return
+        self._qm_config = require_quality_matching_config(self.config)
         logger.info(
             "QualityMatchingStrategy: axes=%s, method=%s, budget=%d evals, "
             "min_gap_closed=%.2f, target source=%s",
-            list(self._qm_config.axes),
+            [a if isinstance(a, str) else a.model for a in self._qm_config.axes],
             self._qm_config.method,
             self._qm_config.max_evals,
             self._qm_config.min_gap_closed,
             self._qm_config.target.source,
         )
+
+    def validation_step(
+        self, input_batch: torch.Tensor, target_batch: torch.Tensor, **kwargs: Any
+    ) -> dict[str, float]:
+        if self._policy is not None:
+            self._policy.target_batch = target_batch
+        return super().validation_step(input_batch, target_batch, **kwargs)
+
+    def _validation_forward(
+        self, input_batch: torch.Tensor, batch_context: dict[str, Any], **kwargs: Any
+    ) -> torch.Tensor:
+        if self._policy is not None:
+            return self._policy.predict(input_batch)
+        return super()._validation_forward(input_batch, batch_context, **kwargs)
+
+    def _validation_witnesses(
+        self, input_batch: torch.Tensor, target_batch: torch.Tensor, batch_context: Any
+    ) -> dict[str, float]:
+        return {} if self._policy is None else dict(self._policy.scores)
 
     @property
     def fit_result(self) -> FitResult | None:
@@ -1195,6 +1253,8 @@ class QualityMatchingStrategy(ReconstructionTrainingStrategy):
         epoch: int = 0,
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
+        if self._policy is not None:
+            return self._policy.losses(input_batch, target_batch)
         if self._fit_result is None:
             # The HQ volume is the prepared target; the loader's batch carries the header.
             batch = kwargs.get("batch", input_batch)

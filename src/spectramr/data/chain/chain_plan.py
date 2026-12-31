@@ -59,15 +59,16 @@ STAGE_TABLE: tuple[TransformStage, ...] = (
         mounts=("coil_whitening",),
     ),
     TransformStage(
-        "spatial_consistency", P.GEOMETRY, chain_layout_steps._append_spatial_consistency
-    ),
-    TransformStage(
         "multi_echo",
         P.GEOMETRY,
         chain_layout_steps._append_multi_echo,
         condition=attrgetter("multi_echo_enabled"),
     ),
     TransformStage("resample", P.GEOMETRY, chain_layout_steps._append_resample),
+    # Drops the positions of the files, so whatever reads them comes before it.
+    TransformStage(
+        "spatial_consistency", P.GEOMETRY, chain_layout_steps._append_spatial_consistency
+    ),
     TransformStage("spatial_size", P.GEOMETRY, chain_layout_steps._append_spatial_size),
     TransformStage("coil_layout", P.COIL_LAYOUT, chain_coil_steps._append_coil_layout),
     TransformStage(

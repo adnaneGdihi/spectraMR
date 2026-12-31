@@ -614,36 +614,6 @@ def create_enhanced_scheduler_system(
     }
 
 
-def get_scheduler_info(
-    scheduler: torch.optim.lr_scheduler._LRScheduler | WarmupScheduler,
-) -> dict[str, Any]:
-    """Get information about a scheduler"""
-    info = {
-        "type": type(scheduler).__name__,
-        "current_lr": (scheduler.get_last_lr() if hasattr(scheduler, "get_last_lr") else "N/A"),
-    }
-
-    if isinstance(scheduler, WarmupScheduler):
-        info.update(
-            {
-                "warmup_steps": scheduler.warmup_steps,
-                "current_step": scheduler.current_step,
-                "in_warmup": scheduler.current_step <= scheduler.warmup_steps,
-                "main_scheduler_type": type(scheduler.main_scheduler).__name__,
-            },
-        )
-
-    if isinstance(scheduler, AdaptiveWarmupScheduler):
-        info.update(
-            {
-                "warmup_extended": scheduler.warmup_extended,
-                "loss_history_length": len(scheduler.loss_history),
-            },
-        )
-
-    return info
-
-
 if __name__ == "__main__":
     # Example usage
     from torch import nn

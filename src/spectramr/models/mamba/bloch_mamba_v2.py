@@ -318,14 +318,3 @@ class BlochMambaV2(nn.Module):
     @property
     def name(self) -> str:
         return "bloch_mamba_v2"
-
-
-def create_bloch_mamba_v2(
-    in_channels: int = 2,
-    out_channels: int = 2,
-    base_dim: int = 64,
-    num_layers: int = 4,
-    **kwargs,
-) -> BlochMambaV2:
-    """Factory function for BlochMambaV2."""
-    return BlochMambaV2(in_channels, out_channels, base_dim, num_layers, **kwargs)

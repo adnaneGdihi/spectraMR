@@ -239,6 +239,26 @@ def test_cortical_conformal_recon_strategy_smoke() -> None:
         strat._compute_losses_impl(x, x, epoch=0, batch={})
 
 
+def test_beltrami_motion_trains_the_generator() -> None:
+    """The configured generator feeds the mu head, so it receives the residual's gradient."""
+    from spectramr.infrastructure.physics.conformal_geometry import LinearBeltramiSolver
+    from spectramr.infrastructure.training.strategies.beltrami_motion_cortical_strategies import (
+        BeltramiMotionCorrectionStrategy,
+    )
+
+    torch.manual_seed(0)
+    generator = nn.Conv2d(1, 1, 3, padding=1)
+    strat = _patched(BeltramiMotionCorrectionStrategy, generator=generator)
+    strat.grid_size, strat.k_max, strat.lambda_smooth = 16, 0.9, 1e-3
+    strat.solver = LinearBeltramiSolver(max_iter=10, tol=1e-3)
+    strat.mu_head = nn.Sequential(nn.Conv2d(1, 2, 3, padding=1))
+    strat._owned_modules = {"mu_head": strat.mu_head}
+    strat._owned_wrappers = {}
+    out = strat._compute_losses_impl(torch.rand(1, 1, 32, 32), torch.rand(1, 1, 32, 32), epoch=0)
+    out["g_total_loss"].backward()
+    assert generator.weight.grad is not None and generator.weight.grad.abs().sum() > 0
+
+
 def test_beltrami_motion_validation_scores_the_mu_head_path() -> None:
     from spectramr.infrastructure.physics.conformal_geometry import LinearBeltramiSolver
     from spectramr.infrastructure.training.strategies.beltrami_motion_cortical_strategies import (

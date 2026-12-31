@@ -12,8 +12,8 @@ from typing import Any
 import torch
 
 from spectramr.data.volume_types import complex_to_channel_stacked
-from spectramr.infrastructure.physics.coil_sensitivity import coil_support, sense_denominator
-from spectramr.infrastructure.physics.fft_ops import fft2c
+from spectramr.infrastructure.physics.coil_sensitivity import coil_power_and_support
+from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.models.generators.classical_recon_arrays import ARRAY_OWNERS
 from spectramr.models.generators.classical_recon_frames import BASIS
 from spectramr.models.generators.classical_recon_noncartesian import off_grid, undeliverable
@@ -22,8 +22,11 @@ from spectramr.models.generators.classical_recon_volumes import mask_is_region, 
 __all__ = [
     "COIL_RESOLVED",
     "DELIVERED",
+    "combine_coils",
     "delivered",
     "expected_out_channels",
+    "on_support",
+    "one_image",
     "refuse_undeliverable",
     "required_arrays",
     "returns_maps",
@@ -95,6 +98,11 @@ def refuse_undeliverable(meta: Mapping[str, Any], params: Mapping[str, Any]) -> 
             f"classical_recon: method {name!r} takes an object mask, and this route hands only "
             "the sampling mask."
         )
+    if params.get("output_phase", "restored") != "restored":
+        raise ValueError(
+            f"classical_recon: {name!r} with output_phase={params['output_phase']!r} drops the "
+            "coil phases, and the metric combines its coils with the target's maps: use 'restored'."
+        )
     # A parameter that names an array, as its key or its value, asks for that array.
     for key, value in params.items():
         for array in (key, value):
@@ -131,10 +139,46 @@ def delivered(
     # Any further output is a part of the first one (its low-rank or sparse share, coefficients).
     image = in_order[0].unsqueeze(-3)
     if sensitivity_maps is not None:
-        *lead, coils, height, width = sensitivity_maps.shape
-        flat = sensitivity_maps.reshape(-1, coils, height, width)
-        plane = (*lead, 1, height, width)
-        if meta["algorithm"] == "adjoint":
-            image = image / sense_denominator(flat).reshape(plane)
-        image = image * coil_support(flat).reshape(plane)
+        image = on_support(image, sensitivity_maps, adjoint=carries_coil_power(meta))
     return complex_to_channel_stacked(image)
+
+
+def carries_coil_power(meta: Mapping[str, Any]) -> bool:
+    """Whether the image is the plain adjoint. ``sense_unfold`` is also listed as ``adjoint``, but it
+    inverts the coil maps and so needs a uniform lattice, where an adjoint takes any samples."""
+    return meta["algorithm"] == "adjoint" and meta["sampling"] == "any"
+
+
+def combine_coils(coils: torch.Tensor, maps: torch.Tensor | None) -> torch.Tensor:
+    """``coils (..., C, H, W)`` as one image ``(..., H, W)``: the least-squares combination by
+    ``maps``, or the root sum of squares without maps of these coils."""
+    if maps is None or maps.shape[-3] != coils.shape[-3]:
+        return coils.abs().square().sum(-3).sqrt()
+    combined = (coils * maps.conj()).sum(-3, keepdim=True)
+    return on_support(combined, maps, adjoint=True)[..., 0, :, :]
+
+
+def one_image(
+    meta: Mapping[str, Any], outputs: Mapping[str, torch.Tensor], maps: torch.Tensor | None
+) -> torch.Tensor:
+    """``(..., H, W)``: the method's image where ``maps`` measure something, or its coils combined."""
+    in_order = [outputs[name] for name, _, _ in meta["outputs"]]
+    if (as_kspace := COIL_RESOLVED.get(meta["output_domain"])) is not None:
+        reads = 2 if meta["output_domain"] == "image_and_coils" else 1
+        return combine_coils(ifft2c(as_kspace(*in_order[:reads])), maps)
+    if maps is None:
+        return in_order[0]
+    image = on_support(in_order[0].unsqueeze(-3), maps, adjoint=carries_coil_power(meta))
+    return image[..., 0, :, :]
+
+
+def on_support(image: torch.Tensor, maps: torch.Tensor, *, adjoint: bool) -> torch.Tensor:
+    """``image (..., 1, H, W)`` where ``maps (..., C, H, W)`` measure something, zero elsewhere; an
+    ``adjoint`` one is divided by the coil power it carries."""
+    *lead, coils, height, width = maps.shape
+    flat = maps.reshape(-1, coils, height, width)
+    plane = (*lead, 1, height, width)
+    power, support = coil_power_and_support(flat)
+    if adjoint:
+        image = image / power.reshape(plane)
+    return image * support.reshape(plane)

@@ -1937,6 +1937,18 @@ class TestMetricNamesAreRegistered:
             assert "retired spelling; use 'fabrication_rate'" in r.message, r.message
             assert r.yaml_keys == [key], r.yaml_keys
 
+    @pytest.mark.parametrize("surface", ["metrics", "scoring"])
+    def test_a_strategys_own_diagnostic_is_rejected(self, surface: str) -> None:
+        name = ["relative_output_change"]
+        settings = (
+            self._settings({"compute": name})
+            if surface == "metrics"
+            else self._settings({"compute": ["psnr"]}, scoring_compute=name)
+        )
+        r = ConfigHealthChecker().check_metric_names_are_registered(settings)
+        assert not r.passed and r.severity == "error"
+        assert "strategy-only" in r.message
+
     def test_the_registered_null_band_names_pass_on_both_surfaces(self) -> None:
         """The cohort's instrumentation must be accepted, not merely unrejected."""
         names = [
@@ -2192,8 +2204,6 @@ class TestPinMemoryCheckActuallyRuns:
         return TrainingSettings.settings_from_dict(
             {
                 "data": {
-                    "train_path": "/tmp/t",
-                    "val_path": "/tmp/v",
                     "loader": {"pin_memory": pin_memory},
                 },
                 "optimization": {"optimizer": {"learning_rate": 1e-4}},
@@ -2250,7 +2260,7 @@ class TestLegacyConfigVersionIsRefusedByTheLoader:
 
         doc = {
             "config_version": declared,
-            "data": {"train_path": "/tmp/t", "val_path": "/tmp/v"},
+            "data": {},
             "optimization": {"optimizer": {"learning_rate": 1e-4}},
             "logging": {},
             "model": {"model_type": "unet"},
@@ -2306,7 +2316,7 @@ class TestM4RawNexTargetModeDeclared:
 
         from spectramr.config.settings import TrainingSettings
 
-        data = {"train_path": "/tmp/t", "val_path": "/tmp/v"}
+        data = {}
         data.update(data_overrides)
         path = tmp_path / f"{name}.yaml"
         path.write_text(
@@ -4599,6 +4609,29 @@ class TestCoordinateInputStrategy:
         assert _errors(self._run(monkeypatch, None))
 
 
+class TestModelsThatCountComplexCoils:
+    """``pma_varnet`` takes one channel per virtual coil; other SVD arms take two."""
+
+    @pytest.mark.parametrize(
+        ("model_type", "width", "fails"),
+        [
+            ("pma_varnet", 4, False),
+            ("pma_varnet", 8, True),
+            ("standard_unet", 8, False),
+            ("standard_unet", 4, True),
+        ],
+    )
+    def test_svd_width_follows_the_model(self, model_type: str, width: int, fails: bool) -> None:
+        config = _make_config(
+            coil_processing_mode="svd",
+            num_virtual_coils=4,
+            in_channels=width,
+            out_channels=width,
+            model_type=model_type,
+        )
+        assert bool(_errors(ConfigHealthChecker().check_domain_alignment(config))) is fails
+
+
 class TestAdvertisedOptionsDottedKeys:
     """An OPTION_SCHEMA key ``a.b`` names the nested ``model_kwargs["a"]["b"]`` option."""
 
@@ -5070,3 +5103,35 @@ def test_the_noop_ibvf_navigator_check_stays_removed() -> None:
 
     assert not hasattr(ConfigHealthChecker, "check_nav_encoder_input_is_dc_kspace")
     assert "nav_encoder_input_is_dc_kspace" not in inspect.getsource(ConfigHealthChecker.run_all_checks)
+
+
+@pytest.mark.parametrize(
+    ("strategy_class", "extra", "reported"),
+    [
+        ("diffusion", {"max_stps": 1}, ["training.max_stps"]),
+        ("diffusion", {}, []),
+        # Declares no vocabulary of its own, so it is not checked.
+        ("reconstruction", {"max_stps": 1}, []),
+    ],
+)
+def test_strategy_knobs_check_reports_unread_training_keys_as_info(
+    strategy_class: str, extra: dict[str, int], reported: list[str]
+) -> None:
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.validation.config_health_checker import ConfigHealthChecker
+
+    training = SimpleNamespace(
+        strategy_class=strategy_class, training_mode=None, model_extra=extra
+    )
+    results = ConfigHealthChecker().check_strategy_knobs_are_read(SimpleNamespace(training=training))
+    assert [key for r in results for key in r.yaml_keys] == reported
+    assert all(r.passed and r.severity == "info" for r in results)
+
+
+def test_a_strategys_own_loss_term_is_not_a_declarable_loss() -> None:
+    """The loss builder refuses it, so the audit must refuse it first."""
+    entry = SimpleNamespace(name="weighted_mse", weight=1.0, enabled=True)
+    losses = SimpleNamespace(image_losses=[entry], kspace_losses=[], complex_losses=[])
+    results = ConfigHealthChecker().check_declared_losses_registered(SimpleNamespace(losses=losses))
+    assert [r for r in results if not r.passed]

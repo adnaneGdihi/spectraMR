@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import torch
 
 from spectramr.data.batch_types import TrainingBatch
@@ -69,3 +70,14 @@ def test_out_fills_top_level_keys():
     got = plane.default_collate(batch, out=out)
     assert got["x"] is out["x"]
     assert_same(got, owner.FlowCollateStrategy().collate(batch))
+
+
+def test_items_on_a_device_are_stacked_there_and_a_mixed_column_is_refused():
+    # ``meta`` stands in for an accelerator: the Rust stack cannot read it either.
+    row = [{"x": torch.zeros(2, 3, device="meta"), "y": torch.ones(2)} for _ in range(4)]
+    out = plane.default_collate(row)
+    assert out["x"].device.type == "meta" and out["x"].shape == (4, 2, 3)
+    assert out["y"].device.type == "cpu"
+    row[1]["x"] = torch.zeros(2, 3)
+    with pytest.raises(ValueError, match="differ in device"):
+        plane.default_collate(row)

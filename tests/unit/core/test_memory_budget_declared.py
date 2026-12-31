@@ -1,12 +1,12 @@
-"""SPEC-LIFECYCLE-001 X8: the declared 16 GB compute budget, its analytic bound and the epoch-0 refusal."""
+"""SPEC-LIFECYCLE-001 X8: the config-declared compute budget, its analytic bound and the epoch-0 refusal."""
 
 import ast
 import inspect
 from pathlib import Path
 
 import pytest
+import torch
 
-from spectramr.core import memory_budget
 from spectramr.core import memory_budget_declared as declared
 from spectramr.core.memory_budget import MemoryBudgetError
 
@@ -34,18 +34,6 @@ def _reads_peak(source: str, fn: str) -> bool:
     return False
 
 
-def test_the_ceiling_is_a_real_decimal_gb_constant() -> None:
-    assert declared.MEMORY_CEILING_GB == 16.0
-    assert declared.MemoryBudgetError is MemoryBudgetError
-
-
-def test_the_default_fraction_cap_leaves_14_4_gb_on_a_16_gb_card() -> None:
-    """The 0.9 cap is a separate, lower bound than the declaration ceiling."""
-    assert memory_budget.DEFAULT_GPU_MEMORY_FRACTION == 0.9
-    usable = declared.MEMORY_CEILING_GB * memory_budget.DEFAULT_GPU_MEMORY_FRACTION
-    assert usable == pytest.approx(14.4)
-
-
 def test_the_sync_scan_flags_planted_syncs_and_passes_a_clean_read() -> None:
     clean = "def f(d):\n    return torch.cuda.max_memory_allocated(d) / 1e9\n"
     assert _reads_peak(clean, "f") and not _sync_calls(clean)
@@ -64,22 +52,6 @@ def test_the_epoch_hook_driver_enforces_the_budget_through_the_declared_module()
     assert "enforce_after_epoch0" in source and "max_memory_allocated" not in source
 
 
-def test_a_declaration_over_16_gb_raises_at_load() -> None:
-    with pytest.raises(ValueError, match="16"):
-        declared.check_declared_budget(16.5)
-
-
-def test_a_non_finite_or_non_positive_declaration_raises() -> None:
-    for bad in (float("nan"), float("inf"), 0.0, -1.0):
-        with pytest.raises(ValueError):
-            declared.check_declared_budget(bad)
-
-
-def test_a_declaration_at_or_under_16_gb_and_an_undeclared_one_pass() -> None:
-    for ok in (None, 8.0, 16.0):
-        assert declared.check_declared_budget(ok) is None
-
-
 def test_a_measured_peak_over_the_declaration_raises_memory_budget_error() -> None:
     with pytest.raises(MemoryBudgetError):
         declared.refuse_measured_peak(8.0, 9.0)
@@ -87,6 +59,10 @@ def test_a_measured_peak_over_the_declaration_raises_memory_budget_error() -> No
 
 def test_a_measured_peak_within_the_declaration_passes() -> None:
     assert declared.refuse_measured_peak(8.0, 7.9) is None
+
+
+def test_an_unset_budget_checks_nothing() -> None:
+    assert declared.enforce_after_epoch0(None, torch.device("cpu")) is None
 
 
 def test_epoch_0_end_refuses_a_stubbed_allocator_reading_over_the_declaration(monkeypatch) -> None:
@@ -113,13 +89,20 @@ def test_max_memory_allocated_is_read_without_a_device_sync() -> None:
     assert not _sync_calls(source)
 
 
-def test_a_compute_budget_is_validated_at_construction() -> None:
-    declared.ComputeBudget(peak_memory_gb=8.0)
-    for bad in (17.0, 0.0, float("nan")):
-        with pytest.raises(ValueError):
-            declared.ComputeBudget(peak_memory_gb=bad)
+def test_a_strategy_declares_estimate_facts_and_no_limit() -> None:
+    assert not hasattr(declared.ComputeBudget(), "peak_memory_gb")
     with pytest.raises(ValueError, match="activation_expansion"):
         declared.ComputeBudget(activation_expansion=0.5)
+
+
+def test_the_budget_knob_is_unset_by_default_and_refuses_nonsense() -> None:
+    from spectramr.config.schemas.optimization import MemoryConfigSchema
+
+    assert MemoryConfigSchema().peak_budget_gb is None
+    assert MemoryConfigSchema(peak_budget_gb=30).peak_budget_gb == 30
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            MemoryConfigSchema(peak_budget_gb=bad)
 
 
 def test_the_estimate_is_analytic_and_grows_with_the_declared_graphs() -> None:

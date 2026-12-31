@@ -30,6 +30,7 @@ from spectramr.data.plane_spec.runtime_sections import (  # noqa: F401  (public 
     seeds_section,
     writers_section,
 )
+from spectramr.data.plane_spec.scanner_twin_options import ROUTE as TWIN_ROUTE
 from spectramr.data.plane_spec.settings_options import (
     cine_options_of,
     preprocessed_options_of,
@@ -48,7 +49,9 @@ CHAIN_ROLE_OF = {"train": "train", "validation": "val", "test": "val", "inferenc
 #: ``data`` blocks that belong to another section of the plan.
 _ELSEWHERE = frozenset(
     {"loader", "sampling", "collation", "precision", "modes", "processing", "augmentation"}
+    | {"scan_import"}
 )
+
 
 def patches_section(settings: Any, patch_plan: PatchPlan | None, records: Any) -> dict[str, Any]:
     """The config-derived part of the patch plan; the resolution is stamped beside the digest.
@@ -283,6 +286,8 @@ def datasets_section(
             "options": plain(dict(options), f"dataset.{route}"),
         }
 
-    declared = declared_data(data, _ELSEWHERE)
+    # Another route does not read the simulator's block, so its options stay out of that plan.
+    unread = _ELSEWHERE if route == TWIN_ROUTE else _ELSEWHERE | {TWIN_ROUTE}
+    declared = declared_data(data, unread)
     val_roles = ("validation", *(("test",) if declares_test_set_in(data) else ()))
     return (item(("train",), False), item(val_roles, True))

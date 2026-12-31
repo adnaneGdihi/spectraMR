@@ -23,14 +23,18 @@ from typing import Any, ClassVar
 import torch
 
 from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.capabilities import StrategyCapabilities
 
 from .base import PAST_WARMUP
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
+from .engine.terms import Term
 from .listed_loss_build import build_listed_losses
 from .reconstruction import ReconstructionTrainingStrategy
 
 
-class MRSQuantificationStrategy(ReconstructionTrainingStrategy):
+class MRSQuantificationStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Fit Lorentzian resonance parameters to a measured FID.
 
     Batch contract (emitted by ``data.spectroscopy``):
@@ -240,22 +244,38 @@ class MRSQuantificationStrategy(ReconstructionTrainingStrategy):
             self._mrs_loss_modules = built
         return built
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del target_batch, epoch
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):
-            raise ValueError(
-                "MRSQuantificationStrategy requires a mapping batch "
-                f"(dict/TrainingBatch) carrying the FID; got {type(batch)!r}."
-            )
+    # The self-supervised arm has no parameter target, and an FID is not one.
+    target_is_optional: ClassVar[bool] = True
 
-        fid_channels = batch["input"]  # [B, 2T, H, W]
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return self._live(
+            Term("loss_mrs_fid_residual", self._fid_residual, "mrs_fid_residual"),
+            Term("loss_mrs_prior_knowledge", self._prior_knowledge, "mrs_prior_knowledge"),
+        )
+
+    def _fid_residual(self, ctx: StepContext) -> torch.Tensor:
+        """The modelled FID against the measured one; by keyword, it takes no pair."""
+        # [B, M, H, W] -> [B, H, W, M]: lorentzian_fid sums the resonances over the last dim.
+        amplitudes, frequencies, linewidths, phases = (
+            p.permute(0, 2, 3, 1) for p in ctx.prediction.intermediates
+        )
+        return self._mrs_losses()["mrs_fid_residual"](
+            t_s=ctx.prepared.batch_context["t_s"],
+            amplitudes=amplitudes,
+            frequencies_hz=frequencies,
+            linewidths_hz=linewidths,
+            phases_rad=phases,
+            measured_fid=self._fid_channels_to_complex(ctx.prepared.model_input),
+        )
+
+    def _prior_knowledge(self, ctx: StepContext) -> torch.Tensor:
+        amplitudes, _, linewidths, _ = ctx.prediction.intermediates
+        return self._mrs_losses()["mrs_prior_knowledge"](
+            amplitudes=amplitudes, linewidths_hz=linewidths
+        )
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
         time_axis = batch.get("t_s")
         if time_axis is None:
             raise ValueError(
@@ -266,56 +286,14 @@ class MRSQuantificationStrategy(ReconstructionTrainingStrategy):
         if time_axis.ndim != 1:
             raise ValueError(f"'t_s' must be a 1-D [T] time axis; got {tuple(time_axis.shape)}.")
         self._check_time_axis(time_axis)
-
-        amplitudes, frequencies, linewidths, phases = self.predict_resonance_parameters(
-            fid_channels
+        return PreparedInputs(  # the FID is [B, 2T, H, W]
+            batch["input"],
+            batch_context={"target": batch.get("resonance_params"), "t_s": time_axis},
         )
 
-        components: dict[str, torch.Tensor] = {}
-        total = amplitudes.new_zeros(())
-
-        # EVERY call below is BY KEYWORD. MRSFIDResidualLoss.forward is
-        # (t_s, amplitudes, frequencies_hz, linewidths_hz, phases_rad,
-        # measured_fid) — six positional tensors, NOT (pred, target). Through
-        # ComposedLoss it would bind pred -> t_s and target -> amplitudes and
-        # raise a shape error that reads like a data bug.
-        lambda_fid = self._live_loss_weight("mrs_fid_residual")
-        lambda_prior = self._live_loss_weight("mrs_prior_knowledge")
-        if lambda_fid > 0.0:
-            measured = self._fid_channels_to_complex(fid_channels)  # [B, H, W, T]
-            # [B, M, H, W] -> [B, H, W, M]: lorentzian_fid broadcasts the
-            # resonance params over the leading dims and sums over the LAST one.
-            loss_fid = self._mrs_losses()["mrs_fid_residual"](
-                t_s=time_axis,
-                amplitudes=amplitudes.permute(0, 2, 3, 1),
-                frequencies_hz=frequencies.permute(0, 2, 3, 1),
-                linewidths_hz=linewidths.permute(0, 2, 3, 1),
-                phases_rad=phases.permute(0, 2, 3, 1),
-                measured_fid=measured,
-            )
-            components["loss_mrs_fid_residual"] = loss_fid.detach()
-            total = total + lambda_fid * loss_fid
-
-        if lambda_prior > 0.0:
-            loss_prior = self._mrs_losses()["mrs_prior_knowledge"](amplitudes=amplitudes, linewidths_hz=linewidths)
-            components["loss_mrs_prior_knowledge"] = loss_prior.detach()
-            total = total + lambda_prior * loss_prior
-
-        prediction = torch.cat([amplitudes, frequencies, linewidths, phases], dim=1)
-
-        # Fold the declarative losses.image_losses block ONLY when a supervised
-        # parameter target exists. Image losses grade a (pred, target) pair, and
-        # the self-supervised MRS arm has no target — folding against the FID
-        # would grade resonance parameters against a time signal (pitfall #18).
-        params_target = batch.get("resonance_params")
-        if params_target is not None:
-            folded = self._apply_builder_image_losses(prediction, params_target, components)
-            if folded is not None:
-                total = total + folded
-
-        self._last_prediction = prediction
-        self._last_target = params_target
-        return {"g_total_loss": total, **components}
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        params = self.predict_resonance_parameters(prepared.model_input)
+        return Prediction(torch.cat(params, dim=1), intermediates=list(params))
 
     def _validation_forward(
         self,

@@ -29,6 +29,7 @@ and why it **fails** instead of skipping (see :func:`_require_ripgrep`).
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -197,6 +198,10 @@ KNOWN_UNCONSUMED: frozenset[str] = frozenset(
         # still declares unread need an entry (`mask_types` is read by the
         # score-SDE path); three more count zero arms path-exactly.
         "undersampling.use_compile",  # -> #680
+        # 855 arms declare `metric_interval` and 29 set `max_steps_per_epoch`; the
+        # unconstructed `IterationCounterService`, their one reader, was deleted.
+        "metrics.metric_interval",  # -> #2951
+        "training.max_steps_per_epoch",  # -> #2951
         # Knobs of the two PMPS strategies that raise NotImplementedError (no MMD loop, no
         # grid driver); typing their blocks made the arms' declarations visible here.
         "training.corruption_calibration.mmd.kernel_bandwidths",
@@ -236,6 +241,8 @@ KNOWN_UNCONSUMED: frozenset[str] = frozenset(
         # would actually depend on it fails loud rather than silently ignoring
         # it. Wire it or retire it with a corpus migration; do not trust it.
         "ema.adaptation_rate",
+        # Its dataset is refused by name (`NOT_PORTED`, data/plane_spec/errors.py), so no run gets past it.
+        "data.mrixfields.pairing_policy",
         "ema.enable_ema_for_optimizer",
         "ema.enable_momentum_scaling",
         "logging.log_validation_graphs",
@@ -264,6 +271,11 @@ KNOWN_UNCONSUMED: frozenset[str] = frozenset(
         # sanctioned move the assertion message describes: consumer read and
         # cited, not a name added to quiet a gate.
         "metrics.compute_robust_mri_psnr",
+        # rg blind-spot, NOT dead: `library_treatment` (config/schemas/data/scanner_twin_treatments.py,
+        # called by the course dataset) takes each block by its treatment's name and hands
+        # `model_dump()` to the library; test_scanner_twin_treatments.py checks the dose arrives.
+        "data.scanner_twin.course.treatment_values.radiotherapy",
+        "data.scanner_twin.course.treatment_values.radiotherapy.dose_gy",
         # Genuinely dead, unlike its `compute_*` siblings above: it does not
         # start with `compute_`, so `schema_flag_to_metric` never sees it and
         # `metric_for_flag` raises on it.  211 arms declare it, 205 set it
@@ -305,7 +317,6 @@ KNOWN_UNCONSUMED: frozenset[str] = frozenset(
         "training.bloch_manifold_dps.param_bounds_B1",
         "training.hamiltonian_acquisition.num_trajectories_per_batch",
         "physics.coil_sensitivity.estimation_type",
-        "physics.coil_sensitivity.num_threads",
         "physics.coil_sensitivity.precomputed_type",
         "physics.compressed_sensing.convergence_tolerance",
         "physics.compressed_sensing.sparsity_transform",
@@ -584,10 +595,10 @@ class TestReachabilityAwareConsumption:
     #: once it is triaged it moves to the rg-debt ledger with a citation.
     NO_READ_AT_ALL: frozenset[str] = frozenset(
         {
-            "data.caching",
             "metrics.compute_precision_recall",
             "physics.bloch_simulation",
-            "physics.relaxation_priors",
+            # Read by the treatment's name, as the radiotherapy entries of KNOWN_UNCONSUMED are.
+            "data.scanner_twin.course.treatment_values.surgery",
             # PMPS Stage B/D knobs: their strategies raise NotImplementedError (no loop reads them).
             "training.corruption_calibration.calibration_iters",
             "training.data_efficiency_harness.loso_n_folds",
@@ -603,15 +614,6 @@ class TestReachabilityAwareConsumption:
     #: below makes that move cost a second, visible edit.
     UNREACHABLE_READ: frozenset[str] = frozenset(
         {
-            # 855 arms declare `metric_interval`. Its only reader is
-            # `IterationCounterService.should_compute_metrics`, whose name is
-            # referenced from no live scope -- only from tests/. The schema
-            # description asserts it "is called" from the training loop.
-            "metrics.metric_interval",
-            # Read only by `IterationCounterService` (iteration_counter_service.py:263-269),
-            # which nothing constructs, so 29 YAMLs set it to 1 expecting a cap that
-            # never applies (#2951).
-            "training.max_steps_per_epoch",
             # Named at scheduler_system.py:505 (a signature default), :522 and
             # :546 -- all inside `AdaptiveWarmupScheduler`, an unrelated
             # learning-rate scheduler nothing constructs. The leaf names merely
@@ -677,8 +679,6 @@ class TestReachabilityAwareConsumption:
             frozenset(
                 {
                     "ema.stability_threshold",
-                    "metrics.metric_interval",
-                    "training.max_steps_per_epoch",
                 }
             )
             == self.UNREACHABLE_READ
@@ -932,6 +932,27 @@ def test_eval_on_epoch_is_invisible_to_the_scanner():
     assert "eval_on_epoch = config.validation.schedule.on_epoch" in src
 
 
+def test_coil_sensitivity_num_threads_is_invisible_to_the_scanner():
+    """`physics.coil_sensitivity.num_threads` is unread, and the index scores it consumed.
+
+    The library's thread-pool function has the same name, so the key left the ledger although
+    nothing reads it. A line here that belongs to the config block means it was wired: delete
+    this test then.
+    """
+    root = Path(__file__).resolve().parents[3] / "src" / "spectramr"
+    named = {
+        line.strip()
+        for path in root.rglob("*.py")
+        if "schemas" not in path.parts
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if re.search(r"\bnum_threads\b", line)
+    }
+    pool = ("ext.num_threads()", '"set_num_threads", "num_threads"', "['threads']['num_threads']")
+    pool += ('("num_threads", "resolve_threads")',)
+    assert named, "the collision is gone: the scanner will flag the key on its own"
+    assert not [line for line in named if not any(p in line for p in pool)]
+
+
 class TestTheLedgerDetectorsActuallyFail:
     """Non-negotiable 15: every detector added with the ledger split, watched
     failing on the violation shape it claims to catch.
@@ -1003,7 +1024,7 @@ class TestTheLedgerDetectorsActuallyFail:
 
     def test_the_seal_is_not_vacuous(self) -> None:
         """A seal over an empty set would pass forever."""
-        assert len(TestReachabilityAwareConsumption.UNREACHABLE_READ) >= 3
+        assert len(TestReachabilityAwareConsumption.UNREACHABLE_READ) >= 1
         assert (
             TestReachabilityAwareConsumption.NO_READ_AT_ALL
             | TestReachabilityAwareConsumption.UNREACHABLE_READ

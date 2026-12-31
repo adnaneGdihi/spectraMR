@@ -144,11 +144,14 @@ TEMPLATES = {
 #: Keys a template above expands to that the class declares.
 EXPANDED = {
     IBActiveAcquisitionStrategy: {f"{p}_psnr_gain" for p in POLICY_ROLLOUTS},
+    # The step's columns; TestBatchDimCollapse in test_pinn_strategy_audit_2026_06 runs one.
+    ConcretePINNSensitivityStrategy: {
+        "g_total_loss", "dc_loss", "pde_loss", "norm_loss", "tv_loss", "lambda_pde"
+    },
 }
 
 #: Keys produced outside validation_step and written under ``val_``.
 PRODUCERS = {
-    ConcretePINNSensitivityStrategy: [(ConcretePINNSensitivityStrategy._compute_losses_impl, ())],
     TrajectoryReconstructionStrategy: [(TrajectoryReconstructionStrategy._score_trajectory, ())],
     ConcreteMultiAcquisitionStrategy: [
         (ConcreteMultiAcquisitionStrategy._measure_psf, ()),

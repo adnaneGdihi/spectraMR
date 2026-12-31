@@ -826,14 +826,14 @@ def test_ledger_block_records_a_dropped_key_at_its_dotted_path(tmp_path, monkeyp
     payload = _resolved_config_from_run(
         tmp_path,
         monkeypatch,
-        extra_config={"undersampling": {"center_fraction": 0.08, "min_centre_fraction": 0.02}},
+        extra_config={"undersampling": {"center_fraction": 0.08, "profile_memory": True}},
     )
 
     dropped = [
         s for s in payload["_ledger"]["substitutions"] if s["class_id"] == "extra_ignore_dropped"
     ]
-    assert [s["path"] for s in dropped] == ["undersampling.min_centre_fraction"]
-    assert dropped[0]["requested"] == 0.02
+    assert [s["path"] for s in dropped] == ["undersampling.profile_memory"]
+    assert dropped[0]["requested"] is True
     assert dropped[0]["severity"] == "error"
 
 
@@ -2387,7 +2387,7 @@ def _val_pipeline(batches):
         logging=logging_cfg,
         data=DataConfigStub(patch_size=(8, 8)),
         model=ModelConfigSchema(spatial_dims=2),
-        metrics=NS(null_space_monitor=None),  # the pass reads the null-space alert knob
+        metrics=NS(null_space_monitor=None, compute=[]),  # what the pass reads
     )
     return NS(
         ema=None,
@@ -3644,7 +3644,7 @@ def test_validation_batches_are_moved_without_blocking_the_host() -> None:
 
     source = training_source()
     assert "val_batch.to(" not in source
-    assert "_val_loader = open_feed(" in source
+    assert "_val_feed = open_feed(" in source
 
 
 def test_declared_validate_only_grades_instead_of_training(monkeypatch, tmp_path):
@@ -3695,7 +3695,7 @@ def test_validation_flatten_takes_every_volume_side_field_with_the_input():
         target=torch.rand(2, 1, 4, 4, 3),
         mask=torch.ones(2, 1, 4, 4, 3),
     )
-    _flatten_validation_fields(batch, config)
+    _flatten_validation_fields(batch, config, None)
     assert batch.input.shape == (6, 1, 4, 4)
     assert batch.target.shape == (6, 1, 4, 4)
     assert batch.mask.shape == (6, 1, 4, 4)
@@ -3705,7 +3705,7 @@ def test_validation_flatten_takes_every_volume_side_field_with_the_input():
         "target": torch.rand(2, 1, 4, 4, 3),
         "marker": torch.rand(2, 1, 4, 4, 3),
     }
-    _flatten_validation_fields(marker_batch, config)
+    _flatten_validation_fields(marker_batch, config, None)
     assert marker_batch["marker"].shape == marker_batch["input"].shape == (6, 1, 4, 4)
 
 
@@ -3729,7 +3729,7 @@ def test_validation_flatten_gives_each_slice_its_volumes_contrast(key, spatial_d
     dict_batch = {"input": volume, "target": volume, **loaded}
     expected = [0, 0, 0, 2, 2, 2] if spatial_dims == 2 else [0, 2]
     for b in (batch, dict_batch):
-        _flatten_validation_fields(b, config)
+        _flatten_validation_fields(b, config, None)
         rows = b.input if b is batch else b["input"]
         contrast, other = _batch_contrast_id(b, rows), b.get("other")
         assert contrast is not None and contrast.tolist() == expected
@@ -3754,7 +3754,7 @@ def test_validation_side_field_is_padded_like_the_input_and_foreign_volumes_are_
         target=torch.rand(2, 1, 200, 200, 3),
         mask=torch.ones(2, 1, 200, 200, 3),
     )
-    _flatten_validation_fields(batch, config)
+    _flatten_validation_fields(batch, config, None)
     assert batch.input.shape == (6, 1, 256, 256)
     assert batch.mask.shape == batch.input.shape
 
@@ -3764,7 +3764,7 @@ def test_validation_side_field_is_padded_like_the_input_and_foreign_volumes_are_
         "marker": torch.rand(2, 1, 200, 200, 3),
         "other_volume": torch.rand(2, 1, 100, 100, 3),
     }
-    _flatten_validation_fields(dict_batch, config)
+    _flatten_validation_fields(dict_batch, config, None)
     assert dict_batch["marker"].shape == (6, 1, 256, 256)
     assert dict_batch["other_volume"].shape == (2, 1, 100, 100, 3)
 

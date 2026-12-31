@@ -26,7 +26,7 @@ from .mixins.model_validation import ModelValidationMixin
 from .mixins.reconstruction import ReconstructionMixin, _as_aux_mapping
 from .mixins.repetition_split import RepetitionSplit
 from .mixins.solve_report import SolveReportMixin
-from .mixins.validation_context import alternate_input, fold_depth
+from .mixins.validation_context import alternate_input, fold_depth, unread_repetition
 from .reconstruction import ReconstructionStepMixin
 
 #: The batch key the loader publishes the stack under (``m4raw_dataset.REPETITION_STACK_KEY``).
@@ -203,25 +203,14 @@ class NoiseToNoiseStrategy(
             )
         weights(checkpoint, "generator", head.mean_net, policy="exact")
 
-    def _direction_metrics(
-        self, input_batch: torch.Tensor, target_batch: torch.Tensor, batch_data: Any
-    ) -> dict[str, float]:
-        """Captured and total error energy from ``input_alt`` and the third repetition.
-
-        The third repetition is ``2 * target - input_alt``, which holds only when the
-        reference is the mean of exactly those two (groups of three).
-        """
+    def _direction_metrics(self, input_batch: torch.Tensor, batch_data: Any) -> dict[str, float]:
+        """Captured and total error energy from ``input_alt`` and ``heldout_a``."""
         x = fold_depth(input_batch)[0]
-        target = fold_depth(target_batch)[0]
         second = alternate_input(batch_data, x)
-        if second is None or target.shape != x.shape:
-            raise ValueError(
-                "direction metrics need `input_alt` and a k-space reference in the input's "
-                "layout: set data.emit_alternate_input: true and val_target_mode "
-                "phase_aligned_mean."
-            )
-        second = second.to(x.device)
-        return self._direction_head().direction_report(x, second, 2.0 * target - second)
+        if second is None:
+            raise ValueError("direction metrics need data.emit_alternate_input: true.")
+        third = unread_repetition(batch_data, x)
+        return self._direction_head().direction_report(x, second.to(x.device), third.to(x.device))
 
     def _kernel_source(self, batch: Any, input_batch: torch.Tensor) -> torch.Tensor:
         """Slot 1 of the training stack, or the validation split's ``input_alt``."""
@@ -260,7 +249,7 @@ class NoiseToNoiseStrategy(
             input_batch, target_batch, batch_data=batch_data, **kwargs
         )
         if self.n2n_pairing == "direction_pair":
-            metrics.update(self._direction_metrics(input_batch, target_batch, batch_data))
+            metrics.update(self._direction_metrics(input_batch, batch_data))
         return metrics
 
     def _alternate_validation_context(

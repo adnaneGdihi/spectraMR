@@ -6,6 +6,7 @@ constraints, including k-space consistency, Bloch equation residuals, and
 spectral domain losses.
 """
 
+import math
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -1526,14 +1527,14 @@ class DifferentiableFourierBridge(nn.Module):
 
 def _row_quantile(flat: torch.Tensor, q: float) -> torch.Tensor:
     """``torch.quantile(flat, q, dim=1, keepdim=True)`` (linear) by two selections, not a sort."""
-    # Same rank arithmetic as ATen's quantile (in the input dtype), so the weight matches exactly.
-    rank = torch.tensor(q, dtype=flat.dtype) * (flat.shape[1] - 1)
-    below, above = int(rank.floor()), int(rank.ceil())
+    # As torch 2.14 does it: q in the input dtype, the rank in double, so the weight matches exactly.
+    rank = float(torch.tensor(q, dtype=flat.dtype)) * (flat.shape[1] - 1)
+    below, above = math.floor(rank), math.ceil(rank)
     lo = flat.kthvalue(below + 1, dim=1, keepdim=True).values
     if above == below:
         return lo
     hi = flat.kthvalue(above + 1, dim=1, keepdim=True).values
-    return torch.lerp(lo, hi, float(rank - below))
+    return torch.lerp(lo, hi, rank - below)
 
 
 @register_loss(name="background_suppression")

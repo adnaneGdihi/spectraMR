@@ -1,6 +1,5 @@
-"""Characterization (SPEC-LIFECYCLE-001 I9): ``ModelCard`` round trip and its one caller."""
+"""Characterization (SPEC-LIFECYCLE-001 I9): ``ModelCard`` round trip."""
 
-import ast
 import json
 from pathlib import Path
 
@@ -36,18 +35,3 @@ def test_absent_sections_are_omitted_not_defaulted() -> None:
 
 def test_performance_metrics_are_a_dataclass_the_card_accepts() -> None:
     assert hasattr(PerformanceMetrics, "__dataclass_fields__")
-
-
-def test_the_only_caller_is_the_model_management_service() -> None:
-    root = Path(__file__).resolve().parents[3] / "src" / "spectramr"
-    users = []
-    for p in root.rglob("*.py"):
-        if p.name == "model_cards.py" or "release_model_card" in p.name:
-            continue
-        tree = ast.parse(p.read_text())
-        if any(
-            isinstance(n, ast.ImportFrom) and n.module == "spectramr.models.model_cards"
-            for n in ast.walk(tree)
-        ):
-            users.append(p.name)
-    assert users == ["model_management_service.py"]

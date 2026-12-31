@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from spectramr.config.schemas.data import QuantitativeConfigSchema
-from spectramr.data.index.quantitative_records import input_map_paths, record_b_values
+from spectramr.data.index.quantitative_records import input_map_paths, phase_paths, with_phase
 
 _ADC = 1.0e-3
 
@@ -48,14 +48,27 @@ def test_planted_a_count_that_is_not_the_volume_count_raises(tmp_path: Path) -> 
         _dataset(tmp_path, [0.0, 500.0, 1000.0])[0]
 
 
-@pytest.mark.parametrize("planted", [[], [0.0, -1.0], [0.0, float("nan")]])
-def test_planted_b_values_that_are_no_weightings_raise(planted: list[float]) -> None:
-    with pytest.raises(ValueError, match="b_values must be finite"):
-        record_b_values({"subject_id": "s", "b_values": planted})
+def test_the_phase_makes_real_and_imaginary_channels_in_turn() -> None:
+    images = torch.polar(1 + torch.rand(2, 4, 3, 2), 6 * torch.rand(2, 4, 3, 2) - 3)
+    joined = with_phase(images.abs(), images.angle(), "s")
+    assert joined.shape == (4, 4, 3, 2) and joined.dtype == torch.float32
+    torch.testing.assert_close(joined[2], images[1].real)
+    torch.testing.assert_close(joined[3], images[1].imag)
 
 
-def test_a_record_without_b_values_has_none() -> None:
-    assert record_b_values({"input_paths": ["a"]}) is None
+def test_planted_a_phase_in_degrees_or_of_another_grid() -> None:
+    size = torch.ones(1, 2, 2, 1)
+    with pytest.raises(ValueError, match="store it in radians"):
+        with_phase(size, 180 * size, "s")
+    with pytest.raises(ValueError, match="has shape"):
+        with_phase(size, torch.ones(1, 2, 3, 1), "s")
+
+
+def test_planted_a_record_without_a_phase_per_image() -> None:
+    record = {"subject_id": "s", "input_paths": ["a", "b"], "phase_paths": ["c"]}
+    assert phase_paths(record, "magnitude") == []
+    with pytest.raises(ValueError, match="1 phase_paths for 2 input_paths"):
+        phase_paths(record, "complex")
 
 
 def _flip_angle_dataset(
@@ -113,7 +126,7 @@ def test_planted_a_mirrored_map_whose_header_says_so(tmp_path: Path, name: str) 
     mirrored = np.diag([-1.0, 1.0, 1.0, 1.0])
     mirrored[0, 3] = 3.0
     dataset = _flip_angle_dataset(tmp_path, np.ones((4, 3, 2)), affines={name: mirrored})
-    with pytest.raises(ValueError, match=r"from the grid of .*fa-1"):
+    with pytest.raises(ValueError, match=r"is not on the grid of .*fa-1"):
         dataset[0]
 
 

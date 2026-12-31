@@ -97,9 +97,8 @@ def _sync_schedulers_after_param_group_addition(self, new_lr: float) -> None:
     ``warmup_start_lr`` / ``warmup_end_lr`` AND its wrapped
     ``main_scheduler.base_lrs`` — so ``step()`` zips equal lengths.
 
-    Call EXACTLY ONCE per added param group (it appends; repeated calls
-    over-grow the lists). 29 strategies call ``add_param_group``; any that
-    do so after scheduler construction must route through this helper.
+    Call once per added param group, before adding the next. A strategy that calls
+    ``add_param_group`` after scheduler construction must route through this helper.
     """
     schedulers = getattr(self.env, "schedulers", None)
     if not schedulers:
@@ -113,13 +112,15 @@ def _sync_schedulers_after_param_group_addition(self, new_lr: float) -> None:
     for sched in schedulers.values():
         if sched is None:
             continue
+        # Only the scheduler whose optimizer grew: a group added to ``opt_d`` is not ``opt_g``'s.
+        groups = len(sched.optimizer.param_groups)
         # A WarmupScheduler wraps an inner scheduler — sync both objects.
         for obj in (sched, getattr(sched, "main_scheduler", None)):
             if obj is None:
                 continue
             for attr in ("base_lrs", "warmup_start_lr", "warmup_end_lr"):
                 seq = getattr(obj, attr, None)
-                if isinstance(seq, list) and id(seq) not in seen_lists:
+                if isinstance(seq, list) and id(seq) not in seen_lists and len(seq) < groups:
                     seen_lists.add(id(seq))
                     seq.append(new_lr)
 

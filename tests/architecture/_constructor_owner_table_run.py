@@ -9,7 +9,7 @@ different object on purpose (another entry point, a pipeline stage, a prior mode
 validation twin), and its reason says which. Everything else is debt in
 ``baselines/constructor_owners.json``, shrink only.
 
-Excluded on purpose: ``get_model_factory`` (a memoised accessor), ``create_generator``
+Excluded on purpose: ``construct_generator``
 (composite models build their inner backbones), ``create_loss`` and ``get_metric``
 (registry consumers, one object per declared term), ``build_dc_layer`` (unrolled
 models build one per cascade), ``DataLoader`` (owned by
@@ -54,8 +54,13 @@ RUN_RULES: tuple[Rule, ...] = (
         target=(_TB + "model_builder", "ModelBuilder"),
         owners=(
             (*_DIRECTOR, _OWNER),
-            (_P + "pipelines/infer.py", "run_inference_pipeline", _INFER),
+            (_P + "pipelines/infer_model.py", "build_network", _INFER),
             (_P + "cli/commands/export.py", "export", _EXPORT),
+            (
+                _P + "infrastructure/services/downstream/segmentation_scorer.py",
+                "load_segmenter",
+                "the frozen downstream segmenter: a second, different network on purpose",
+            ),
             (_P + "infrastructure/checkpoint_ops/runner_io.py", "build_model_and_loaders", _OPERATION),
             (
                 _P + "infrastructure/orchestration/campaign_evaluator.py",
@@ -144,7 +149,7 @@ RUN_RULES: tuple[Rule, ...] = (
             _strategy("domain_adaptation.py", "DomainAdaptationTrainingStrategy.__init__"),
             _strategy(
                 "graph_cold_diffusion_strategy.py",
-                "GraphColdDiffusionStrategy._compute_losses_impl",
+                "GraphColdDiffusionStrategy._step_computer",
                 _LAZY,
             ),
             _strategy(
@@ -154,7 +159,7 @@ RUN_RULES: tuple[Rule, ...] = (
             _strategy("hssc_strategy.py", "HSSCStrategy.__init__"),
             _strategy("ib_active_acquisition_strategy.py", "IBActiveAcquisitionStrategy.__init__"),
             _strategy(
-                "masked_strategy.py", "MaskedPretrainingStrategy._compute_losses_impl", _LAZY
+                "masked_strategy.py", "MaskedPretrainingStrategy._step_computer", _LAZY
             ),
             _strategy(
                 "mixins/adversarial.py",

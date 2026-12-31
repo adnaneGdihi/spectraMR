@@ -2,12 +2,14 @@
 
 from pydantic import BaseModel, Field, model_validator
 
+from spectramr.config.schemas.strictness import DeadKeySchema
+
 from spectramr.core.checkpoint_formats import DEFAULT_CHECKPOINT_FORMAT, CheckpointFormat
 
 from .renames import reject_renamed_keys
 
 
-class CheckpointConfigSchema(BaseModel):
+class CheckpointConfigSchema(DeadKeySchema):
     """Checkpoint saving and loading configuration.
 
     Defines how and when model checkpoints are saved and loaded. Where they are
@@ -27,6 +29,24 @@ class CheckpointConfigSchema(BaseModel):
         "frozen": True,
         "populate_by_name": True,
     }
+    DEAD_KEYS = frozenset(
+        {
+            "checkpoint_interval",
+            "mode",
+            "monitor",
+            "monitor_metric",
+            "monitor_mode",
+            "restore_best",
+            "save_best",
+            "save_best_only",
+            "save_checkpoint",
+            "save_every_n_epochs",
+            "save_optimizer_state",
+            "save_scaler_state",
+            "save_scheduler_state",
+            "save_top_k",
+        }
+    )
 
     # Removed keys (removals.py) are refused with the reason, not a bare extra error.
     # pydantic accepts the classmethod at runtime; its protocol types cannot describe one.

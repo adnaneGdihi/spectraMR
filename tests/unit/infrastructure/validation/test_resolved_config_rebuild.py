@@ -106,3 +106,12 @@ def test_failure_sentinel_lands_in_the_directory(tmp_path):
     out = write_ledger_failure_sentinel(tmp_path, RuntimeError("boom"))
     assert out == tmp_path / FAILURE_SENTINEL_NAME
     assert json.loads(out.read_text())["error"] == "RuntimeError: boom"
+
+
+def test_a_run_saved_with_a_training_batch_size_still_rebuilds(tmp_path, monkeypatch):
+    """Runs before 2026-12-26 froze the inert copy; refusing it would make them impossible to grade."""
+    settings, artifact, payload = _artifact_from_another_cwd(tmp_path, monkeypatch)
+    payload["_declared"].setdefault("training", {})["batch_size"] = 16
+    artifact.write_text(json.dumps(payload))
+    rebuilt = settings_from_resolved_config(artifact)
+    assert rebuilt.data.loader.batch_size == settings.data.loader.batch_size

@@ -103,11 +103,41 @@ def _size_based_units(model: nn.Module, cfg: Any) -> list[str]:
     return units
 
 
+def _declared_block_units(model: nn.Module, _cfg: Any) -> list[str]:
+    """The modules each network in ``model`` names in its ``shard_blocks``: dotted paths of its own
+    submodules, where a ``ModuleList`` or ``ModuleDict`` stands for each of its entries."""
+    units: dict[str, None] = {}
+    for name, module in model.named_modules():
+        for path in getattr(type(module), "shard_blocks", ()):
+            try:
+                block = module.get_submodule(path)
+            except AttributeError as exc:
+                raise ValueError(
+                    f"{type(module).__name__}.shard_blocks names {path!r}, which it does not have."
+                ) from exc
+            held = isinstance(block, (nn.ModuleList, nn.ModuleDict))
+            paths = [f"{path}.{key}" for key, _ in block.named_children()] if held else [path]
+            for found in paths:
+                if type(module.get_submodule(found)).forward is nn.Module.forward:
+                    raise ValueError(
+                        f"{type(module).__name__}.shard_blocks: {found!r} has no forward, which is "
+                        "where FSDP gathers its weights."
+                    )
+                units[f"{name}.{found}".lstrip(".")] = None
+    if not units:
+        raise ValueError(
+            f"fsdp.auto_wrap_policy='declared_blocks': no network in {type(model).__name__} "
+            "declares shard_blocks. Declare them on the class, or use size_based."
+        )
+    return sorted(units, key=lambda n: n.count("."), reverse=True)
+
+
 #: Shard units per ``fsdp.auto_wrap_policy``, deepest first.
 _UNITS_BY_POLICY: dict[str, Callable[[nn.Module, Any], list[str]]] = {
     "none": lambda _model, _cfg: [],
     "transformer_block": _transformer_block_units,
     "size_based": _size_based_units,
+    "declared_blocks": _declared_block_units,
 }
 
 
@@ -116,7 +146,8 @@ def _select_units(model: nn.Module, cfg: Any) -> list[str]:
     policy = cfg.auto_wrap_policy
     if policy not in _UNITS_BY_POLICY:
         raise ValueError(
-            f"Unknown FSDP auto_wrap_policy={policy!r}. Use size_based | transformer_block | none."
+            f"Unknown FSDP auto_wrap_policy={policy!r}. Use size_based | "
+            "transformer_block | declared_blocks | none."
         )
     return _UNITS_BY_POLICY[policy](model, cfg)
 

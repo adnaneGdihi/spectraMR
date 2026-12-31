@@ -113,6 +113,7 @@ class DataBuilder(Builder):
             director.patch_resolver = self._patch_resolver
 
             num_workers = data_config.loader.num_workers
+            real_val = None  # data.mixed.validate_real
             val_shuffle = val_cfg.loader.shuffle if val_cfg else False
 
             # Multi-domain (domain adaptation) routes to the balancer instead
@@ -149,6 +150,15 @@ class DataBuilder(Builder):
                         split_role=SplitRole.TRAINING,
                         val_only=True,
                     )
+            elif getattr(data_config, "mixed", None) is not None or isinstance(
+                getattr(getattr(data_config, "scanner_twin", None), "item_mix", None), dict
+            ):
+                train_loader, val_loader = director.build_mixed_dataloaders(
+                    num_workers=num_workers,
+                    val_shuffle=val_shuffle,
+                    val_batch_size=_val_bs,
+                )
+                real_val = director.real_val_loader
             else:
                 train_loader, val_loader = director.build_dataloaders(
                     num_workers=num_workers,
@@ -180,6 +190,10 @@ class DataBuilder(Builder):
                 val_loader = None
             if val_loader is not None:
                 self._loaders["val"] = val_loader
+            if real_val is not None:
+                if validation_off:
+                    raise ValueError("data.mixed.validate_real needs validation.enabled")
+                self._loaders["val_real"] = real_val
             logger.info(
                 "Data loaders created: train=%s, val=%s",
                 train_loader is not None,

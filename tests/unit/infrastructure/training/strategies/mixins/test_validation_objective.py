@@ -97,7 +97,10 @@ def test_a_strategy_with_no_loop_raises_rather_than_assuming_iteration_zero() ->
 def test_declared_unevaluated_terms_are_named_not_silent() -> None:
     gen = SimpleNamespace(auxiliary_losses=lambda: {})
     s = SimpleNamespace(
-        env=SimpleNamespace(losses={"deep_supervision": object(), "l1": object()}, generator=gen),
+        env=SimpleNamespace(
+            losses={"deep_supervision": object(), "unit_gain": object(), "l1": object()},
+            generator=gen,
+        ),
         config=SimpleNamespace(
             training=SimpleNamespace(tall_sr=SimpleNamespace(lambda_locality=0.1))
         ),

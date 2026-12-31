@@ -110,35 +110,3 @@ class UNet3DGenerator(Base3DGenerator):
         for up in self.ups:
             x = up(x, skips.pop())
         return self.output_activation(self.outc(x))
-
-
-def create_unet3d_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    features: tuple[int, ...] = (32, 64, 128, 256),
-    trilinear: bool = True,
-    output_activation: nn.Module | None = None,
-    **kwargs,
-) -> UNet3DGenerator:
-    """Create a 3D UNet generator.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output classes
-        features: Number of features at each level
-        trilinear: Whether to use trilinear upsampling
-        output_activation: Optional output activation function
-        **kwargs: Additional arguments passed to UNet3DGenerator
-
-    Returns:
-        UNet3DGenerator instance
-
-    """
-    return UNet3DGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        features=features,
-        trilinear=trilinear,
-        output_activation=output_activation,
-        **kwargs,
-    )

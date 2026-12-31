@@ -14,6 +14,9 @@ pytest.importorskip("spectramr.data.plane", exc_type=ImportError)
 from tests.unit.data.plane._digest import SECTIONS, compute
 from tests.unit.data.plane._digest_cases import op_cases
 
+# At collection: its module-level twin reads the module tape, which is closed inside a test.
+from tests.unit.data.plane.project import _parity  # noqa: F401
+
 FROZEN = json.loads((Path(__file__).parent / "bitwise_digests.json").read_text())
 
 

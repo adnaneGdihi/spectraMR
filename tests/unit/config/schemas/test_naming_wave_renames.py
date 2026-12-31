@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from spectramr.config.schemas.data.scanner_twin_response import ScannerTwinHrfSchema
 from spectramr.config.schemas.data.split_domain import FewShotConfigSchema
 from spectramr.config.schemas.hpo_study import HPOStudySchema
 from spectramr.config.schemas.metrics import MetricsConfigSchema
@@ -15,6 +16,12 @@ def test_few_shot_n_subjects_raises_naming_num_subjects() -> None:
     with pytest.raises(ValidationError, match="num_subjects"):
         FewShotConfigSchema(n_subjects=1, seed=0)
     assert FewShotConfigSchema(num_subjects=1, seed=0).num_subjects == 1
+
+
+def test_undershoot_ratio_raises_naming_undershoot_fraction() -> None:
+    with pytest.raises(ValidationError, match="undershoot_fraction"):
+        ScannerTwinHrfSchema(undershoot_ratio=0.2)
+    assert ScannerTwinHrfSchema(undershoot_fraction=0.2).undershoot_fraction == 0.2
 
 
 def test_use_fno_epg_raises_naming_enable_fno_epg() -> None:

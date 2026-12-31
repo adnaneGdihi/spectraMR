@@ -13,11 +13,13 @@ from pydantic import ValidationError
 
 from spectramr.config.schemas.training.kspace_inr import KSpaceINRTrainingConfigSchema
 from spectramr.infrastructure.physics.fft_ops import fft2c
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.kspace_inr_strategy import KSpaceINRStrategy
 from spectramr.infrastructure.validation.witness.checks.loss_ownership_checks import (
     declared_image_loss_names,
     loss_ownership_defect,
 )
+from tests.utils.weight_table_stub import weight_table, weighted_computer
 
 _ARM = (
     Path(__file__).resolve().parents[5]
@@ -61,6 +63,7 @@ class _L1Computer:
 
     def __init__(self) -> None:
         self.preds: list[torch.Tensor] = []
+        vars(self).update(vars(weighted_computer()))
 
     def compute(self, pred, target, **_: object) -> SimpleNamespace:
         self.preds.append(pred)
@@ -78,6 +81,7 @@ def _strategy(**knobs: object) -> KSpaceINRStrategy:
     )
     cfg = KSpaceINRTrainingConfigSchema(**knobs)
     s = object.__new__(KSpaceINRStrategy)
+    s.loop_state, s._loss_weight_table = LoopState(), weight_table({})
     s.env = SimpleNamespace(
         generator=gen,
         losses={},
@@ -116,9 +120,9 @@ def test_the_fit_fires_and_trains_the_initialisation() -> None:
     s = _strategy(inner_steps=2, inner_lr=1e-2)
     lr, hr, kw = _batch(0, 1)
     out = s._compute_losses_impl(input_batch=lr, target_batch=hr, epoch=0, **kw)
-    assert set(out) >= {"loss_total", "loss_image", "loss_kspace_dc", "l1"}
+    assert set(out) >= {"g_total_loss", "loss_image", "loss_kspace_dc", "l1"}
     assert s.loss_computer.preds[0].shape == hr.shape
-    out["loss_total"].backward()
+    out["g_total_loss"].backward()
     grads = [p.grad for p in s.env.generator.parameters()]
     assert all(g is not None for g in grads)
     assert any(g.abs().sum() > 0 for g in grads)
@@ -185,6 +189,7 @@ def test_a_generator_that_does_not_emit_every_coil_raises() -> None:
 
 def test_a_missing_training_block_raises() -> None:
     s = object.__new__(KSpaceINRStrategy)
+    s.loop_state, s._loss_weight_table = LoopState(), weight_table({})
     s.config = SimpleNamespace(training=SimpleNamespace(kspace_inr=None))
     with pytest.raises(ValueError, match=r"training\.kspace_inr"):
         _init_tail(s)

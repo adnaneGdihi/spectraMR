@@ -14,6 +14,9 @@ from spectramr.models.blocks.attention_plan import (
 )
 from spectramr.models.child_slots import ChildSlot
 from spectramr.models.generators.backbone_slot import BACKBONE_SLOT
+from spectramr.models.generators.kspace_cold_diffusion.constants import (
+    VALID_NETWORK_LOG_SCALES,
+)
 from spectramr.models.generators.kspace_cold_diffusion.fourier_bridge import (
     build,
     build_attention,
@@ -63,6 +66,7 @@ class FourierBridgeNetwork(nn.Module):
         planned_attention: AttentionPlan | None = None,
         backbone_node: ChildNode | None = None,
         phase_encode_axis: int | None = None,
+        network_log_scale: str = "unmatched",
         **backbone_kwargs,
     ):
         """
@@ -72,7 +76,7 @@ class FourierBridgeNetwork(nn.Module):
                 domain, the k-space channels are decompressed before the entry
                 ``ifft2c`` and the prediction recompressed after the exit
                 ``fft2c``, so the backbone sees an image rather than
-                ``ifft(log1p|k|)``. ``ModelBuilder`` and ``ModelFactory`` inject it from
+                ``ifft(log1p|k|)``. ``ModelBuilder`` injects it from
                 ``data.processing``; ``None`` (direct construction) applies no transform
                 and is logged, since it is correct only for uncompressed k-space.
             output_channels (int | None): Declared output width. Set when the
@@ -89,8 +93,16 @@ class FourierBridgeNetwork(nn.Module):
             planned_attention (AttentionPlan | None): The generator's
                 :func:`attention_plan`. ``None`` (direct construction) plans it here
                 from the same arguments.
+            network_log_scale (str): One of ``VALID_NETWORK_LOG_SCALES``; ``matched`` puts the
+                S-map spectra and the prediction on the compressed coils' scale.
         """
         super().__init__()
+        if network_log_scale not in VALID_NETWORK_LOG_SCALES:
+            raise ValueError(
+                f"network_log_scale={network_log_scale!r} is unknown. "
+                f"Valid: {list(VALID_NETWORK_LOG_SCALES)}."
+            )
+        self.network_log_scale = network_log_scale
         build.build_head(
             self,
             config,
@@ -205,6 +217,7 @@ class FourierBridgeNetwork(nn.Module):
 
     _linear_kspace = measurement._linear_kspace
     _compressed_coils = measurement._compressed_coils
+    _restore_input_scale = staticmethod(measurement._restore_input_scale)
     _measured_coil_count = measurement._measured_coil_count
     _encoded_coils = measurement._encoded_coils
     _linear_measurement = measurement._linear_measurement

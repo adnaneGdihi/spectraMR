@@ -12,9 +12,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from spectramr.infrastructure.training.strategies.diffusion.input_guidance import (
+    guidance_weight,
+)
 from spectramr.infrastructure.training.strategies.diffusion.prediction_type import (
     declared_prediction_type,
     is_latent_model_type,
+    samples_through_pixel_chain,
+)
+from spectramr.infrastructure.training.strategies.diffusion.validation_keys import (
+    _POSTERIOR_RECON_SAMPLERS,
 )
 from spectramr.infrastructure.training.strategies.diffusion.validation_sampling import (
     declared_reverse_steps,
@@ -60,13 +67,19 @@ def _validation_branch(cls: type, config: Any) -> str | None:
     if diffusion is None:
         return "it declares no training.diffusion, which this strategy's training requires"
     populate_model_registry()
-    generate_is_forward = getattr(get_model_class(model_type), "generate_is_forward", False)
+    model_class = get_model_class(model_type)
+    posterior = str(getattr(diffusion, "inference_sampler", "") or "").lower()
     epsilon = declared_prediction_type(diffusion) == "epsilon" and not takes_coil_maps(model_type)
-    if not (epsilon or generate_is_forward):
+    posterior_arm = posterior in _POSTERIOR_RECON_SAMPLERS and hasattr(model_class, "sample")
+    if posterior_arm or not (epsilon or samples_through_pixel_chain(model_class)):
         return (
             "its validation takes the generic branch (a posterior sampler, multistep_inference, "
             "generate(input) or one noisy forward), not the pixel reverse chain"
         )
+    if guidance_weight(diffusion) != 1.0:
+        return "its validation combines a conditional and an unconditional prediction"
+    if getattr(model_class, "owns_forward_noise", False):
+        return "its validation draws the model's own non-Gaussian noise"
     if diffusion.condition_on_input is not True:
         return (
             "its validation samples the pixel chain unconditioned from noise, so the "

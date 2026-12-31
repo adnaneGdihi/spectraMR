@@ -21,14 +21,13 @@ Wired components:
 
 - :meth:`forward_corrupt`         — analytic corruption ``α(t)`` schedule.
 - :meth:`reverse_step`            — single cold-diffusion reverse step.
-- :meth:`_compute_losses_impl`    — DSM-style L1 between predicted
-  destination and the ground-truth ``k_dst`` plus a per-contrast
-  weighted MSE on the residual ``k_t − k_src``.
+- :meth:`_step_inputs`            — the interpolant fed to the predictor,
+  graded by an L2 on the destination and on the residual ``k_t - k_src``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, ClassVar
 
@@ -36,13 +35,20 @@ import torch
 
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.cross_contrast_bridge_steps import (
-    bridge_losses,
+    bridge_inputs,
+    bridge_pair,
+    bridge_prediction,
+    bridge_terms,
 )
 
 from .diffusion import DiffusionTrainingStrategy, as_validation_prediction
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin
 from .mixins.reference_batch import reference_from_batch
 from .mixins.utils import _callable_accepts_kwarg
+from .target_role_fold import target_role_computer
 from .validation_rng import fixed_validation_draws
 
 
@@ -54,7 +60,7 @@ def _flat_rows(x: torch.Tensor) -> torch.Tensor:
     return x.permute(0, 4, 1, 2, 3).reshape(b * d, c, h, w)
 
 
-class CrossContrastKspaceDiffusionStrategy(DiffusionTrainingStrategy):
+class CrossContrastKspaceDiffusionStrategy(InlineObjectiveMixin, DiffusionTrainingStrategy):
     """Cold-diffusion in k-space for cross-contrast translation."""
 
     reads_raw_batch_target = True
@@ -67,13 +73,17 @@ class CrossContrastKspaceDiffusionStrategy(DiffusionTrainingStrategy):
 
     #: Loss ownership (issue #1918). mse_loss(dst_hat, k_dst) is a K-SPACE term and stays inline; declared
     #: ``losses.image_losses`` fold onto the image-domain destination, ifft2c(dst_hat) against ifft2c(k_dst).
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "bridge_destination": "kspace_losses",
+        "bridge_residual": "kspace_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"bridge_destination", "bridge_residual"})
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = True
     empty_loss_stack_is_design: ClassVar[bool] = True
 
     sigma_max: float = 0.05
-    lambda_destination: float = 1.0
-    lambda_residual: float = 0.5
+    _step_computer = target_role_computer
 
     @staticmethod
     def alpha_schedule(t: torch.Tensor) -> torch.Tensor:
@@ -126,6 +136,7 @@ class CrossContrastKspaceDiffusionStrategy(DiffusionTrainingStrategy):
             "_rung_mask",
             "_rung_measured_maps",
             "_rung_gain_proposals",
+            "_rung_guide_proposals",
             "_rung_input_fingerprint",
             "_ensemble_members",
             "_residual_rung",
@@ -158,17 +169,14 @@ class CrossContrastKspaceDiffusionStrategy(DiffusionTrainingStrategy):
                 x = (1 - a_next) * k_src + a_next * dst_hat
         return as_validation_prediction(dst_hat, target_batch)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
+    def _plan_step(self, step: TrainingStepInput) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        return step, bridge_terms(self, step)
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
         # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
         # F8b inheritance: read generator from self.env.generator
         # (the StrategyContext dataclass has no ``generator`` field).
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
         gen = getattr(self.env, "generator", None)
         if gen is None:
             raise RuntimeError(
@@ -190,7 +198,7 @@ class CrossContrastKspaceDiffusionStrategy(DiffusionTrainingStrategy):
                 )
             k_dst = _flat_rows(k_dst)
             k_src = reference_from_batch(batch, k_dst.device, k_dst.shape[0])
-            return self._bridge_losses(gen, batch, k_src, k_dst, kwargs, image_domain=True)
+            return bridge_inputs(self, gen, batch, k_src, k_dst, image_domain=True)
 
         # The cross-contrast bridge is DEFINED on a source/destination k-space
         # pair: `forward_corrupt` interpolates between them. Falling back to the
@@ -221,17 +229,12 @@ class CrossContrastKspaceDiffusionStrategy(DiffusionTrainingStrategy):
                 "back to the plain reconstruction loss would train a vanilla denoiser "
                 "under this arm's name."
             )
-        return self._bridge_losses(gen, batch, k_src, k_dst, kwargs, image_domain=False)
+        return bridge_inputs(self, gen, batch, k_src, k_dst, image_domain=False)
 
-    def _bridge_losses(
-        self,
-        gen: Any,
-        batch: Any,
-        k_src: torch.Tensor,
-        k_dst: torch.Tensor,
-        kwargs: dict[str, Any],
-        *,
-        image_domain: bool,
-    ) -> dict[str, torch.Tensor]:
-        """Corrupt along the source->destination bridge and score the destination prediction."""
-        return bridge_losses(self, gen, batch, k_src, k_dst, kwargs, image_domain=image_domain)
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        return bridge_prediction(prepared)
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        return bridge_pair(prepared, prediction)

@@ -16,6 +16,7 @@ import torch.distributed as dist
 
 from spectramr.core.parallel_groups import dp_group, dp_src_rank, dp_world_size
 from spectramr.infrastructure.distributed.pipeline_parallel.module import PipelinedGenerator
+from spectramr.infrastructure.distributed.tensor_broadcast import broadcast_tensors
 
 __all__ = [
     "has_pipeline_hook",
@@ -135,8 +136,11 @@ def split_generator_for_pipeline(models: dict[str, Any], ctx: Any) -> PipelinedG
         # No DDP wrapper (its reducer cannot span several microbatch backwards): start the
         # replicas equal, as DDP's constructor does, and let the step policy average.
         pipelined.replica_group, pipelined.replica_src = dp_group(), dp_src_rank()
-        for tensor in [*pipelined.stage.parameters(), *pipelined.stage.buffers()]:
-            dist.broadcast(tensor.data, src=pipelined.replica_src, group=pipelined.replica_group)
+        broadcast_tensors(
+            [*pipelined.stage.parameters(), *pipelined.stage.buffers()],
+            src=pipelined.replica_src,
+            group=pipelined.replica_group,
+        )
     models["generator"] = pipelined
     logger.info("[Parallel] pipeline stage %d/%d: %s", index, size, pipelined.record)
     return pipelined

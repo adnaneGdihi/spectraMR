@@ -24,38 +24,10 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable
-from typing import Any, Protocol, runtime_checkable
 
 import torch
 
 from spectramr.core.rank_select import kth_scalar
-
-
-@runtime_checkable
-class IConformalCalibrator(Protocol):
-    """Calibrator protocol used by reporting / strategy layers.
-
-    Anyone wrapping an alternative method (CQR, full-conformal,
-    cross-conformal, jackknife+) only needs to satisfy this surface.
-    """
-
-    @property
-    def alpha(self) -> float:
-        """Mis-coverage rate (lower → wider bands)."""
-        ...
-
-    @property
-    def is_fitted(self) -> bool:
-        """``True`` after :py:meth:`fit` has been called."""
-        ...
-
-    def fit(self, calibration_pairs: Iterable[Any]) -> None:
-        """Compute the empirical quantile from a calibration set."""
-        ...
-
-    def predict(self, prediction: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return ``(y_hat, lower, upper)`` for a fresh prediction."""
-        ...
 
 
 # Type alias: the score function consumes ``(prediction, target) -> per-element score``.
@@ -253,4 +225,4 @@ def conformal_p_value(sorted_scores: torch.Tensor, s: torch.Tensor) -> torch.Ten
     return (1 + at_least).to(torch.float64) / (n + 1)
 
 
-__all__ = ["ConformalCalibrator", "IConformalCalibrator", "conformal_p_value", "foreground_mask"]
+__all__ = ["ConformalCalibrator", "conformal_p_value", "foreground_mask"]

@@ -32,6 +32,7 @@ from torch import nn
 
 from spectramr.config.schemas.training.pmps_blocks import PairedSynthesisConfig
 from spectramr.data.plane_spec.patch_plan import declared_patch_size
+from spectramr.infrastructure.checkpointing.frozen import load_frozen
 from spectramr.infrastructure.training.schedulers.diffusion_scheduler import DiffusionScheduler
 from spectramr.models.constructor_filter import declared_constructor_kwargs
 from spectramr.models.generators.paired_synthesis_generator import PairedSynthesisGenerator
@@ -42,7 +43,6 @@ from spectramr.models.registry import get_model_class
 
 from .pmps_synthesis import (
     SynthesisGeometry,
-    load_frozen,
     require_paired_synthesis_config,
     run_paired_synthesis,
 )
@@ -100,7 +100,10 @@ def build_frozen_prior(
         out_channels=3,
         **declared_constructor_kwargs(prior_cls, prior_cfg.model_kwargs, site="pmps:prior"),
     )
-    return prior, load_frozen(prior, prior_cfg.checkpoint, prior_cfg.part, device)
+    frozen = load_frozen(
+        prior, prior_cfg.checkpoint, prior_cfg.part, device, training_people="unknown"
+    )
+    return prior, frozen.source
 
 
 def build_frozen_operators(
@@ -114,7 +117,9 @@ def build_frozen_operators(
         out_channels=1,
         **declared_constructor_kwargs(ulf_cls, corr.ulf_model_kwargs, site="pmps:ulf_operator"),
     )
-    source = load_frozen(ulf, corr.checkpoint, corr.part, device)
+    source = load_frozen(
+        ulf, corr.checkpoint, corr.part, device, training_people="unknown"
+    ).source
     hf = get_model_class("hf_corruption_operator")(
         in_channels=1,
         out_channels=1,
@@ -185,7 +190,7 @@ class PairedSynthesisStrategy(ReconstructionTrainingStrategy):
             raise ValueError("per_pair_consistency_residual is recorded, not weighted: weight 1.0")
         patch = list(declared_patch_size(self.config.data.sampling, "the PMPS strategy"))
         geometry = SynthesisGeometry(
-            batch_size=int(self.config.training.batch_size), height=patch[0], width=patch[1]
+            batch_size=int(self.config.data.loader.batch_size), height=patch[0], width=patch[1]
         )
         prior, prior_source = build_frozen_prior(cfg, self.device)
         ulf, hf, corruption_source = build_frozen_operators(cfg, self.device)

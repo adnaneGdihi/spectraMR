@@ -10,9 +10,12 @@ from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.field_conditioned_inr_strategy import (
     FieldConditionedINRStrategy,
     _render,
-    compute_field_conditioned_inr_loss,
 )
 from spectramr.models.generators.field_conditioned_inr import FieldConditionedINR
+from tests.unit.infrastructure.training.strategies._inline_step import (
+    inline_step,
+    inline_strategy,
+)
 from tests.utils.weight_table_stub import weight_table
 
 
@@ -27,6 +30,16 @@ def _batch() -> dict:
         "field_strength": torch.tensor([0.1, 0.1]),
         "field_strength_target": torch.tensor([7.0, 1.5]),
     }
+
+
+def _losses(model, batch: dict, use_field_conditioning: bool = True) -> dict:
+    strategy = inline_strategy(
+        FieldConditionedINRStrategy,
+        model,
+        {"l1": 1.0},
+        _inr_use_field=use_field_conditioning,
+    )
+    return inline_step(strategy, batch)
 
 
 def test_forward_shape() -> None:
@@ -51,11 +64,10 @@ def test_builder_image_losses_folded_via_seam() -> None:
                       {"name": "log_spectral", "weight": 0.1}],
         kspace_losses=[], complex_losses=[]))
     strat._inr_use_field = True
-    strat._inr_lambda_l1 = 1.0
 
-    out = strat._compute_losses_impl(input_batch=_batch(), target_batch=None, epoch=0)
+    out = inline_step(strat, _batch())
     assert "loss_builder_aux" in out and "loss_tv" in out and "loss_log_spectral" in out
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
     assert "prediction" not in out and "target_image" not in out
 
 
@@ -67,9 +79,9 @@ def test_rejects_complex() -> None:
 
 
 def test_loss_keys_and_finite() -> None:
-    out = compute_field_conditioned_inr_loss(_net(), _batch())
-    assert {"loss_total", "loss_l1"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _losses(_net(), _batch())
+    assert {"g_total_loss", "loss_l1"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_loss_reduces() -> None:
@@ -81,13 +93,13 @@ def test_loss_reduces() -> None:
     out = None
     for _ in range(80):
         opt.zero_grad(set_to_none=True)
-        out = compute_field_conditioned_inr_loss(m, batch)
-        out["loss_total"].backward()
+        out = _losses(m, batch)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_field_is_load_bearing_after_perturbation() -> None:
@@ -145,11 +157,11 @@ def test_loss_path_respects_field_conditioning_knob() -> None:
     x, y = torch.rand(2, 1, 16, 16), torch.rand(2, 1, 16, 16)
     hi = {"input": x, "target": y, "field_strength_target": torch.tensor([7.0, 7.0])}
     lo = {"input": x, "target": y, "field_strength_target": torch.tensor([0.1, 0.1])}
-    on_hi = compute_field_conditioned_inr_loss(m, hi, use_field_conditioning=True)["loss_total"]
-    on_lo = compute_field_conditioned_inr_loss(m, lo, use_field_conditioning=True)["loss_total"]
+    on_hi = _losses(m, hi, use_field_conditioning=True)["g_total_loss"]
+    on_lo = _losses(m, lo, use_field_conditioning=True)["g_total_loss"]
     assert not torch.allclose(on_hi, on_lo)  # field ON -> field changes the loss
-    off_hi = compute_field_conditioned_inr_loss(m, hi, use_field_conditioning=False)["loss_total"]
-    off_lo = compute_field_conditioned_inr_loss(m, lo, use_field_conditioning=False)["loss_total"]
+    off_hi = _losses(m, hi, use_field_conditioning=False)["g_total_loss"]
+    off_lo = _losses(m, lo, use_field_conditioning=False)["g_total_loss"]
     assert torch.allclose(off_hi, off_lo)  # field OFF -> loss invariant to field
 
 
@@ -204,21 +216,16 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     strat.loop_state = LoopState()
     strat._loss_weight_table = weight_table({"l1": 1.0})
     strat.env = types.SimpleNamespace(generator=_net())
+    strat._inr_use_field = True
 
-    out = strat._compute_losses_impl(
-        input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
-    )
-    assert torch.isfinite(out["loss_total"])
+    out = inline_step(strat, tb)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 # --- Multi-contrast: contrast_id threaded to the field-INR ---
 
 
 def test_contrast_id_threaded_to_model() -> None:
-    from spectramr.infrastructure.training.strategies.field_conditioned_inr_strategy import (
-        compute_field_conditioned_inr_loss,
-    )
-
     seen: dict = {}
 
     def spy(x, *, field_strength, contrast_id=None, **_):
@@ -232,5 +239,5 @@ def test_contrast_id_threaded_to_model() -> None:
         "field_strength_target": torch.tensor([7.0, 7.0]),
         "contrast_id": cid,
     }
-    compute_field_conditioned_inr_loss(spy, batch)
+    _losses(spy, batch)
     assert seen["cid"] is cid

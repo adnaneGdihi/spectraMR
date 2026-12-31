@@ -30,6 +30,8 @@ from collections.abc import Callable
 
 import torch
 
+from spectramr.models.losses.elementary import shared_loss
+
 
 def hutchinson_fisher_trace(
     score_fn: Callable[[torch.Tensor], torch.Tensor],
@@ -65,7 +67,7 @@ def hutchinson_fisher_trace(
             create_graph=False,
             retain_graph=False,
         )[0]
-        total = total + (v * jvp).sum() ** 2 / (v.numel() ** 0.5)
+        total = total + jvp.square().sum()
     return total / n_probes
 
 
@@ -144,7 +146,7 @@ def ib_score_nonlinear(
         n_probes=n_probes,
         generator=generator,
     )
-    fisher_penalty = beta * tr_J / max(d, 1)
+    fisher_penalty = shared_loss("fisher_trace_penalty")(tr_J, beta=beta, dim=d)
 
     # logdet(I_r + A_ℓ Σ A_ℓᵀ / σ_N²) — for line ℓ, A_ℓ is the row
     # selector e_ℓᵀ, so A Σ Aᵀ is the (ℓ, ℓ) diagonal entry of Σ.

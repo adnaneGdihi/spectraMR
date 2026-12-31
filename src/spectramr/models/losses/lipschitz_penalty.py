@@ -24,9 +24,11 @@ differentiated. This *loss* runs every step and must be differentiated through
 degenerate spectrum. So the penalty uses a few **power-iteration** steps with the
 singular vectors :math:`u,v` *detached*, estimating
 :math:`\hat\sigma = u^{\top} W v` — differentiable in :math:`W`, cheap, exactly
-the estimator :func:`torch.nn.utils.spectral_norm` uses. The estimate is a slight
-*under*-approximation early on (so the penalty is conservative); the metric is the
-ground-truth certificate. For a ``Conv`` layer the weight is reshaped to 2-D
+the estimator :func:`torch.nn.utils.spectral_norm` uses. That module keeps
+:math:`u` between steps; this penalty holds no state, so every call starts from the
+same fixed draw and :math:`\hat\sigma` stays *below* :math:`\sigma_i`: on random
+weights 15 to 22 % after one step and about 12 % after two, so a layer slightly over
+the target adds nothing. The metric is the ground-truth certificate. For a ``Conv`` layer the weight is reshaped to 2-D
 ``[out, -1]`` (the Miyato/SN-GAN surrogate; see the metric's docstring for the
 exact-vs-surrogate boundary).
 
@@ -41,11 +43,14 @@ stamps it into provenance (#15).
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any
 
 import torch
 from torch import nn
 
+from spectramr.core.seed_lookup import fixed_seed
+from spectramr.core.seeding import generator_from_seed
 from spectramr.models.losses.registry import register_loss
 
 # Weight-bearing linear maps the penalty sums over — kept in step with
@@ -63,18 +68,24 @@ _WEIGHTED_LAYERS = (
 )
 
 
+@lru_cache(maxsize=256)
+def _start(seed: int, dim: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """The normal draw that starts the iteration: ones would miss a weight whose rows sum to 0."""
+    generator = generator_from_seed(seed)
+    return torch.randn(dim, dtype=dtype, generator=generator).to(device)
+
+
 def _power_iteration_sigma(weight: torch.Tensor, n_iters: int, eps: float) -> torch.Tensor:
     r"""Differentiable estimate of ``sigma_max(weight.reshape(out, -1))``.
 
-    Power iteration with detached singular vectors, deterministically seeded
-    (``v = 1/sqrt(in)``; no global RNG, per the training-loop perf rule). Returns
-    a 0-d tensor that carries gradient through ``weight`` only (via
+    Power iteration with detached singular vectors from the fixed draw of :func:`_start`
+    (no global RNG, per the training-loop perf rule). Returns a 0-d tensor that carries gradient through ``weight`` only (via
     :math:`u^{\top} W v`). Handles real and complex weights.
     """
     w = weight.reshape(weight.shape[0], -1)
     in_dim = w.shape[1]
     with torch.no_grad():
-        v = torch.ones(in_dim, device=w.device, dtype=w.dtype)
+        v = _start(fixed_seed("power_iteration"), in_dim, w.device, w.dtype)
         v = v / (v.norm() + eps)
         u = w @ v
         for _ in range(max(1, n_iters)):

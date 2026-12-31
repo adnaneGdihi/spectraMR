@@ -22,17 +22,23 @@ Loss = parent reconstruction fidelity
 
 from __future__ import annotations
 
+import functools
 import logging
+from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
 
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.blocks import create_block
 from spectramr.models.registry_capability_queries import resolve_model_spatial_dims
 
+from .engine import LossTerm, StepContext
+from .engine.terms import Term
+from .listed_loss_build import listed_loss
 from .reconstruction import ReconstructionTrainingStrategy
 
 logger = logging.getLogger(__name__)
@@ -59,10 +65,14 @@ class DiffeomorphicReconStrategy(ReconstructionTrainingStrategy):
     parallel_compat = frozenset({"replicated"})
 
     n_squarings: int = 6
-    lambda_smooth: float = 1e-3
-    lambda_fold: float = 1e-2
-    lambda_warp: float = 1.0
     head_hidden_channels: int = 16
+
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "velocity_smoothness": "image_losses",
+        "jacobian_folding": "image_losses",
+        "warped_fidelity": "image_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"warped_fidelity"})
 
     @classmethod
     def owned_module_declarations(cls, config: Any) -> tuple[tuple[str, str], ...]:
@@ -78,12 +88,8 @@ class DiffeomorphicReconStrategy(ReconstructionTrainingStrategy):
             )
         self._build_velocity_head(int(self.config.model.out_channels))
         logger.info(
-            "diffeomorphic_recon: n_squarings=%d lambda_smooth=%g lambda_fold=%g "
-            "lambda_warp=%g head_hidden_channels=%d",
+            "diffeomorphic_recon: n_squarings=%d head_hidden_channels=%d",
             self.n_squarings,
-            self.lambda_smooth,
-            self.lambda_fold,
-            self.lambda_warp,
             self.head_hidden_channels,
         )
 
@@ -167,12 +173,6 @@ class DiffeomorphicReconStrategy(ReconstructionTrainingStrategy):
         return (1 + d_dx[:, 0]) * (1 + d_dy[:, 1]) - d_dx[:, 1] * d_dy[:, 0]
 
     @staticmethod
-    def _smoothness(v: torch.Tensor) -> torch.Tensor:
-        gx = v[:, :, :, 1:] - v[:, :, :, :-1]
-        gy = v[:, :, 1:, :] - v[:, :, :-1, :]
-        return gx.pow(2).mean() + gy.pow(2).mean()
-
-    @staticmethod
     def _as_2d(x: torch.Tensor, name: str) -> torch.Tensor:
         """(B, C, H, W) view of a 2-D slice; a singleton depth axis is dropped explicitly."""
         if x.ndim == 5 and x.shape[2] == 1:
@@ -183,56 +183,45 @@ class DiffeomorphicReconStrategy(ReconstructionTrainingStrategy):
             )
         return x
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        base = super()._compute_losses_impl(
-            input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """Smoothness, folding and warped fidelity of one velocity field per step."""
+        warp = functools.cache(self._warp)
+
+        def of(index: int) -> Callable[[StepContext], torch.Tensor]:
+            return lambda ctx: warp(ctx.graded.pred, ctx.target)[index]
+
+        step, terms = super()._plan_step(step)
+        return step, (
+            *terms,
+            Term("loss_velocity_smoothness", of(0), "velocity_smoothness"),
+            Term("loss_diffeomorphism_folding", of(1), "jacobian_folding"),
+            Term("loss_warped_fidelity", of(2), "warped_fidelity"),
+            Term("diffeo_fold_fraction", of(3), None),
         )
-        pred, target = self._last_prediction, self._last_target
-        if pred is None or target is None:
-            raise RuntimeError(
-                "diffeomorphic_recon: the reconstruction seam (_last_prediction/_last_target) "
-                "is empty after the parent step, so the warp terms cannot be computed."
-            )
+
+    def _warp(self, pred: torch.Tensor, target: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """``(smoothness, folding, warped fidelity, fold fraction)``, none of them weighted."""
         pred = self._as_2d(pred, "prediction")
         target = self._as_2d(target, "target").to(pred.dtype)
-
         v = self.call_owned("velocity_head", torch.cat([pred, target], dim=1))
         grid = self.exp_velocity(v)
         warped = self.apply_warp(pred, grid)
         det = self._jacobian_determinant(self.grid_displacement(grid))
-
-        smooth = self.lambda_smooth * self._smoothness(v)
-        fold = self.lambda_fold * F.relu(-det).mean()
-        warp_loss = self.lambda_warp * (warped - target).abs().mean()
-        extra = smooth + fold + warp_loss
-
-        if "g_total_loss" not in base:
-            raise RuntimeError(
-                f"diffeomorphic_recon: no g_total_loss in {sorted(base)} to add the warp terms to."
-            )
-        base["loss_velocity_smoothness"] = smooth
-        base["loss_diffeomorphism_folding"] = fold
-        base["loss_warped_fidelity"] = warp_loss
-        base["diffeo_fold_fraction"] = (det <= 0).float().mean().detach()
-        base["g_total_loss"] = base["g_total_loss"] + extra
-        if "loss" in base:
-            base["loss"] = base["g_total_loss"]
-        return base
+        return (
+            listed_loss(self, "velocity_smoothness")(v),
+            listed_loss(self, "jacobian_folding")(det),
+            listed_loss(self, "warped_fidelity")(warped, target),
+            (det <= 0).float().mean(),
+        )
 
     def _snapshot_context(self) -> dict[str, Any]:
         """Stamp the applied LDDMM constants into the snapshot provenance."""
         extra = super()._snapshot_context()
         extra["lddmm"] = {
             "n_squarings": self.n_squarings,
-            "lambda_smooth": self.lambda_smooth,
-            "lambda_fold": self.lambda_fold,
-            "lambda_warp": self.lambda_warp,
+            **{name: self._live_loss_weight(name) for name in self.required_losses},
             "head_hidden_channels": self.head_hidden_channels,
             "velocity_source": "velocity_field_head(reconstruction, target)",
             "velocity_units": "pixels",

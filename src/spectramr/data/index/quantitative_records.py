@@ -1,23 +1,38 @@
 """Quantitative-map records against their declaration: whether a record's ``input_paths`` are the
-declared target maps, the construction-time check of ``quantitative.input_source``, the b-values a
-diffusion record carries, and the maps a fit reads beside its images."""
+declared target maps, the construction-time check of ``quantitative.input_source``, the phase of
+complex images, and the maps a fit reads beside its images."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, get_args
 
-from spectramr.config.schemas.data import QuantitativeConfigSchema
-from spectramr.config.schemas.data.modality_maps import QuantitativeInputMap
+import torch
 
-__all__ = ["INPUT_MAP_KEYS", "check_input_source", "input_map_paths", "record_b_values"]
+from spectramr.config.schemas.data import QuantitativeConfigSchema
+from spectramr.config.schemas.data.map_names import QuantitativeInputMap
+
+__all__ = [
+    "INPUT_MAP_KEYS",
+    "UNMEASURED",
+    "check_input_source",
+    "input_map_paths",
+    "phase_paths",
+    "with_phase",
+]
 
 #: ``quantitative.input_maps`` entry -> its batch key; the bare name is a target map's.
 INPUT_MAP_KEYS: dict[str, str] = {n: f"input_map_{n}" for n in get_args(QuantitativeInputMap)}
 
 
-def input_map_paths(record: dict[str, Any], names: list[str]) -> dict[str, str]:
+#: What a voxel without a finite value reads, where 0 is a measurement: no measured offset reaches
+#: this water line (ppm), so the solver marks the voxel invalid.
+UNMEASURED = {"input_map_shift": 1e6}
+
+
+def input_map_paths(record: dict[str, Any], names: Sequence[str]) -> dict[str, str]:
     """``{batch key: file}`` of the maps a fit reads. They sit under ``map_paths``, as the targets
     do, so node-local staging copies them.
 
@@ -33,22 +48,46 @@ def input_map_paths(record: dict[str, Any], names: list[str]) -> dict[str, str]:
     return {INPUT_MAP_KEYS[n]: str(paths[n]) for n in names}
 
 
-def record_b_values(record: dict[str, Any]) -> list[float] | None:
-    """The record's ``b_values`` (s/mm², one per volume of ``input_paths``), or None without them.
+def phase_paths(record: dict[str, Any], holds: str) -> list[str]:
+    """The phase files of a record's images under ``quantitative.input_holds: complex``, else none.
 
-    They live in the record because node-local staging copies the images without their
-    ``.bval`` files, and each volume of a series can have its own file.
+    Raises:
+        ValueError: when the record does not list one per input path.
     """
-    declared = record.get("b_values")
-    if declared is None:
-        return None
-    values = [float(b) for b in declared]
-    if not values or not all(math.isfinite(b) and b >= 0 for b in values):
+    if holds != "complex":
+        return []
+    paths = [str(p) for p in record.get("phase_paths") or []]
+    if len(paths) != len(record.get("input_paths") or []):
         raise ValueError(
-            f"Quantitative record {record.get('subject_id')!r}: b_values must be finite and "
-            f">= 0 s/mm^2, got {declared}."
+            f"Quantitative record {record.get('subject_id')!r} lists {len(paths)} phase_paths for "
+            f"{len(record.get('input_paths') or [])} input_paths, and quantitative.input_holds: "
+            "complex needs one each."
         )
-    return values
+    return paths
+
+
+def with_phase(magnitude: torch.Tensor, phase: torch.Tensor, subject: str) -> torch.Tensor:
+    """``(2C, X, Y, Z)``, real and imaginary parts in turn, of ``magnitude`` and ``phase (C, X, Y, Z)``.
+
+    Raises:
+        ValueError: when the shapes differ or the phase cannot be in radians.
+    """
+    if phase.shape != magnitude.shape:
+        raise ValueError(
+            f"Quantitative record {subject!r}: the phase has shape {tuple(phase.shape)} and the "
+            f"magnitude {tuple(magnitude.shape)}."
+        )
+    low, high = phase.aminmax()
+    if not (largest := max(-float(low), float(high))) <= 2.01 * math.pi:
+        raise ValueError(
+            f"Quantitative record {subject!r}: the phase reaches {largest:g}: store it in radians."
+        )
+    size, angle = magnitude.float(), phase.float()
+    images = size.new_empty((2 * len(size), *size.shape[1:]))
+    real, imaginary = images[0::2], images[1::2]
+    torch.cos(angle, out=real).mul_(size)
+    torch.sin(angle, out=imaginary).mul_(size)
+    return images
 
 
 def _declared_map_paths(record: dict[str, Any], target_maps: list[str]) -> list[str]:

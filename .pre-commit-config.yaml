@@ -58,10 +58,12 @@ repos:
         # `activ` is a model kwarg key in experiments/training/physics/experiment_50.
         # `sme` is sensitivity-map estimation (the E2E-VarNet arm suffix); `determinstic`,
         # `suport` and `instnace` are misspellings planted by tests of unknown-key refusal.
+        # `commitish` is a release-drafter action input.
         # `als` is the alias-table binder in verification/bend/ law sets, whose
         # LAWS.bend files are human-owned and not rewritten to satisfy a linter.
         # `crate` is the Rust compilation unit, named throughout the spectramr_io docs.
-        args: ["--ignore-words-list=mse,nd,te,ot,fpr,astroid,unparseable,tre,nce,strat,gool,reson,nmae,unser,carin,yau,notin,lamda,suh,activ,sme,determinstic,suport,instnace,als,crate"]
+        # `noe` is the nuclear Overhauser effect, an output of `cest_lorentzian`.
+        args: ["--ignore-words-list=mse,nd,te,ot,fpr,astroid,unparseable,tre,nce,strat,gool,reson,nmae,unser,carin,yau,notin,lamda,suh,activ,sme,determinstic,suport,instnace,als,crate,noe,commitish"]
 
   # Workflow YAML is load-bearing now: pr-required.yml gates every merge.
   - repo: https://github.com/rhysd/actionlint

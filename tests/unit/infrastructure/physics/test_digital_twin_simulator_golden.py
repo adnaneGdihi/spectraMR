@@ -22,6 +22,7 @@ GOLDEN = GOLDEN_ROOT / "digital_twin" / "outputs.pt"
 H = W = 16
 SNR_DB = 30.0
 SEED = 0
+DWELL_S = 1e-5
 # One twin per native stage, every other stage off; "noise" is the receiver noise alone.
 STAGES = (
     "motion",
@@ -58,6 +59,9 @@ def _twin(stage: str | None, **overrides):
         flags[f"enable_{stage}"] = True
     if stage == "undersampling":
         flags.update(mask_axis="phase", phase_encode_axis=-1, acceleration=4.0)
+    if stage == "chemical_shift":
+        # The knob is an offset in Hz; the recorded fat shift is 3 pixels on this readout.
+        flags.update(b0_dwell_time=DWELL_S, chemical_shift_hz=3.0 / (W * DWELL_S))
     flags.update(overrides)
     return DigitalTwinSimulator(im_size=(H, W), **flags)
 

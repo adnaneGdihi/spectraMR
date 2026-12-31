@@ -6,7 +6,6 @@ fallbacks when the libraries are not available.
 """
 
 import logging
-from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -585,82 +584,6 @@ def get_attention_wrapper(config: AttentionConfig | None = None) -> AttentionWra
     if _attention_wrapper is None or config is not None:
         _attention_wrapper = AttentionWrapper(config)
     return _attention_wrapper
-
-
-def configure_attention_backend(
-    backend: str = AttentionBackend.PYTORCH,
-    use_flash_attention: bool = False,
-    use_xformers: bool = False,
-    **kwargs,
-) -> AttentionWrapper:
-    """Configure the attention backend with specified parameters.
-
-    Args:
-        backend: Preferred backend
-        use_flash_attention: Whether to use FlashAttention if available
-        use_xformers: Whether to use xFormers if available
-        **kwargs: Additional configuration parameters
-
-    Returns:
-        Configured AttentionWrapper instance
-
-    """
-    config = AttentionConfig(
-        backend=backend,
-        use_flash_attention=use_flash_attention,
-        use_xformers=use_xformers,
-        **kwargs,
-    )
-    return get_attention_wrapper(config)
-
-
-@contextmanager
-def attention_backend_context(backend: str, **config_kwargs):
-    """Context manager for temporary attention backend configuration.
-
-    Args:
-        backend: Backend to use in this context
-        **config_kwargs: Additional configuration parameters
-
-    """
-    original_wrapper = get_attention_wrapper()
-    temp_config = AttentionConfig(backend=backend, **config_kwargs)
-    temp_wrapper = AttentionWrapper(temp_config)
-
-    global _attention_wrapper
-    _attention_wrapper = temp_wrapper
-
-    try:
-        yield
-    finally:
-        _attention_wrapper = original_wrapper
-
-
-def create_efficient_attention_layer(
-    embed_dim: int,
-    num_heads: int,
-    backend: str = AttentionBackend.PYTORCH,
-    **kwargs,
-) -> EfficientAttentionLayer:
-    """Create an efficient attention layer with the specified backend.
-
-    Args:
-        embed_dim: Embedding dimension
-        num_heads: Number of attention heads
-        backend: Attention backend to use
-        **kwargs: Additional arguments
-
-    Returns:
-        EfficientAttentionLayer instance
-
-    """
-    config = AttentionConfig(backend=backend, **kwargs)
-    return EfficientAttentionLayer(
-        embed_dim,
-        num_heads,
-        attention_config=config,
-        **kwargs,
-    )
 
 
 if __name__ == "__main__":

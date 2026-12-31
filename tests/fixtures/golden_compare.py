@@ -12,6 +12,7 @@ import json
 import math
 from typing import Any
 
+import pytest
 import torch
 
 from tests.fixtures.golden_io import GOLDEN_ROOT, REGEN_HINT, load_json, regenerating, write_json
@@ -19,7 +20,25 @@ from tests.fixtures.golden_io import GOLDEN_ROOT, REGEN_HINT, load_json, regener
 RTOL = 1e-5
 ATOL = 1e-6
 
-__all__ = ["check_golden", "golden_mismatch", "mask_bits", "tensor_digest", "to_jsonable"]
+__all__ = ["assert_same_to_fp32", "check_golden", "golden_mismatch", "mask_bits", "tensor_digest", "to_jsonable"]
+
+
+#: The recorded value and another instruction set's rounding of it differ by about 1e-6 at most.
+FP32_ROUNDING = 5e-6
+
+
+def assert_same_to_fp32(actual: Any, expected: Any) -> None:
+    """Flat reports or single floats: floats to fp32 rounding (relative only), the rest exactly."""
+    if isinstance(expected, dict):
+        assert list(actual) == list(expected)
+        for key, want in expected.items():
+            assert type(actual[key]) is type(want), key
+            if isinstance(want, float):
+                assert actual[key] == pytest.approx(want, rel=FP32_ROUNDING, abs=0.0), key
+            else:
+                assert actual[key] == want, key
+        return
+    assert actual == pytest.approx(expected, rel=FP32_ROUNDING, abs=0.0)
 
 
 def tensor_digest(t: torch.Tensor) -> dict[str, Any]:
@@ -65,9 +84,13 @@ def to_jsonable(value: Any) -> Any:
 #: Digest entries that sum signed values and can cancel: their tolerance scales with
 #: ``abs_sum``, the size of the terms, so per-element rounding on another ISA stays inside it.
 _SIGNED_SUMS = ("sum", "ramp_sum")
+#: A parameter step can be near ``ATOL`` itself, where an absolute tolerance passes any value.
+_RELATIVE_ONLY = {"max_update": 1e-3}
 
 
-def _compare(expected: Any, actual: Any, where: str, atol: float = ATOL) -> None:
+def _compare(
+    expected: Any, actual: Any, where: str, atol: float = ATOL, rtol: float = RTOL
+) -> None:
     if isinstance(expected, dict):
         assert isinstance(actual, dict), f"{where}: expected a mapping, got {type(actual).__name__}"
         missing, extra = sorted(set(expected) - set(actual)), sorted(set(actual) - set(expected))
@@ -76,6 +99,9 @@ def _compare(expected: Any, actual: Any, where: str, atol: float = ATOL) -> None
         )
         scale = expected.get("abs_sum")
         for key in expected:
+            if key in _RELATIVE_ONLY:
+                _compare(expected[key], actual[key], f"{where}.{key}", 0.0, _RELATIVE_ONLY[key])
+                continue
             tol = RTOL * scale if key in _SIGNED_SUMS and isinstance(scale, float) else ATOL
             _compare(expected[key], actual[key], f"{where}.{key}", max(tol, ATOL))
     elif isinstance(expected, list):
@@ -91,7 +117,7 @@ def _compare(expected: Any, actual: Any, where: str, atol: float = ATOL) -> None
         torch.testing.assert_close(
             torch.tensor(float(actual), dtype=torch.float64),
             torch.tensor(expected, dtype=torch.float64),
-            rtol=RTOL,
+            rtol=rtol,
             atol=atol,
             msg=lambda m: f"{where}: {m}",
         )

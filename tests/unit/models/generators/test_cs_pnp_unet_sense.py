@@ -21,17 +21,12 @@ from tests.unit.models.generators.test_cs_l1_wavelet_sense import _problem
 
 
 class _Factory:
-    """Stands in for the model factory; records the kwargs the backbone is built with."""
+    """Stands in for ``construct_generator``; records the kwargs the backbone is built with."""
 
     def __init__(self) -> None:
         self.built: list[tuple[str, dict]] = []
-        self.model_creator = self
 
-    def bound_generator_class(self, model_type: str) -> None:
-        """No explicit class binding: the schema falls back to the registered class."""
-        return None
-
-    def create_generator(self, name: str, **kwargs) -> nn.Module:
+    def __call__(self, name: str, **kwargs) -> nn.Module:
         self.built.append((name, kwargs))
         conv = nn.Conv2d(2, 2, 1)
         nn.init.zeros_(conv.weight)
@@ -45,7 +40,7 @@ def factory(monkeypatch: pytest.MonkeyPatch) -> _Factory:
 
     populate_model_registry()
     stub = _Factory()
-    monkeypatch.setattr("spectramr.models.factories.model_factory.get_model_factory", lambda: stub)
+    monkeypatch.setattr("spectramr.models.construction.construct.construct_generator", stub)
     return stub
 
 

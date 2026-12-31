@@ -17,6 +17,7 @@ import pytest
 import torch
 
 from spectramr.core.module_utils import WRAPPER_ATTRS
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.vae import VAETrainingStrategy
 
 
@@ -38,6 +39,16 @@ def _mock_self(recon: torch.Tensor):
     return mock
 
 
+def _losses(mock, x, target, epoch: int = 0, iteration: int = 0) -> dict:
+    """The real step over the collaborators the test put on ``mock``."""
+    s = object.__new__(VAETrainingStrategy)
+    s.loop_state = LoopState(iteration=iteration)
+    for name in ("env", "config", "loss_computer", "precision_manager", "_compute_training_metrics"):
+        setattr(s, name, getattr(mock, name))
+    s._kl_window, s._kl_window_skip_noted = mock._kl_window, mock._kl_window_skip_noted
+    return s._compute_losses_impl(x, target, epoch=epoch, iteration=iteration)
+
+
 def test_compute_losses_matching_target_passes_guard() -> None:
     inp = torch.randn(1, 1, 32, 32)
     recon = torch.randn(1, 1, 32, 32)  # same shape as target below
@@ -45,9 +56,7 @@ def test_compute_losses_matching_target_passes_guard() -> None:
     # target matches recon → guard must NOT raise ValueError; control reaches the
     # loss computer (our sentinel), proving the autoencoder objective was accepted.
     with pytest.raises(_SentinelError):
-        VAETrainingStrategy._compute_losses_impl(
-            mock, inp, torch.randn(1, 1, 32, 32), epoch=0, iteration=0
-        )
+        _losses(mock, inp, torch.randn(1, 1, 32, 32))
 
 
 def test_compute_losses_mismatched_target_raises() -> None:
@@ -55,9 +64,7 @@ def test_compute_losses_mismatched_target_raises() -> None:
     recon = torch.randn(1, 1, 32, 32)
     mock = _mock_self(recon)
     with pytest.raises(ValueError, match="target ≡ input"):
-        VAETrainingStrategy._compute_losses_impl(
-            mock, inp, torch.randn(1, 1, 16, 16), epoch=0, iteration=0
-        )
+        _losses(mock, inp, torch.randn(1, 1, 16, 16))
 
 
 def test_compute_losses_none_target_raises() -> None:
@@ -65,7 +72,7 @@ def test_compute_losses_none_target_raises() -> None:
     recon = torch.randn(1, 1, 32, 32)
     mock = _mock_self(recon)
     with pytest.raises(ValueError, match="missing or shape-mismatched"):
-        VAETrainingStrategy._compute_losses_impl(mock, inp, None, epoch=0, iteration=0)
+        _losses(mock, inp, None)
 
 
 class TestBareTensorPosteriorRecovery:
@@ -116,7 +123,7 @@ class TestBareTensorPosteriorRecovery:
         logvar = torch.full((1, 8, 4, 4), -0.25)
 
         mock = self._mock_with_last_aux(recon, mu, logvar)
-        VAETrainingStrategy._compute_losses_impl(mock, inp, recon.clone(), epoch=0, iteration=0)
+        _losses(mock, inp, recon.clone())
 
         posterior = mock.loss_computer.compute.call_args.kwargs["posterior"]
         got_mu, got_logvar = posterior
@@ -134,7 +141,7 @@ class TestBareTensorPosteriorRecovery:
         mu, logvar = torch.randn(2, 3, 2, 2), torch.randn(2, 3, 2, 2)
         mock = self._mock_with_last_aux(recon, mu, logvar)
         mock._kl_window = LatentKLWindow("cpu")
-        VAETrainingStrategy._compute_losses_impl(mock, inp, recon.clone(), epoch=0, iteration=0)
+        _losses(mock, inp, recon.clone())
         got = torch.stack(list(mock._kl_window.drain().values()))[:3]
         expected = (0.5 * (mu**2 + logvar.exp() - logvar - 1)).mean(dim=(0, 2, 3))
         torch.testing.assert_close(got, torch.sort(expected, descending=True).values)
@@ -155,7 +162,7 @@ class TestBareTensorPosteriorRecovery:
         mock.env.losses = {}
         mock.loss_computer.compute = MagicMock(return_value=self._loss_output())
 
-        VAETrainingStrategy._compute_losses_impl(mock, inp, recon.clone(), epoch=0, iteration=0)
+        _losses(mock, inp, recon.clone())
 
         got_mu, got_logvar = mock.loss_computer.compute.call_args.kwargs["posterior"]
         assert torch.count_nonzero(got_mu) == 0
@@ -178,6 +185,23 @@ class TestBareTensorPosteriorRecovery:
             mock, None, input_batch=torch.randn(1, 1, 32, 32), target_batch=recon.clone()
         )
         assert metrics["kl_divergence"] > 0
+
+    def test_validation_reports_the_models_own_kl(self) -> None:
+        recon = torch.randn(1, 1, 8, 8)
+        mock = self._mock_with_last_aux(recon, None, None)
+        mock.env.generator.return_value = {
+            "reconstruction": recon,
+            "kl_override": torch.tensor(3.5),
+        }
+        mock._get_validation_metrics_computer = MagicMock()
+        mock._get_validation_metrics_computer.return_value.compute.return_value = {}
+        mock._orthogonality_loss = MagicMock(return_value=None)
+        mock._convert_metrics_to_floats = lambda m: m
+        metrics = VAETrainingStrategy.validation_step(
+            mock, None, input_batch=torch.randn(1, 1, 8, 8), target_batch=recon.clone()
+        )
+        assert float(metrics["kl_divergence"]) == 3.5
+        assert "latent_std" not in metrics
 
     def test_validation_pins_the_reparameterisation_draw_per_batch(self) -> None:
         """A VAE that samples in eval mode scores one batch identically on two passes."""
@@ -227,8 +251,8 @@ class TestKLTelemetryAndStructuralPrior:
         mock.loss_computer.compute = MagicMock(
             return_value=SimpleNamespace(total=torch.tensor(1.0), components={"kl": kl}, metrics={})
         )
-        VAETrainingStrategy._compute_losses_impl(mock, recon, recon.clone(), epoch=0, iteration=0)
-        assert mock._loss_dict_reuse.update.call_args_list[1].args[0]["g_loss_kl"] is kl
+        out = _losses(mock, recon, recon.clone())
+        assert out["g_loss_kl"] is kl
 
     def test_structural_prior_reaches_the_total(self) -> None:
         class _PriorVAE(torch.nn.Module):
@@ -244,13 +268,12 @@ class TestKLTelemetryAndStructuralPrior:
         x = torch.randn(1, 1, 8, 8)
         mock = TestBareTensorPosteriorRecovery._mock_with_last_aux(x, None, None)
         mock.env.generator = _PriorVAE()
-        mock._loss_dict_reuse = {}
         mock.loss_computer.compute = MagicMock(
             return_value=SimpleNamespace(total=torch.tensor(1.0), components={}, metrics={})
         )
-        VAETrainingStrategy._compute_losses_impl(mock, x, x.clone(), epoch=0, iteration=0)
-        assert mock._loss_dict_reuse["structural_prior"] == 0.25
-        assert mock._loss_dict_reuse["g_total_loss"] == 1.25
+        out = _losses(mock, x, x.clone())
+        assert out["structural_prior"] == 0.25
+        assert out["g_total_loss"] == 1.25
         strategy = object.__new__(VAETrainingStrategy)
         strategy.env = SimpleNamespace(generator=_PriorVAE())
         assert "structural_prior" in strategy.declared_metric_keys()
@@ -272,7 +295,6 @@ class TestKLTelemetryAndStructuralPrior:
 # tests observe the value arrive (non-negotiable 16) rather than reading the source.
 # --------------------------------------------------------------------------- #
 
-from spectramr.infrastructure.training.loop_state import LoopState  # noqa: E402
 from spectramr.infrastructure.training.strategies.vae import VQVAETrainingStrategy  # noqa: E402
 
 #: Not 0, and not the schema-default train_metric_interval.
@@ -458,7 +480,6 @@ def test_kl_override_is_weighted_by_the_computers_kl_weight() -> None:
     mock.env.generator = MagicMock(
         return_value={"reconstruction": x.clone(), "kl_override": torch.tensor(2.0)}
     )
-    mock._loss_dict_reuse = {}
     mock._compute_training_metrics = MagicMock(return_value={})
     asked: list = []
 
@@ -467,9 +488,9 @@ def test_kl_override_is_weighted_by_the_computers_kl_weight() -> None:
         return 0.25
 
     mock.loss_computer._get_loss_weight = _weight
-    VAETrainingStrategy._compute_losses_impl(mock, x, x.clone(), epoch=0, iteration=7)
+    out = _losses(mock, x, x.clone(), iteration=7)
     assert asked == [("kl", 7)]
-    assert mock._loss_dict_reuse["g_total_loss"].item() == pytest.approx(1.0 + 0.25 * 2.0)
+    assert out["g_total_loss"].item() == pytest.approx(1.0 + 0.25 * 2.0)
 
 
 # ---------------------------------------------------------------------------
@@ -623,13 +644,13 @@ def test_the_kl_window_ignores_eval_and_no_grad_steps(mode: str) -> None:
     x = torch.randn(2, 1, 4, 4)
     if mode == "eval":
         model.eval()
-        VAETrainingStrategy._compute_losses_impl(strategy, x, x.clone(), epoch=0, iteration=0)
+        _losses(strategy, x, x.clone())
     else:
         with torch.no_grad():
-            VAETrainingStrategy._compute_losses_impl(strategy, x, x.clone(), epoch=0, iteration=0)
+            _losses(strategy, x, x.clone())
     assert window._steps == 0
     model.train()
-    VAETrainingStrategy._compute_losses_impl(strategy, x, x.clone(), epoch=0, iteration=0)
+    _losses(strategy, x, x.clone())
     assert window._steps == 1
 
 
@@ -644,7 +665,7 @@ def test_the_kl_window_leaves_losses_and_weights_bit_identical() -> None:
         x = torch.randn(2, 1, 4, 4)
         for step in range(2):
             opt.zero_grad(set_to_none=True)
-            VAETrainingStrategy._compute_losses_impl(strategy, x, x.clone(), epoch=0, iteration=step)
+            _losses(strategy, x, x.clone(), iteration=step)
             losses[-1].backward()
             opt.step()
         return [loss.detach() for loss in losses], [p.detach().clone() for p in model.parameters()]

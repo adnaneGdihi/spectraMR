@@ -13,7 +13,7 @@ import torch
 
 import spectramr.data.plane.datasets.m4raw as m4raw_mod
 from spectramr.data.m4raw.constants import REPETITION_STACK_KEY
-from spectramr.data.m4raw.nex import _average_reps
+from spectramr.data.nex_averaging import reduce_reps as _average_reps
 from spectramr.data.m4raw.reads import _load_reps_or_skip
 from spectramr.data.plane.datasets.m4raw import M4RawRepetitionDataset
 from spectramr.data.plane_spec.m4raw_modes import publishes_noise_covariance

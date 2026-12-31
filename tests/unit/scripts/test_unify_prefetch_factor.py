@@ -19,7 +19,7 @@ config_version: '1.0'
 model: {model_type: standard_unet, in_channels: 1, out_channels: 1}
 training: {training_mode: reconstruction, epochs: 1}
 optimization: {optimizer_type: adam, learning_rate: 0.001}
-logging: {log_dir: logs, tensorboard_enabled: false}
+logging: {log_dir: logs}
 """
 SAMPLING = "  sampling: {patch_size: [16, 16, 1], samples_per_volume: 2, queue_length: 8}\n"
 LOADER_TWO = """\

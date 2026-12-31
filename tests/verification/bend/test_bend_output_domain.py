@@ -285,7 +285,8 @@ def test_cases_cover_every_route(finite, live) -> None:
     c0, vf = by_arm[NAMED_ARMS["c0"]], by_arm[NAMED_ARMS["vf"]]
     assert (c0.domain, c0.tier, c0.registration) == ("kspace", 2, "kspace")
     assert (vf.domain, vf.tier, str(vf.loss_domain).lower()) == ("image", 4, "kspace")
-    assert {_route(f) for _, f in live} == ROUTES - {"unknown"}
+    # No arm takes ``listed_kspace``; the finite cases above hold it.
+    assert {_route(f) for _, f in live} == ROUTES - {"unknown", "listed_kspace"}
     assert by_arm[NAMED_ARMS["ambiguous"]].registration == "ambiguous"
 
 

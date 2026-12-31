@@ -9,6 +9,7 @@ from torch.utils.checkpoint import checkpoint
 
 from spectramr.infrastructure.physics.data_consistency import NoiseSimulatingDataConsistency
 from spectramr.infrastructure.physics.fft_ops import _to_complex, ifft2c
+from spectramr.infrastructure.physics.solver_slot import slot_inputs, slot_step
 from spectramr.models.blocks.contrast_conditioning import fuse_contrast_embedding
 from spectramr.models.blocks.grad_checkpointing import GradCheckpointingMixin
 from spectramr.models.blocks.mamba_block import MambaBlock
@@ -60,7 +61,11 @@ class MambaReconstruction(nn.Module):
 
     Architecture:
         Zero-Filled Recon -> [Mamba Refinement -> Data Consistency] x N -> Output
+
+    ``data_consistency``, a solver layer, takes the place of the data-consistency step.
     """
+
+    solver_data_consistency_slot = True
 
     def __init__(
         self,
@@ -73,6 +78,7 @@ class MambaReconstruction(nn.Module):
         spatial_dims=2,
         use_complex_conv=False,
         contrast_emb_dim=None,
+        data_consistency: nn.Module | None = None,
     ):
         """
         Args:
@@ -98,7 +104,9 @@ class MambaReconstruction(nn.Module):
         )
 
         # Physics: Operates in K-Space
-        self.dc_layer = NoiseSimulatingDataConsistency()
+        self.data_consistency = data_consistency
+        if data_consistency is None:
+            self.dc_layer = NoiseSimulatingDataConsistency()
 
     def forward(self, masked_kspace, mask):
         """
@@ -121,6 +129,10 @@ class MambaReconstruction(nn.Module):
         # Convert to model input format (B, 2, H, W)
         x = torch.view_as_real(x_complex).permute(0, 3, 1, 2).contiguous()
 
+        solver = self.data_consistency
+        if solver is not None:
+            inputs = slot_inputs(kspace_complex, mask, None)
+
         # 2. Unrolled Optimization Loop
         for i in range(self.num_iterations):
             # A. Image Space Refinement (Regularization)
@@ -130,7 +142,10 @@ class MambaReconstruction(nn.Module):
 
             # B. K-Space Data Consistency (Physics Constraint)
             # "Reset" the known frequencies to their measured values
-            x = self.dc_layer(x, masked_kspace, mask)
+            if solver is None:
+                x = self.dc_layer(x, masked_kspace, mask)
+            else:
+                x = slot_step(solver, x, inputs)
 
         return x
 

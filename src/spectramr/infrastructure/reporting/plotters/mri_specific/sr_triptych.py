@@ -20,12 +20,15 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from spectramr.infrastructure.reporting.legend import sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure
+from spectramr.infrastructure.reporting.palette import INK, REFERENCE, SERIES
 from spectramr.infrastructure.reporting.plotters._comparison_helpers import (
-    _format_metric_str,
     add_image_panel,
     add_residual_histogram,
     add_residual_panel,
+    case_scores,
+    write_scores,
 )
 from spectramr.infrastructure.reporting.style import save_plot, use_default_style
 
@@ -70,39 +73,40 @@ def make(
     fig, axes = plt.subplots(
         n_rows,
         n_cols,
-        figsize=(n_cols * col_w, n_rows * row_h),
+        figsize=(n_cols * col_w * 0.8, n_rows * row_h * 0.85),
         squeeze=False,
-        gridspec_kw={"wspace": 0.22, "hspace": 0.20},
+        layout="constrained",
     )
     col_titles = [
-        "LR (bicubic-up)",
+        "LR (bicubic)",
         "predicted",
-        "HR ground-truth",
-        "residual (pred − HR)",
-        "residual histogram",
+        "HR target",
+        "pred \u2212 HR",
+        "residuals",
     ]
     if show_spectrum:
-        col_titles.append("radial spectrum")
+        col_titles.append("spectrum")
 
+    scores = []
     for r, case in enumerate(cases):
         lr = np.asarray(case["lr"]).squeeze().astype(float)
         pred = np.asarray(case["pred"]).squeeze().astype(float)
         hr = np.asarray(case["hr"]).squeeze().astype(float)
-        row_label = case.get("name") if r >= 0 else None
+        row_label = case.get("name")
+        scores.append({"case": row_label or r, **case_scores(pred, hr)})
 
         # 1. LR (no metric — it's the input, not a prediction)
         add_image_panel(
             axes[r][0],
             lr,
             title=col_titles[0] if r == 0 else None,
-            row_label=row_label if r >= 0 else None,
+            row_label=row_label,
         )
-        # 2. Predicted (annotate vs HR)
+        # 2. Predicted
         add_image_panel(
             axes[r][1],
             pred,
             title=col_titles[1] if r == 0 else None,
-            metric_str=_format_metric_str(pred, hr),
         )
         # 3. HR ground truth
         add_image_panel(
@@ -129,19 +133,23 @@ def make(
         if show_spectrum:
             ax = axes[r][5]
             for img, label, colour in (
-                (lr, "LR", "#888"),
-                (pred, "pred", "#0072B2"),
-                (hr, "HR", "#000"),
+                (lr, "LR", REFERENCE),
+                (pred, "predicted", SERIES),
+                (hr, "HR", INK),
             ):
                 k, p = _radial_power_spectrum(img)
                 ax.semilogy(k[1:], p[1:], label=label, color=colour, linewidth=0.9)
             if r == 0:
-                ax.set_title(col_titles[5], fontsize=8)
-                ax.legend(frameon=False, fontsize=6, loc="upper right")
-            ax.set_xlabel("|k|", fontsize=7)
-            ax.set_ylabel(r"|F|$^2$", fontsize=7)
-            ax.tick_params(labelsize=6)
+                ax.set_title(col_titles[5], loc="center", fontsize="medium", fontweight="normal")
+            ax.set_xlabel("|k|")
+            ax.set_ylabel(r"|F|$^2$")
+            sparse_ticks(ax, 3)
 
+    if show_spectrum:
+        axes[0][-1].legend(
+            loc="lower left", bbox_to_anchor=(1.0, 0.0), borderaxespad=0.3, handlelength=1.2
+        )
+    write_scores(out_path, scores)
     if metadata is not None:
         stamp_figure(fig, metadata)
     return save_plot(fig, out_path, formats=formats, dpi=dpi, metadata=metadata)

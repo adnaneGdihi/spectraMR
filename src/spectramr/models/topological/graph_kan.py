@@ -102,7 +102,9 @@ class GraphKANLayer(nn.Module):
         # Compute Messages
         # Flatten [B, N, k, 2F] -> [M, 2F]
         msg_flat = msg_in.reshape(-1, msg_in.shape[-1])
-        m_ij = self.kan_msg(msg_flat)  # [M, Out]
+        # The Fourier basis has period 2, so its inputs are bounded to [-1, 1]: unbounded
+        # features alias and double in scale at every layer.
+        m_ij = self.kan_msg(torch.tanh(msg_flat))  # [M, Out]
         m_ij = m_ij.view(B, N, self.k, self.out_features)
 
         # Aggregate
@@ -111,7 +113,7 @@ class GraphKANLayer(nn.Module):
         # Update
         update_in = torch.cat([h, aggr], dim=-1)  # [B, N, In+Out]
         update_flat = update_in.reshape(-1, update_in.shape[-1])
-        h_prime = self.kan_update(update_flat)
+        h_prime = self.kan_update(torch.tanh(update_flat))
         h_prime = h_prime.view(B, N, self.out_features)
 
         # Residual connection if dims match
@@ -152,7 +154,3 @@ class GraphKAN(nn.Module):
 
         out = self.readout(h)
         return out
-
-
-def create_graph_kan() -> GraphKAN:
-    return GraphKAN()

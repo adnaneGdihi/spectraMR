@@ -26,13 +26,21 @@ from typing import Any, ClassVar
 import torch
 
 from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
+from spectramr.infrastructure.physics.signal_models.perfusion_kinetics import (
+    parker_population_aif,
+)
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 
 from .base import PAST_WARMUP
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
+from .engine.terms import Term
 from .reconstruction import ReconstructionTrainingStrategy
 
 
-class PerfusionKineticMappingStrategy(ReconstructionTrainingStrategy):
+class PerfusionKineticMappingStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Fit extended-Tofts ``(Ktrans, ve, vp)`` maps to a measured DCE curve.
 
     Batch contract (emitted by ``data.perfusion``):
@@ -231,22 +239,43 @@ class PerfusionKineticMappingStrategy(ReconstructionTrainingStrategy):
                 "healthy-looking residual — t_s is in SECONDS."
             )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del target_batch, epoch
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):
-            # dict OR TrainingBatch — the canonical pipeline passes the latter.
-            raise ValueError(
-                "PerfusionKineticMappingStrategy requires a mapping batch "
-                f"(dict/TrainingBatch) carrying the DCE series; got {type(batch)!r}."
-            )
+    # The self-supervised arm has no map target, and a curve is not one to grade maps on.
+    target_is_optional: ClassVar[bool] = True
 
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return self._live(
+            Term("loss_tofts_residual", self._tofts_residual, "tofts_residual"),
+            Term(
+                "loss_perfusion_physiological_box",
+                self._physiological_box,
+                "perfusion_physiological_box",
+            ),
+            Term(
+                "loss_perfusion_map_smoothness",
+                lambda ctx: shared_loss("perfusion_map_smoothness")(param_map=ctx.graded.pred),
+                "perfusion_map_smoothness",
+            ),
+        )
+
+    def _tofts_residual(self, ctx: StepContext) -> torch.Tensor:
+        """The forward-modelled curve against the measured one; by keyword, it takes no pair."""
+        ktrans, ve, vp = self._split_parameter_maps(ctx.graded.pred)
+        return shared_loss("tofts_residual", forward_model=self._kinetic_model.fn)(
+            t_s=ctx.prepared.batch_context["t_s"],
+            aif=ctx.prepared.batch_context["aif"],
+            ktrans=ktrans,
+            ve=ve,
+            vp=vp,
+            # The kinetic params broadcast over the leading dims, so time goes last.
+            measured_curve=ctx.prepared.model_input.permute(0, 2, 3, 1),
+        )
+
+    def _physiological_box(self, ctx: StepContext) -> torch.Tensor:
+        ktrans, ve, vp = self._split_parameter_maps(ctx.graded.pred)
+        return shared_loss("perfusion_physiological_box")(ktrans=ktrans, ve=ve, vp=vp)
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
         curve = batch["input"]  # [B, T, H, W]
         time_axis = batch.get("t_s")
         if time_axis is None:
@@ -258,16 +287,6 @@ class PerfusionKineticMappingStrategy(ReconstructionTrainingStrategy):
         if time_axis.ndim != 1:
             raise ValueError(f"'t_s' must be a 1-D [T] time axis; got {tuple(time_axis.shape)}.")
         self._check_time_axis(time_axis)
-
-        from spectramr.infrastructure.physics.signal_models.perfusion_kinetics import (
-            parker_population_aif,
-        )
-        from spectramr.models.losses.perfusion_losses import (
-            PerfusionMapSmoothnessLoss,
-            PerfusionPhysiologicalBoxLoss,
-            ToftsResidualLoss,
-        )
-
         if self._aif_source == "measured":
             aif = batch.get("aif")
             if aif is None:
@@ -278,59 +297,12 @@ class PerfusionKineticMappingStrategy(ReconstructionTrainingStrategy):
                 )
         else:
             aif = parker_population_aif(time_axis)
+        return PreparedInputs(
+            curve, batch_context={"target": batch.get("kinetic_maps"), "t_s": time_axis, "aif": aif}
+        )
 
-        maps = self.predict_parameter_maps(curve)
-        ktrans, ve, vp = self._split_parameter_maps(maps)
-
-        components: dict[str, torch.Tensor] = {}
-        total = maps.new_zeros(())
-
-        # EVERY call below is BY KEYWORD. ToftsResidualLoss.forward is
-        # (t_s, aif, ktrans, ve, vp, measured_curve) — six positional tensors,
-        # NOT (pred, target). Through ComposedLoss it would bind pred -> t_s and
-        # target -> aif and raise a shape error that reads like a data bug.
-        lambda_tofts = self._live_loss_weight("tofts_residual")
-        lambda_box = self._live_loss_weight("perfusion_physiological_box")
-        lambda_smooth = self._live_loss_weight("perfusion_map_smoothness")
-        if lambda_tofts > 0.0:
-            # [B, T, H, W] -> [B, H, W, T]: extended_tofts_forward broadcasts the
-            # kinetic params over the leading dims and puts time LAST.
-            measured = curve.permute(0, 2, 3, 1)
-            loss_tofts = ToftsResidualLoss(forward_model=self._kinetic_model.fn)(
-                t_s=time_axis,
-                aif=aif,
-                ktrans=ktrans,
-                ve=ve,
-                vp=vp,
-                measured_curve=measured,
-            )
-            components["loss_tofts_residual"] = loss_tofts.detach()
-            total = total + lambda_tofts * loss_tofts
-
-        if lambda_box > 0.0:
-            loss_box = PerfusionPhysiologicalBoxLoss()(ktrans=ktrans, ve=ve, vp=vp)
-            components["loss_perfusion_physiological_box"] = loss_box.detach()
-            total = total + lambda_box * loss_box
-
-        if lambda_smooth > 0.0:
-            loss_smooth = PerfusionMapSmoothnessLoss()(param_map=maps)
-            components["loss_perfusion_map_smoothness"] = loss_smooth.detach()
-            total = total + lambda_smooth * loss_smooth
-
-        # Fold the declarative losses.image_losses block ONLY when a supervised
-        # map target exists. Image losses grade a (pred, target) pair, and the
-        # self-supervised DCE arm has no target — folding against the measured
-        # CURVE would grade parameter maps against a concentration series
-        # (pitfall #18).
-        maps_target = batch.get("kinetic_maps")
-        if maps_target is not None:
-            folded = self._apply_builder_image_losses(maps, maps_target, components)
-            if folded is not None:
-                total = total + folded
-
-        self._last_prediction = maps
-        self._last_target = maps_target
-        return {"g_total_loss": total, **components}
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        return Prediction(self.predict_parameter_maps(prepared.model_input))
 
     def _validation_forward(
         self,

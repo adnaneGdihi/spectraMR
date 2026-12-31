@@ -295,3 +295,13 @@ def test_accelerations_get_their_own_rows(tmp_path):
         pd.DataFrame(), tmp_path / "g.pdf", per_call_df=frame, formats=("pdf",)
     )
     assert res is not None and res.exists()
+
+
+def test_many_metrics_are_capped_unless_asked_for(tmp_path):
+    from spectramr.infrastructure.reporting.plotters.qc import group_strip
+
+    names = [f"val_ring_nrmse_mid{i}" for i in range(12)] + ["val_psnr", "val_psnr_8x"]
+    series = {n: (np.arange(5.0), None, None) for n in names}
+    drawn = group_strip._leading(series)
+    assert drawn[0] == "val_psnr" and len(drawn) == group_strip.MAX_METRICS
+    assert "val_psnr_8x" not in drawn

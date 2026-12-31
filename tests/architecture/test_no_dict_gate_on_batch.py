@@ -34,9 +34,9 @@ _TEXT = "error-message text only"
 ALLOWED: dict[tuple[str, str], tuple[int, str]] = {
     ("adversarial_robustness_strategy.py", "_with_input"): (1, _TB),
     ("base_support/loss_orchestration.py", "_resolve_legacy_batch"): (1, "returns a dict unchanged, resolves any other shape"),
-    ("bloch_consistent_denoising_strategy.py", "_compute_losses_impl"): (1, _TEXT),
-    ("cross_contrast_kspace_diffusion_strategy.py", "_compute_losses_impl"): (1, _TEXT),
-    ("multi_param_mapping_strategy.py", "_compute_losses_impl"): (1, _TEXT),
+    ("bloch_consistent_denoising_strategy.py", "_step_inputs"): (1, _TEXT),
+    ("cross_contrast_kspace_diffusion_strategy.py", "_step_inputs"): (1, _TEXT),
+    ("multi_param_mapping_strategy.py", "_map_losses"): (1, _TEXT),
     ("conformal_calibration_strategy.py", "_chained_calibration_batch"): (1, _RAW),
     ("disentangled_strategy.py", "validation_step"): (1, "else leg unpacks a TrainingBatch"),
     ("domain_adaptation.py", "unpack_balancer_batch"): (1, "any non-dict, TrainingBatch included, passes to _unpack_batch"),

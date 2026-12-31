@@ -22,9 +22,9 @@ def test_conv_stem_rejects_non_power_of_two(patch_size: int) -> None:
 
 
 def test_factory_builds_conv_stem_vit_and_forward_runs() -> None:
-    from spectramr.models.factories.model_factory import ModelFactory
+    from spectramr.models.construction.construct import construct_generator
 
-    model = ModelFactory().create_generator(
+    model = construct_generator(
         "vision_transformer",
         in_channels=1,
         out_channels=1,

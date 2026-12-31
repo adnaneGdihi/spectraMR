@@ -78,7 +78,7 @@ def _settings(tmp_path: Path, dataset_type: str, source: str = "") -> TrainingSe
         model: {{model_type: standard_unet, in_channels: 1, out_channels: 1}}
         training: {{training_mode: reconstruction, epochs: 1}}
         optimization: {{optimizer: {{type: adam, learning_rate: 0.001}}}}
-        logging: {{sinks: {{dir: {tmp_path / "logs"}}}, tensorboard_enabled: false}}
+        logging: {{sinks: {{dir: {tmp_path / "logs"}}}}}
         data: {{dataset_type: {dataset_type}, {source}sampling: {{patch_size: [32, 32, 1]}}, loader: {{batch_size: 2}}}}
         """)
     )
@@ -177,12 +177,15 @@ def test_the_default_role_is_training() -> None:
 _CALLERS: dict[str, tuple[int, str | None]] = {
     "infrastructure/builders/directors/test_split.py": (1, "EVALUATION"),  # build_test_loader
     "pipelines/infer_director.py": (1, "EVALUATION"),  # run_infer_through_director
+    "pipelines/session_export.py": (1, "TRAINING"),  # export_sessions: the arm's own validation split
     "infrastructure/training/builders/data_builder.py": (2, "TRAINING"),
     "pipelines/make.py": (2, "TRAINING"),  # make_dataset, make_dataloader
     "shared/utils/data_utils.py": (1, "TRAINING"),  # get_sample_batch
     "infrastructure/checkpoint_ops/runner_io.py": (1, None),  # build_loaders: the role is the table's
     # the train and the per-site validation sub-director builds
     "infrastructure/builders/directors/multi_domain.py": (2, "TRAINING"),
+    # both sides of data.mixed, and both item kinds of scanner_twin.item_mix
+    "infrastructure/builders/directors/mixed.py": (4, "TRAINING"),
 }
 _OUT_OF_SCOPE: set[str] = set()
 

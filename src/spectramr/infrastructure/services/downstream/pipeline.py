@@ -57,7 +57,11 @@ class DownstreamEvaluationPipeline:
         *,
         keep_per_sample: bool = False,
     ) -> dict[str, DownstreamMetricResult]:
-        """Aggregate metrics across all reconstruction / ground-truth pairs."""
+        """Aggregate metrics across all reconstruction / ground-truth pairs.
+
+        Raises:
+            ValueError: If the two streams differ in length.
+        """
         results: dict[str, DownstreamMetricResult] = {
             a.task_name: DownstreamMetricResult(task_name=a.task_name, n_samples=0, metrics={})
             for a in self._adapters
@@ -65,7 +69,7 @@ class DownstreamEvaluationPipeline:
         agg: dict[str, dict[str, float]] = {a.task_name: {} for a in self._adapters}
         n: dict[str, int] = {a.task_name: 0 for a in self._adapters}
 
-        for recon, gt in zip(reconstructions, ground_truths, strict=False):
+        for recon, gt in zip(reconstructions, ground_truths, strict=True):
             for adapter in self._adapters:
                 m = adapter.compute_metric(recon, gt)
                 if keep_per_sample:

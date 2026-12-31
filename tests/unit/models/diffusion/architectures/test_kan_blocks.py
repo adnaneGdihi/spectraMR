@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import inspect
 
+import pytest
+import torch
+
 from spectramr.models.diffusion.architectures import kan_blocks
 from spectramr.models.diffusion.architectures.kan_blocks import (
     DoubleConvWithKAN,
@@ -35,3 +38,18 @@ def test_only_the_set_options_reach_the_kan_layer(monkeypatch) -> None:
     assert seen and all(
         k == {"kernel_size": 3, "padding": 1, "grid_size": 3, "dropout": 0.2} for k in seen
     )
+
+
+@pytest.mark.parametrize("kan_type", ["FastKAN", "WavKAN"])
+def test_kan_unet_reads_its_timestep_and_condition(kan_type) -> None:
+    """The KAN blocks took ``t_emb`` and dropped it, so the denoiser was blind to t."""
+    torch.manual_seed(0)
+    net = RefinedKANUNet(1, 1, base_dim=8, kan_type=kan_type, cond_channels=1).eval()
+    x, cond = torch.randn(1, 1, 32, 32), torch.randn(1, 1, 32, 32)
+    with torch.no_grad():
+        early, late = (net(x, torch.tensor([t]), cond) for t in (5, 800))
+        other = net(x, torch.tensor([5]), cond * 3 + 1)
+    assert (early - late).abs().mean() > 1e-4
+    assert (early - other).abs().mean() > 1e-6
+    net(x, torch.tensor([5])).square().mean().backward()
+    assert net.time_mlp[1].weight.grad.abs().sum() > 0  # ty: ignore[missing-union-attribute, not-callable]

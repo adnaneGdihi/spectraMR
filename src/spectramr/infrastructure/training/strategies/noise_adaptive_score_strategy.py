@@ -22,7 +22,7 @@ References: Karras et al., NeurIPS 2022 (EDM); Song et al., ICLR 2021 (score SDE
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, ClassVar, cast
 
@@ -31,11 +31,15 @@ from torch import nn
 
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.diffusion.edm_schedule import (
     edm_loss_weight,
     edm_preconditioning_coefficients,
 )
 
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin
+from .listed_loss_build import pair_term
 from .reconstruction import ReconstructionTrainingStrategy
 from .rng_streams import validation_generator
 
@@ -44,7 +48,7 @@ from .rng_streams import validation_generator
 _DEFAULT_SAMPLER_STEPS = 50
 
 
-class NoiseAdaptiveScoreStrategy(ReconstructionTrainingStrategy):
+class NoiseAdaptiveScoreStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """sigma-conditioned, measurement-conditioned VE-SDE score-matching strategy."""
 
     capabilities = replace(
@@ -52,6 +56,10 @@ class NoiseAdaptiveScoreStrategy(ReconstructionTrainingStrategy):
     )
 
     #: Loss ownership: the DSM term is inline; declared image losses fold onto D(x_sigma; sigma, y).
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "score_matching": "image_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"score_matching"})
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = True
     #: The step scores D at a random sigma, so it reports no train_* metrics.
@@ -121,15 +129,21 @@ class NoiseAdaptiveScoreStrategy(ReconstructionTrainingStrategy):
             )
         return batch_context, cond
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        gen = self._time_conditioned_generator()
-        batch_context, cond = self._conditioning_input(input_batch, target_batch, **kwargs)
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (pair_term(self, "loss_score_dsm", "score_matching", self._dsm_operands),)
+
+    def _dsm_operands(self, ctx: StepContext) -> tuple[torch.Tensor, ...]:
+        """The denoised pair and the EDM weight times the local SNR squared."""
+        x0, sigma = ctx.target, ctx.prepared.batch_context["sigma"]
+        weight = edm_loss_weight(sigma, self.sigma_data).view((-1,) + (1,) * (x0.dim() - 1))
+        snr_map = ctx.prepared.batch_context["snr_map"].to(x0.device)
+        return ctx.graded.pred, x0, weight * (snr_map**2).clamp_min(1e-6)
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        self._time_conditioned_generator()  # refuses a generator without a time input
+        batch_context, cond = self._conditioning_input(
+            step.input_batch, step.target_batch, **step.extras
+        )
         x0 = batch_context["hr"]
         if x0.shape[0] != cond.shape[0] or x0.shape[2:] != cond.shape[2:]:
             raise ValueError(
@@ -142,13 +156,26 @@ class NoiseAdaptiveScoreStrategy(ReconstructionTrainingStrategy):
                 f"target has {x0.shape[1]} channels but model.out_channels is "
                 f"{self.config.model.out_channels}; the score is defined on the target's space."
             )
-
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
+        snr_map = read_batch_field(batch, "snr_map")
+        if snr_map is None:
+            raise ValueError(
+                "noise_adaptive_score requires batch['snr_map']; no data producer emits it, so "
+                "the noise-adaptive weighting would be silently skipped."
+            )
         sigma = self._sample_sigma(x0.shape[0], x0.device)
         x_sigma = x0 + sigma.view((-1,) + (1,) * (x0.dim() - 1)) * torch.randn_like(x0)
-        denoised, model_input = self._denoise(gen, x_sigma, sigma, cond)
+        return PreparedInputs(
+            x_sigma,
+            batch_context={"target": x0, "sigma": sigma, "cond": cond, "snr_map": snr_map},
+        )
 
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        x_sigma, context = prepared.model_input, prepared.batch_context
+        gen = self._time_conditioned_generator()
+        denoised, model_input = self._denoise(gen, x_sigma, context["sigma"], context["cond"])
         self._declare_model_input(
-            {"model_input": model_input, "noised": x_sigma, "target": x0},
+            {"model_input": model_input, "noised": x_sigma, "target": context["target"]},
             in_kspace_keys=set(),
             extra={
                 "model_input_key": "model_input",
@@ -163,26 +190,7 @@ class NoiseAdaptiveScoreStrategy(ReconstructionTrainingStrategy):
                 ),
             },
         )
-
-        weight = edm_loss_weight(sigma, self.sigma_data).view((-1,) + (1,) * (x0.dim() - 1))
-        per_pixel = weight * (denoised - x0).pow(2)
-        snr_map = read_batch_field(self._resolve_legacy_batch(input_batch, kwargs), "snr_map")
-        if snr_map is None:
-            raise ValueError(
-                "noise_adaptive_score requires batch['snr_map']; no data producer emits it, so "
-                "the noise-adaptive weighting would be silently skipped."
-            )
-        per_pixel = per_pixel * (snr_map.to(per_pixel.device) ** 2).clamp_min(1e-6)
-        dsm = per_pixel.mean()
-
-        components: dict[str, torch.Tensor] = {"loss_score_dsm": dsm.detach()}
-        total = dsm
-        aux = self._apply_builder_image_losses(denoised, x0, components)
-        if aux is not None:
-            total = total + aux
-        self._last_prediction = denoised
-        self._last_target = x0
-        return {"g_total_loss": total, "loss": total, **components}
+        return Prediction(denoised)
 
     def _validation_sampler_steps(self) -> int:
         """``validation.sampling.steps`` when declared, else the sampler default."""

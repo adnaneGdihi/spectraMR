@@ -42,8 +42,6 @@ def _base_sections() -> dict:
     """Return the always-required sections (no ``model`` block)."""
     return {
         "data": {
-            "train_path": "/tmp/train",
-            "val_path": "/tmp/val",
             "loader": {"batch_size": 2},
         },
         "optimization": {"optimizer": {"learning_rate": 1e-4}},
@@ -557,15 +555,13 @@ class TestExecutionLedgerIntegration:
         block = "undersampling"
         """DEFECT: the issue #550 mechanism, through the real loader.
 
-        ``AccelerationConfigSchema`` is ``extra="ignore"``, so a key it does not
-        declare is discarded while the YAML still shows it. That is exactly how
-        ``min_center_fraction`` went missing and made the #534 ladder fix inert.
+        A key of ``DEAD_KEYS`` is discarded while the YAML still shows it.
         The drop is recorded at its dotted path under ``undersampling:``.
         """
         from spectramr.core.execution_ledger import ExecutionLedger, SubstitutionClass
 
         data = copy.deepcopy(self.BASE)
-        data[block] = {"center_fraction": 0.08, "min_centre_fraction": 0.02}
+        data[block] = {"center_fraction": 0.08, "profile_memory": True}
 
         ledger = ExecutionLedger.begin_run(source="defect")
         TrainingSettings.settings_from_dict(data)
@@ -575,9 +571,9 @@ class TestExecutionLedgerIntegration:
             for s in ledger.substitutions
             if s.class_id is SubstitutionClass.EXTRA_IGNORE_DROPPED
         ]
-        hit = [s for s in dropped if s.path == f"{block}.min_centre_fraction"]
+        hit = [s for s in dropped if s.path == f"{block}.profile_memory"]
         assert hit, [s.path for s in dropped]
-        assert hit[0].requested == 0.02
+        assert hit[0].requested is True
         assert hit[0].severity == "error"
 
     def test_injected_defaults_are_counted_not_itemised(self):
@@ -995,6 +991,13 @@ class TestHeldoutJudgeNeedsTheKspaceSeam:
         with pytest.raises(ValidationError, match="a held-out judge metric is read only"):
             TrainingSettings(**cfg)
 
+    def test_the_guide_gain_needs_cold_kspace_diffusion(self):
+        compute = ["ring_guide_gain_high_unmeasured"]
+        cfg = self._cfg("kspace_cold_diffusion", knob=False, compute=compute)
+        assert TrainingSettings(**cfg).data.emit_heldout_repetitions is False
+        with pytest.raises(ValidationError, match="placebo-guide forward"):
+            TrainingSettings(**self._cfg("unet", knob=False, compute=compute))
+
     @pytest.mark.parametrize(
         ("kwargs", "match"),
         [
@@ -1008,6 +1011,13 @@ class TestHeldoutJudgeNeedsTheKspaceSeam:
     def test_refused_on_any_other_model(self, kwargs, match):
         with pytest.raises(ValidationError, match=match):
             TrainingSettings(**self._cfg("unet", **kwargs))
+
+    @pytest.mark.parametrize("name", ["rep_cross_error", "rep_heldout_error"])
+    def test_a_repetition_metric_needs_the_knob_on_any_model(self, name):
+        accepted = self._cfg("unet", knob=True, compute=[name])
+        assert TrainingSettings(**accepted).data.emit_heldout_repetitions is True
+        with pytest.raises(ValidationError, match=r"set data\.emit_heldout_repetitions"):
+            TrainingSettings(**self._cfg("unet", knob=False, compute=[name]))
 
     @pytest.mark.parametrize(
         "name",

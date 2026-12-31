@@ -8,7 +8,6 @@ through ``SamplerRegistry``; an oracle two-head stub observes every call.
 from __future__ import annotations
 
 import inspect
-
 from types import SimpleNamespace
 
 import pytest
@@ -17,13 +16,17 @@ import torch.nn as nn
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.services.metric_keys import early_stop_monitor_candidates
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.rng_streams import validation_seed
-from spectramr.infrastructure.training.strategies.score_field_undersampling import score_field_mask_seed
+from spectramr.infrastructure.training.strategies.score_field_undersampling import (
+    score_field_mask_seed,
+)
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
 from spectramr.models.diffusion.samplers.annealed_langevin_dc import (
     AnnealedLangevinDCSampler,
     interleaved_to_complex,
 )
+from tests.utils.weight_table_stub import weight_table
 
 
 class _OracleScoreField(nn.Module):
@@ -76,6 +79,8 @@ def _strategy(model: nn.Module, phase_encode_axis=None, **us_over):
     strat.device = torch.device("cpu")
     strat.env = SimpleNamespace(models={"generator": model}, generator=model, config=config)
     strat.adapter_chains = {}
+    strat.loop_state = LoopState()
+    strat._loss_weight_table = weight_table({"score_matching": 1.0, "conditional_score_matching": 1.0})
     strat.sigma_min, strat.sigma_max, strat.cond_dim = 1e-3, 1.0, 5
     strat.val_num_levels, strat.val_steps_per_level, strat.val_step_size = 5, 3, 0.3
     return strat

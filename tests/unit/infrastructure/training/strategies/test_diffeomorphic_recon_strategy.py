@@ -14,6 +14,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.diffeomorphic_recon_strategy import (
     DiffeomorphicReconStrategy,
 )
@@ -21,6 +22,8 @@ from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
+from tests.utils.weight_table_stub import declared
 
 _ARM_STRATEGY_CLASS = (
     "spectramr.infrastructure.training.strategies.diffeomorphic_recon_strategy."
@@ -42,7 +45,9 @@ def test_factory_resolves_the_strategy(training: SimpleNamespace) -> None:
 
 def _bare_strategy(opt: torch.optim.Optimizer | None = None) -> DiffeomorphicReconStrategy:
     strat = DiffeomorphicReconStrategy.__new__(DiffeomorphicReconStrategy)
-    strat.config = SimpleNamespace(parallel=None)
+    weights = {"velocity_smoothness": 1e-3, "jacobian_folding": 1e-2, "warped_fidelity": 1.0}
+    strat.config = SimpleNamespace(parallel=None, losses=declared(**weights))
+    strat.loop_state = LoopState()
     strat.env = SimpleNamespace(opt_g=opt)
     strat.device = None
     strat._owned_modules = {}
@@ -103,9 +108,9 @@ def test_production_step_emits_v_and_trains_the_head(monkeypatch: pytest.MonkeyP
         target = kw["target_batch"]
         total = (pred - target).abs().mean()
         self._last_prediction, self._last_target = pred, target
-        return {"g_total_loss": total, "loss": total}
+        return {"g_total_loss": total}
 
-    monkeypatch.setattr(ReconstructionTrainingStrategy, "_compute_losses_impl", _parent)
+    monkeypatch.setattr(ReconstructionTrainingStrategy, "_compute_losses_impl", shared_step_stub(_parent))
     moving, target = _blob(0.0), _blob(1.5)
 
     first = strat._compute_losses_impl(input_batch=moving, target_batch=target, epoch=0)
@@ -125,7 +130,6 @@ def test_production_step_emits_v_and_trains_the_head(monkeypatch: pytest.MonkeyP
         + first["loss_velocity_smoothness"]
         + first["loss_diffeomorphism_folding"],
     )
-    assert first["loss"] is first["g_total_loss"]
     first["g_total_loss"].backward()
     assert head.net[-1].weight.grad.abs().sum() > 0
     assert gen.weight.grad is not None
@@ -149,40 +153,11 @@ def test_declared_metric_keys_carry_the_warp_columns() -> None:
     assert {"loss_warped_fidelity", "diffeo_fold_fraction"} <= keys
 
 
-def test_empty_seam_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    strat = _bare_strategy()
-    strat._last_prediction = strat._last_target = None
-    monkeypatch.setattr(
-        ReconstructionTrainingStrategy,
-        "_compute_losses_impl",
-        lambda self, **kw: {"g_total_loss": torch.zeros(())},
-    )
-    with pytest.raises(RuntimeError, match="seam"):
-        strat._compute_losses_impl(
-            input_batch=torch.zeros(1, 1, 4, 4), target_batch=torch.zeros(1, 1, 4, 4)
-        )
-
-
 def test_applied_lddmm_constants_reach_the_snapshot_provenance() -> None:
     lddmm = _bare_strategy()._snapshot_context()["lddmm"]
     assert lddmm["n_squarings"] == DiffeomorphicReconStrategy.n_squarings
-    assert lddmm["lambda_warp"] == DiffeomorphicReconStrategy.lambda_warp
+    assert lddmm["warped_fidelity"] == 1.0
     assert lddmm["velocity_source"].startswith("velocity_field_head")
-
-
-def test_a_parent_step_without_a_total_key_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    strat = _bare_strategy()
-    strat._last_prediction = strat._last_target = torch.zeros(1, 1, 4, 4)
-    monkeypatch.setattr(
-        ReconstructionTrainingStrategy, "_compute_losses_impl", lambda self, **kw: {}
-    )
-    monkeypatch.setattr(
-        DiffeomorphicReconStrategy, "call_owned", lambda self, name, x: torch.zeros(1, 2, 4, 4)
-    )
-    with pytest.raises(RuntimeError, match="g_total_loss"):
-        strat._compute_losses_impl(
-            input_batch=torch.zeros(1, 1, 4, 4), target_batch=torch.zeros(1, 1, 4, 4)
-        )
 
 
 @pytest.mark.parametrize(

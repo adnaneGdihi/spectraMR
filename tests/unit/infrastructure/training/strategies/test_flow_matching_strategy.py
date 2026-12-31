@@ -20,6 +20,8 @@ from spectramr.infrastructure.training.strategies.flow_matching_strategy import 
     FlowMatchingStrategy,
 )
 from tests.utils.mock_environment import create_mock_training_env
+from tests.utils.weight_table_stub import declare
+from tests.utils.weight_table_stub import declared as loss_block
 
 
 @pytest.fixture
@@ -138,12 +140,13 @@ class TestFlowMatchingLoss:
 
     def test_loss_dict_keys_and_scalars(self, training_env):
         strategy = FlowMatchingStrategy(env=training_env)
+        declare(strategy, velocity_matching=1.0)
         target = torch.randn(2, 1, 16, 16)
         losses = strategy._compute_losses_impl(target_batch=target, epoch=0)
 
-        assert "loss_total" in losses
+        assert "g_total_loss" in losses
         assert "loss_fm_velocity" in losses
-        for key in ("loss_total", "loss_fm_velocity"):
+        for key in ("g_total_loss", "loss_fm_velocity"):
             assert isinstance(losses[key], torch.Tensor)
             assert losses[key].dim() == 0  # scalar
 
@@ -167,13 +170,14 @@ class TestFlowMatchingLoss:
                 return self.owner._true_velocity
 
         strategy = FlowMatchingStrategy(env=training_env)
+        declare(strategy, velocity_matching=1.0)
         exact = ExactVelocity(strategy)
         strategy.env.models["generator"] = exact
         strategy.env.generator = exact
 
         target = torch.randn(2, 1, 16, 16)
         losses = strategy._compute_losses_impl(target_batch=target, epoch=0)
-        assert losses["loss_total"].item() < 1e-10
+        assert losses["g_total_loss"].item() < 1e-10
 
     @pytest.mark.parametrize(
         ("generator_present", "batch", "named"),
@@ -184,6 +188,7 @@ class TestFlowMatchingLoss:
     ):
         """A zero loss here would train nothing and report success."""
         strategy = FlowMatchingStrategy(env=training_env)
+        declare(strategy, velocity_matching=1.0)
         if not generator_present:
             strategy.env.models["generator"] = None
             strategy.env.generator = None
@@ -196,6 +201,7 @@ class TestProbabilityFlowODESampler:
 
     def test_sample_shape_preserved(self, training_env):
         strategy = FlowMatchingStrategy(env=training_env)
+        declare(strategy, velocity_matching=1.0)
         x0 = torch.randn(3, 1, 8, 8)
 
         def v(x, t):
@@ -207,6 +213,7 @@ class TestProbabilityFlowODESampler:
     def test_euler_constant_velocity_exact(self, training_env):
         """For a constant field v=c, Euler is exact: x(1) = x0 + c."""
         strategy = FlowMatchingStrategy(env=training_env)
+        declare(strategy, velocity_matching=1.0)
         x0 = torch.zeros(2, 1, 4, 4)
         c = 2.5
 
@@ -224,6 +231,7 @@ class TestProbabilityFlowODESampler:
         x(1) = x0 + integral_0^1 t dt = x0 + 0.5.
         """
         strategy = FlowMatchingStrategy(env=training_env)
+        declare(strategy, velocity_matching=1.0)
         x0 = torch.zeros(1, 1, 2, 2)
 
         def v(x, t):
@@ -238,6 +246,7 @@ class TestProbabilityFlowODESampler:
     def test_heun_more_accurate_than_euler(self, training_env):
         """Heun (2nd order) beats Euler on the same time-varying field."""
         strategy = FlowMatchingStrategy(env=training_env)
+        declare(strategy, velocity_matching=1.0)
         x0 = torch.zeros(1, 1, 2, 2)
 
         def v(x, t):
@@ -251,6 +260,7 @@ class TestProbabilityFlowODESampler:
     def test_unknown_method_raises(self, training_env):
         """No silent fallback for an unknown integrator (pitfall #9)."""
         strategy = FlowMatchingStrategy(env=training_env)
+        declare(strategy, velocity_matching=1.0)
         x0 = torch.zeros(1, 1, 2, 2)
         with pytest.raises(ValueError, match="method"):
             strategy.sample(lambda x, t: x, x0, n_steps=2, method="rk4")
@@ -287,6 +297,7 @@ class TestTimeConditioningDispatch:
                 raise TypeError("genuine in-forward bug")
 
         strategy = FlowMatchingStrategy(env=training_env)
+        declare(strategy, velocity_matching=1.0)
         buggy = _BuggyTimeGen()
         strategy.env.models["generator"] = buggy
         strategy.env.generator = buggy
@@ -309,6 +320,7 @@ def _bare_fm(recorder: dict) -> FlowMatchingStrategy:
     """`_compute_losses_impl` with only the seams it reads stubbed."""
     s = object.__new__(FlowMatchingStrategy)
     s.loop_state = LoopState()
+    s.config = SimpleNamespace(losses=loss_block(velocity_matching=1.0))
     s.device = torch.device("cpu")
     s._resolve_legacy_batch = lambda input_batch, kwargs: input_batch  # type: ignore[method-assign]
 
@@ -378,6 +390,7 @@ class _CondGen(torch.nn.Module):
 def _cond_fm(recorder: dict) -> FlowMatchingStrategy:
     s = object.__new__(FlowMatchingStrategy)
     s.loop_state = LoopState()
+    s.config = SimpleNamespace(losses=loss_block(velocity_matching=1.0))
     s.device = torch.device("cpu")
     s._resolve_legacy_batch = lambda input_batch, kwargs: input_batch  # type: ignore[method-assign]
     s.env = MagicMock()
@@ -393,12 +406,12 @@ def test_a_conditional_velocity_is_trained_on_the_input(declared) -> None:
     y = torch.randn(2, 1, 8, 8, 1)
 
     torch.manual_seed(0)
-    a = s._compute_losses_impl(input_batch={"target": x1, "input": y}, target_batch=x1, epoch=0)["loss_total"]
+    a = s._compute_losses_impl(input_batch={"target": x1, "input": y}, target_batch=x1, epoch=0)["g_total_loss"]
     assert rec["condition"].shape == (2, 1, 8, 8)
     torch.testing.assert_close(rec["condition"], y[..., 0])
     assert rec["t"].shape == (2,)
     torch.manual_seed(0)
-    b = s._compute_losses_impl(input_batch={"target": x1, "input": 5 * y}, target_batch=x1, epoch=0)["loss_total"]
+    b = s._compute_losses_impl(input_batch={"target": x1, "input": 5 * y}, target_batch=x1, epoch=0)["g_total_loss"]
     assert not torch.allclose(a, b)
     tensors, _, _ = declared()
     assert torch.equal(tensors["condition"], rec["condition"])
@@ -435,6 +448,7 @@ def test_validation_samples_the_flow_under_the_ulf_input(training_env) -> None:
 
     gen.generate = _spy  # type: ignore[method-assign]
     strategy = FlowMatchingStrategy(env=training_env)
+    declare(strategy, velocity_matching=1.0)
     strategy.env.models["generator"] = gen
     strategy.env.generator = gen
     y = torch.randn(2, 1, 16, 16)
@@ -446,14 +460,7 @@ def test_validation_samples_the_flow_under_the_ulf_input(training_env) -> None:
 
 
 def _image_cfg(weight: float) -> SimpleNamespace:
-    entry = SimpleNamespace(name="l1", weight=weight, enabled=True, role="target")
-    return SimpleNamespace(
-        losses=SimpleNamespace(
-            image_losses=[entry],
-            # past warm-up: l1 is warm-up gated by default and the fold obeys the gate
-            reconstruction=SimpleNamespace(warmup_iterations=0, warmup_losses=None),
-        )
-    )
+    return SimpleNamespace(losses=loss_block(l1=weight, velocity_matching=1.0))
 
 
 class _RecordingLoss:
@@ -475,7 +482,7 @@ def test_flow_matching_declared_image_loss_is_folded_onto_the_endpoint_estimate(
     s_off = _bare_fm({})
     s_off.config = _image_cfg(weight)
     s_off.env.losses = {}
-    loss_off = s_off._compute_losses_impl(target_batch=x1)["loss_total"]
+    loss_off = s_off._compute_losses_impl(target_batch=x1)["g_total_loss"]
 
     torch.manual_seed(1)
     s_on = _bare_fm({})
@@ -487,7 +494,7 @@ def test_flow_matching_declared_image_loss_is_folded_onto_the_endpoint_estimate(
     assert "loss_l1" in out
     ((pred, target),) = l1.calls
     assert torch.equal(target, x1), "the endpoint estimate is compared with the data endpoint x1"
-    assert torch.allclose(out["loss_total"] - loss_off, weight * (pred - x1).abs().mean())
+    assert torch.allclose(out["g_total_loss"] - loss_off, weight * (pred - x1).abs().mean())
 
 
 def test_validation_start_noise_is_seeded_and_the_training_rng_is_untouched() -> None:
@@ -514,6 +521,7 @@ def test_validation_steps_come_from_training_flow(training_env, declared, expect
     from spectramr.config.schemas.training.flow import FlowConfig
 
     strategy = FlowMatchingStrategy(env=training_env)
+    declare(strategy, velocity_matching=1.0)
     strategy.config.training.flow = None if declared is None else FlowConfig(num_inference_steps=declared)
     seen: list[int] = []
 

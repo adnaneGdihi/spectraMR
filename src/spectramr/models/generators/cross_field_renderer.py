@@ -20,22 +20,11 @@ from typing import Any
 import torch
 from torch import nn
 
+from spectramr.models.blocks.double_conv import gn_double_conv
 from spectramr.models.blocks.field_film_modulation import FieldFiLMBlock
 from spectramr.models.registry import register_model
 
 _N_CONTRAST = 3  # T1w, T2w, T2-FLAIR
-
-
-def _conv_block(cin: int, cout: int) -> nn.Sequential:
-    g = min(8, cout)
-    return nn.Sequential(
-        nn.Conv2d(cin, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-        nn.Conv2d(cout, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-    )
 
 
 @register_model(
@@ -59,16 +48,16 @@ class AnatomyFieldRenderer(nn.Module):
                 "AnatomyFieldRenderer is magnitude-only (1->1); "
                 f"got in={in_channels}, out={out_channels}."
             )
-        self.encoder_in = _conv_block(in_channels, width)
+        self.encoder_in = gn_double_conv(in_channels, width)
         self.encoder_film = FieldFiLMBlock(num_channels=width, sequence_dim=1)
         self.encoder_out = nn.Sequential(
-            _conv_block(width, width),
+            gn_double_conv(width, width),
             nn.Conv2d(width, latent_channels, 1),
         )
-        self.decoder_in = _conv_block(latent_channels, width)
+        self.decoder_in = gn_double_conv(latent_channels, width)
         self.film = FieldFiLMBlock(num_channels=width, sequence_dim=_N_CONTRAST)
         self.decoder_out = nn.Sequential(
-            _conv_block(width, width),
+            gn_double_conv(width, width),
             nn.Conv2d(width, out_channels, 1),
         )
 

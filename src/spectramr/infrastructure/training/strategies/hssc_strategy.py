@@ -44,8 +44,18 @@ from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.physics.dc_settings import resolve_effective_dc
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.hermitian import enforce_hermitian
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+    own_loss_computer,
+)
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
 )
@@ -54,7 +64,7 @@ from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
 
 
-class HSSCStrategy(BaseTrainingStrategy):
+class HSSCStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Hilbert State-Space k-space Completion (Spec §8).
 
     The **registered generator model** owns the sequence-to-sequence map,
@@ -181,33 +191,25 @@ class HSSCStrategy(BaseTrainingStrategy):
         self.env.generator.train()
         return metrics
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Run the HSSC forward + DC + Hermitian + loss."""
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        context = {"batch": step.extras.get("batch"), "target": step.target_batch}
+        return PreparedInputs(step.input_batch, batch_context=context)
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        return Prediction(self._reconstruct(prepared.model_input, prepared.batch_context["batch"]))
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
         # The base input preparation delivers an IMAGE (ifft2c applied); the loader's target is
         # still k-space, so it is brought to the image domain here (interleaved layout).
-        x_hat_r = self._reconstruct(input_batch, kwargs.get("batch"))
-        x_gt_r = interleave_complex_channels(self._ensure_image_domain_target(target_batch))
+        target = self._ensure_image_domain_target(prepared.batch_context["target"])
+        return LossInputs(pred=prediction.output, target=interleave_complex_channels(target))
 
-        env_losses = (self.env.losses or {}) if self.env else {}
-        loss_output = self.loss_computer.compute(
-            pred=x_hat_r,
-            target=x_gt_r,
-            epoch=epoch,
-            # The loop advances loop_state.iteration each step; kwargs.get("step")
-            # was always 0 (the loop passes "iteration", not "step"), freezing any
-            # step-gated loss schedule (pitfall #16).
-            iteration=resolve_loop_iteration(self),
-            losses_dict=env_losses,
-        )
-        out: dict[str, torch.Tensor] = {"g_total_loss": loss_output.total}
-        out.update(loss_output.components)
-        return out
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return ()
+
+    _step_computer = own_loss_computer
 
 
 __all__ = ["HSSCStrategy"]

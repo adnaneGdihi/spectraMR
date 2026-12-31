@@ -559,48 +559,6 @@ class ReLUKAN(nn.Module):
         return x
 
 
-def mlp_kan(
-    layers_hidden,
-    dropout: float = 0.0,
-    grid_size: int = 5,
-    spline_order: int = 3,
-    base_activation: nn.Module = nn.GELU,
-    grid_range: list = None,
-    l1_decay: float = 0.0,
-) -> KAN:
-    if grid_range is None:
-        grid_range = [-1, 1]
-    return KAN(
-        layers_hidden,
-        dropout=dropout,
-        grid_size=grid_size,
-        spline_order=spline_order,
-        base_activation=base_activation,
-        grid_range=grid_range,
-        l1_decay=l1_decay,
-    )
-
-
-def mlp_fastkan(
-    layers_hidden,
-    dropout: float = 0.0,
-    grid_size: int = 5,
-    base_activation: nn.Module = nn.GELU,
-    grid_range: list = None,
-    l1_decay: float = 0.0,
-) -> FastKAN:
-    if grid_range is None:
-        grid_range = [-1, 1]
-    return FastKAN(
-        layers_hidden,
-        dropout=dropout,
-        grid_size=grid_size,
-        base_activation=base_activation,
-        grid_range=grid_range,
-        l1_decay=l1_decay,
-    )
-
-
 def mlp_kaln(
     layers_hidden,
     dropout: float = 0.0,
@@ -660,22 +618,6 @@ def mlp_kajn(
     )
 
 
-def mlp_kagn(
-    layers_hidden,
-    dropout: float = 0.0,
-    degree: int = 3,
-    base_activation: nn.Module = nn.GELU,
-    l1_decay: float = 0.0,
-) -> KAGN:
-    return KAGN(
-        layers_hidden,
-        dropout=dropout,
-        base_activation=base_activation,
-        degree=degree,
-        l1_decay=l1_decay,
-    )
-
-
 def mlp_bottleneck_kagn(
     layers_hidden,
     dropout: float = 0.0,
@@ -710,19 +652,5 @@ def mlp_relukan(
         a=a,
         b=b,
         train_ab=train_ab,
-        l1_decay=l1_decay,
-    )
-
-
-def mlp_wav_kan(
-    layers_hidden,
-    dropout: float = 0.0,
-    wavelet_type: str = "mexican_hat",
-    l1_decay: float = 0.0,
-) -> WavKAN:
-    return WavKAN(
-        layers_hidden,
-        dropout=dropout,
-        wavelet_type=wavelet_type,
         l1_decay=l1_decay,
     )

@@ -149,6 +149,18 @@ _ALLOWED: dict[str, tuple[tuple[str, str], ...]] = {
             "(the plane entry).",
         ),
     ),
+    # The measured people of a mixed run: a second stream beside the director's simulated one.
+    "src/spectramr/data/builders/real_sessions.py": (
+        (
+            "loader_beside",
+            "The stream MixedLoader interleaves with the director's loader, whose collate, "
+            "pinning and draw role it takes.",
+        ),
+        (
+            "held_loader",
+            "Measured people or session files of the validation and test passes, in file order, one process.",
+        ),
+    ),
 }
 
 

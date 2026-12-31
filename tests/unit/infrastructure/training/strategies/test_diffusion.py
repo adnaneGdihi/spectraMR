@@ -31,6 +31,7 @@ from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.infrastructure.training.schedulers.diffusion_scheduler import (
     DiffusionScheduler,
 )
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.diffusion import (
     DiffusionTrainingStrategy,
     validation_loss_key,
@@ -252,6 +253,7 @@ def _validation_strategy(chunk_size: int = 8):
     )
     mock.q_sample.side_effect = lambda x, t, noise: x
     mock._forward_through_model.return_value = torch.zeros(1, 1, 8, 8)
+    mock._validates_through_pixel_chain.return_value = False
     return mock
 
 
@@ -538,10 +540,11 @@ def test_the_declared_steps_reach_the_consistency_sampler() -> None:
         calls.append(steps)
         return real(x, steps=steps, **kw)
 
-    gen.multistep_inference = _spy  # type: ignore[method-assign]
+    gen.multistep_inference = _spy  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
     mock = _validation_strategy()
     mock.generator_model = gen
     mock._consistency_validation_steps.return_value = 5
+    mock._conditions_on_input.return_value = False
     mock.config.training = SimpleNamespace(diffusion=SimpleNamespace(inference_sampler=None))
     inp = torch.randn(1, 1, 8, 8)
     out = DiffusionTrainingStrategy._generate_validation_prediction(
@@ -2754,10 +2757,12 @@ class TestMeasurementAwareMetricsReachTheProductionPath:
         return mock
 
     def test_the_columns_are_finite_when_the_arm_asks_for_them(self) -> None:
+        from spectramr.core.metrics.guide_gain import GUIDE_GAIN_METRICS
         from spectramr.core.metrics.heldout_sampler_judge import SAMPLER_JUDGE_METRICS
         from spectramr.core.metrics.input_noise_gain import INPUT_NOISE_GAIN_METRICS
 
         torch.manual_seed(0)
+        # The guide gain needs placebo forwards too (test_guide_gain_seam.py).
         # The input-noise gain needs the generator's pre-DC forwards, which this host does not
         # run; test_input_noise_gain_seam.py drives this seam with them. The sampler judge needs
         # a residual sampler's members (test_a_declared_sampler_judge_raises_without_members).
@@ -2769,6 +2774,7 @@ class TestMeasurementAwareMetricsReachTheProductionPath:
             n
             for n in DiffusionTrainingStrategy._MEASUREMENT_AWARE_METRICS
             if n not in INPUT_NOISE_GAIN_METRICS
+            and n not in GUIDE_GAIN_METRICS
             and n not in SAMPLER_JUDGE_METRICS
             and n not in UNOBSERVABLE_METRICS
         ]
@@ -3919,8 +3925,13 @@ def _loss_site_tree(name: str, cls_name: str = "DiffusionTrainingStrategy"):
     for every caller in the file, including the eight that came first.
     """
     from spectramr.infrastructure.training.strategies import diffusion
+    from spectramr.infrastructure.training.strategies.diffusion import x_diffusion_step
+    from spectramr.infrastructure.training.strategies.engine.step import compute_step_losses
 
     cls = getattr(diffusion, cls_name)
+    if name == "_compute_losses_impl" and cls._compute_losses_impl is compute_step_losses:
+        # A strategy on the step engine: its hooks and its computer hold the objective.
+        return ast.parse(inspect.getsource(x_diffusion_step))
     # An inherited method would hand back `base.py`'s source under the subclass's
     # name -- auditing the same bytes twice and counting it as coverage.
     assert name in vars(cls), f"{cls_name} does not define {name}; the site moved"
@@ -4255,7 +4266,7 @@ def test_x_diffusion_without_a_horizon_raises_rather_than_sampling_1000_steps():
         model=SimpleNamespace(model_type="x_diffusion"),
     )
     strategy.logging_service = SimpleNamespace(log_info=lambda *a, **k: None)
-    strategy._loss_dict_reuse = {}
+    strategy.loop_state = LoopState()
     x = torch.randn(1, 1, 8, 8)
     with pytest.raises(ValueError, match=r"training\.diffusion\.timesteps"):
         strategy._compute_losses_impl(input_batch=x, target_batch=x, epoch=0)
@@ -5245,7 +5256,7 @@ def test_diffusion_refuses_r1_under_deepspeed_zero_sharding() -> None:
     ("gan", "discriminator", "extra", "reason"),
     [
         ({"enable_r1": True, "r1_interval": 16}, None, None, "builds no discriminator"),
-        ({"enable_r1": True, "r1_interval": 0}, torch.nn.Identity(), None, "r1_interval is 0"),
+        ({"lambda_r1": 1.0, "r1_interval": 0}, torch.nn.Identity(), None, "r1_interval is 0"),
         (
             {},
             torch.nn.Identity(),

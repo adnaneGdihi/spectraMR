@@ -132,6 +132,9 @@ class BetaVAEGAN(nn.Module):
         self.discriminator = PatchGANDiscriminator(
             in_channels=out_channels, ndf=ndf, num_layers=disc_layers
         )
+        # Scores ``forward_full`` only; the trained critic is the strategy's own, so these
+        # weights never receive a gradient and must not be parameters DDP waits for.
+        self.discriminator.requires_grad_(False)
         self.beta_tc = BetaTCVAELoss(alpha=alpha, beta=beta, gamma=gamma)
 
     @property
@@ -172,7 +175,7 @@ class BetaVAEGAN(nn.Module):
         by tests and the cross-paradigm composition story — is available via
         :meth:`forward_full`.
         """
-        return self.forward_full(x)["x_hat"]
+        return self.vae(x)[0]
 
     def forward_full(self, x: Tensor) -> dict[str, Tensor]:
         """Full forward pass exposing the composition terms.

@@ -47,3 +47,9 @@ def test_each_sampler_kind_draws_its_own_order() -> None:
     assert plan.stream(SeedStream.SAMPLER_ORDER, SAMPLER_KIND_RESUMABLE) != plan.stream(
         SeedStream.SAMPLER_ORDER, SAMPLER_KIND_VOLUME
     )
+
+
+def test_the_stress_test_seed_is_the_master_seed():
+    from spectramr.core.seed_streams import SEED_FIELD_BINDINGS
+
+    assert SEED_FIELD_BINDINGS["StressSpecSchema.seed"] == "master"

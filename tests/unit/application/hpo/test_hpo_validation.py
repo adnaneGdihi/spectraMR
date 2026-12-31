@@ -38,7 +38,8 @@ def _check(space: dict, **cfg_mut) -> None:
 
 def test_classify_path() -> None:
     assert classify_path("optimization.optimizer.learning_rate") == "field"
-    assert classify_path("data.batch_size") == "field"  # RENAMES -> data.loader.batch_size
+    assert classify_path("data.loader.batch_size") == "field"
+    assert classify_path("data.batch_size") == "missing"  # retired spelling: refused, not renamed
     assert classify_path("losses.image_losses[name=kl].weight") == "field"
     assert classify_path("model.model_kwargs.dropout") == "open"
     assert classify_path("optimization.optimizer.no_such_field") == "missing"
@@ -52,6 +53,11 @@ def test_a_valid_space_passes() -> None:
 def test_path_missing_from_the_schema_raises() -> None:
     with pytest.raises(HPOSearchSpaceError, match=r"not in the 1\.0 schema"):
         _check({"learning_rate": ("loguniform", 1e-5, 1e-3)})
+
+
+def test_a_retired_spelling_raises() -> None:
+    with pytest.raises(HPOSearchSpaceError, match=r"data\.batch_size.*not in the 1\.0 schema"):
+        _check({"data.batch_size": ("categorical", 2, 4)})
 
 
 def test_path_the_strategy_family_does_not_read_raises() -> None:

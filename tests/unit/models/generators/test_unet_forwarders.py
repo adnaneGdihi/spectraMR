@@ -27,6 +27,13 @@ def test_evidential_unet_accepts_the_injected_bag() -> None:
     assert model.unet.config.depth == 3
 
 
+def test_evidential_unet_takes_its_depth_from_the_widths() -> None:
+    """The builder forwards ``model.depth``'s default of 4, which the U-Net refuses for 4 widths."""
+    with torch.device("meta"):
+        model = EvidentialUNet(in_channels=1, features=(32, 64, 128, 256), depth=4)
+    assert model.unet.config.depth == 3
+
+
 def test_guided_diffusion_accepts_the_injected_bag() -> None:
     with torch.device("meta"):
         model = GuidedDiffusionGenerator(

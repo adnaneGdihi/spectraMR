@@ -3,7 +3,7 @@
 Each case runs one certificate through its production entry point on a tiny CPU cohort
 (8x8 images, 4 subjects, a fixed linear model, seed 0) and pins the report byte for byte.
 Nothing here is random across runs: every draw is seeded and the thread count is pinned,
-so equality is exact. Regenerate only with ``SPECTRAMR_REGEN_GOLDEN=1`` and name the change.
+so equality is exact (to float32 rounding for PAC-Bayes, which runs a convolution). The strategy's seeds come from the run's plan; ``zero_plan`` pins them. Regenerate only with ``SPECTRAMR_REGEN_GOLDEN=1`` and name the change.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from spectramr.infrastructure.calibration.phys_residual_calibration import (
 from tests.fixtures.calibration_cohort import Scale as _Scale
 from tests.fixtures.calibration_cohort import cohort as _cohort
 from tests.fixtures.equivariance_cohort import KNOBS, equivariance_loader, ramp_op
+from tests.fixtures.golden_compare import assert_same_to_fp32
 from tests.fixtures.golden_io import GOLDEN_ROOT, golden_json
 from tests.fixtures.phys_residual_cohort import (
     ACQUISITION,
@@ -54,6 +55,30 @@ def _one_thread():
     torch.set_num_threads(prev)
 
 
+@pytest.fixture
+def zero_plan(monkeypatch):
+    """The strategy's two draws at seed 0, the seed the goldens state; records their streams.
+
+    The strategy takes its seeds from the run's ``SeedPlan`` and the operation tests, which read
+    the same golden files, declare seed 0. Pinning the seed keeps one golden for both.
+    """
+    from spectramr.infrastructure.training.strategies import conformal_calibration_strategy as mod
+
+    asked: list[tuple] = []
+
+    class _ZeroPlan:
+        def split_seed(self, *key) -> int:
+            asked.append(("split_seed", *key))
+            return 0
+
+        def stream_bits(self, *key, bits: int) -> int:
+            asked.append(("stream_bits", *key, bits))
+            return 0
+
+    monkeypatch.setattr(mod, "run_plan", _ZeroPlan)
+    return asked
+
+
 def _strategy(model: nn.Module, certs: dict, ckpt: str | None) -> ConformalCalibrationStrategy:
     strat = object.__new__(ConformalCalibrationStrategy)
     strat.device = torch.device("cpu")
@@ -73,9 +98,12 @@ def _normalise(payload: Any, tmp_path: Path) -> Any:
     return json.loads(text)
 
 
-def _check(name: str, compute, tmp_path: Path) -> None:
+def _check(name: str, compute, tmp_path: Path, *, exact: bool = True) -> None:
     got = _normalise(compute(), tmp_path)
     want = golden_json(_DIR / f"{name}.json", lambda: _normalise(compute(), tmp_path))
+    if not exact:
+        assert_same_to_fp32(got, want)
+        return
     assert json.dumps(got, sort_keys=True) == json.dumps(want, sort_keys=True)
 
 
@@ -85,7 +113,7 @@ def _run_cert(tmp_path: Path, key: str, cfg: Any, report_key: str) -> dict:
     return strat.run_calibration(_cohort())[report_key]
 
 
-def test_r1_conformal_golden(tmp_path) -> None:
+def test_r1_conformal_golden(tmp_path, zero_plan) -> None:
     cfg = types.SimpleNamespace(
         score_fn="absolute_residual",
         alpha=0.1,
@@ -95,13 +123,15 @@ def test_r1_conformal_golden(tmp_path) -> None:
         maps=False,
     )
     _check("r1_conformal", lambda: _run_cert(tmp_path, "conformal", cfg, "r1_cdfc"), tmp_path)
+    assert zero_plan == [("split_seed", "conformal_subject_split", "calibration")]
 
 
-def test_r2_chd_golden(tmp_path) -> None:
+def test_r2_chd_golden(tmp_path, zero_plan) -> None:
     cfg = types.SimpleNamespace(
         beta=0.2, delta=0.05, n_calibration=4, foreground_threshold=None, output_artefact=None
     )
     _check("r2_chd", lambda: _run_cert(tmp_path, "chd", cfg, "r2_chd"), tmp_path)
+    assert zero_plan == [("split_seed", "conformal_subject_split", "calibration")]
 
 
 def test_dice_risk_golden(tmp_path) -> None:
@@ -123,7 +153,7 @@ def test_dice_risk_golden(tmp_path) -> None:
     _check("dice_risk", compute, tmp_path)
 
 
-def test_pac_bayes_golden(tmp_path) -> None:
+def test_pac_bayes_golden(tmp_path, zero_plan) -> None:
     def compute() -> dict:
         torch.manual_seed(0)
         posterior, prior = nn.Conv2d(1, 1, 3, padding=1), nn.Conv2d(1, 1, 3, padding=1)
@@ -158,7 +188,9 @@ def test_pac_bayes_golden(tmp_path) -> None:
         strat.env = types.SimpleNamespace(generator=nn.Conv2d(1, 1, 3, padding=1))
         return strat.run_calibration(_cohort())["r5_pac_bayes"]
 
-    _check("pac_bayes", compute, tmp_path)
+    # A convolution: its last bits follow the CPU's instruction set (AVX2 or AVX-512).
+    _check("pac_bayes", compute, tmp_path, exact=False)
+    assert zero_plan == [("stream_bits", "strategy_rng", "pac_bayes_mc", 31)]
 
 
 @pytest.mark.parametrize("split", ["within_sample", "held_out"])

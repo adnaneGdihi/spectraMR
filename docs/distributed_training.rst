@@ -228,7 +228,7 @@ Data-parallel backends
        cannot run a convolutional model.
    * - ``fsdp``
      - The same need as stage 3, in plain PyTorch: large transformers with
-       ``auto_wrap_policy: transformer_block``, sharded EMA, or a mesh axis beside it.
+       ``auto_wrap_policy: transformer_block`` or ``declared_blocks`` (below), sharded EMA, or a mesh axis beside it.
        ``hybrid_shard`` keeps the parameter traffic inside a node.
      - Models too small to repay the parameter gathers. Only ``sharded`` training
        strategies, which excludes diffusion. Models with complex parameters run in float32
@@ -462,6 +462,9 @@ Launching
 
    # ddp, fsdp, deepspeed
    torchrun --nproc_per_node=4 -m spectramr.cli train-distributed --config <arm>.yaml
+
+Under ``torchrun``, ``spectramr train`` joins the process group and runs the same path when
+the arm declares ``ddp``, ``fsdp`` or ``deepspeed``. ``sanity_check`` does not.
 
 On SLURM, two wrappers in the research tree's ``scripts/training`` directory do
 this, and the distribution does not carry them: each states one site's
@@ -735,7 +738,7 @@ ds_config key                           source
 ======================================  ==========================================
 ``train_micro_batch_size_per_gpu``      ``data.batch_size``
 ``gradient_accumulation_steps``         ``optimization.gradient_accumulation_steps``
-``gradient_clipping``                   ``optimization.gradient_clip_value``
+``gradient_clipping``                   ``optimization.gradient.clip`` (off: 0)
 ``fp16`` / ``bf16``                     ``resolve_amp_precision(...)``
 ``optimizer`` / ``scheduler``           absent -- the engine adopts the built ones
 ======================================  ==========================================
@@ -910,16 +913,50 @@ privileged learning, VF consistency distillation, and the strategies that train
 parameters they create themselves and add to ``opt_g`` after the wrap (LOUPE, SCAS,
 PILOT, MRI-SLAM, IB-VF, SpinSDE, XField-FM, Universal, TTO, Teichmuller, Adaptive
 SFC-HSSC, Beltrami, CoordKSpaceGen, CycleBloch, FieldProbeCoupled, GIRFAware,
-Disentangled, PhysicsEquivariantSSL and the multi-stage pipeline). Under DDP each rank
+Disentangled and PhysicsEquivariantSSL). Under DDP each rank
 would train its own copy of those parameters, and DeepSpeed's ZeRO optimizers have no
 ``add_param_group`` at all, so the arm would crash on the first step. Reconstruction
 declares both tokens; diffusion declares ``replicated``.
 
 A strategy whose owned parameters exist only under some configuration
 (``model.conditioning.enabled`` via the conditioning mixin, a ``masked_uncertainty_multi_contrast`` loss entry in
-GeoMamba-ULF, ``uncertainty_weighting`` in the one-shot multi-parameter strategy) is
-left undeclared: the declaration is per class, so the audit cannot tell the two cases
-apart yet.
+GeoMamba-ULF) names them in ``owned_module_declarations(config)``, which both gates also read.
+
+**The multi-parameter mapping strategy** (the ``scanner_twin`` universal arms and the scan agent)
+runs under ``ddp``, ``fsdp`` and ``deepspeed`` stages 0 to 3. ``uncertainty_weighting: true`` is refused under ``fsdp`` and
+``deepspeed``: its log-sigmas join the generator's optimizer after the shard. The policy of the scan agent has an
+optimizer of its own, so it is replicated with DDP beside the sharded mapping network
+(``register_owned_module(own_optimizer=True)``); ``deepspeed`` with
+``optimization.gradient.accumulation_steps`` above 1 is refused there. With ``training.multi_parameter.scan_agent.joint: true``
+under ``ddp``, set ``parallel.find_unused_parameters: true`` if a head of the mapping network has no loss.
+DeepSpeed steps a parameter without a gradient as if the gradient were zero; the other backends skip it.
+
+**The scan world model** (``scan_world_model.yaml``) runs under the same backends; its transformer layers are its shard units.
+
+**The multi-stage pipeline** runs under ``ddp``. Each stage has its own calls and may have its own
+optimizer, so the strategy averages the gradients itself (``StageReplicas``): after the backward of a stage that
+has an optimizer, and at the end of the backward of the total loss. Rank 0's metrics decide the
+early stopping of a stage for every rank, and rank 0 writes the checkpoints. The DDP options (``find_unused_parameters``, ``static_graph``) do not act on
+the stages. ``dp``, ``fsdp`` and ``deepspeed`` are refused by name.
+
+Shard units a model declares
+----------------------------
+
+``parallel.fsdp.auto_wrap_policy: declared_blocks`` takes the units from the network. Its class names them
+in ``shard_blocks``, dotted paths of its own submodules; a ``ModuleList`` or ``ModuleDict`` stands for each of its entries:
+
+.. code-block:: python
+
+   class MyTransformer(nn.Module):
+       shard_blocks = ("blocks",)        # self.blocks is an nn.ModuleList
+
+Networks inside the generator that declare the attribute are found too. A path the network does not
+have, a unit without a ``forward``, and a generator that declares nothing raise when the run starts. A unit
+must be called through its ``forward``, since that is where FSDP gathers its weights. DeepSpeed stage 3
+needs no declaration. Parameters without a dimension are sharded with shape ``[1]`` and saved with their own shape.
+
+FSDP and DeepSpeed leave each rank its own batch-norm statistics while training. They are taken from rank 0 before
+each validation pass, so every rank scores the network the checkpoint holds.
 
 Compilation is placed per strategy
 ----------------------------------

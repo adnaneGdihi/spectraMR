@@ -75,6 +75,7 @@ def run_loop_phase(run: PipelineRun, TrainingLoop: Any) -> None:  # noqa: N803
         result = loop.run(
             start_iteration=start_iteration,
             early_stopping_state=resumed_early_stopping,
+            condition_state=run.resumed_condition_state,
             resumed_from=(_resume_record or {}).get("resolved_checkpoint"),
         )
         _run_held_out_test_pass(

@@ -11,6 +11,7 @@ __all__ = [
     "GEOMETRY_PARAMETERS",
     "MEAN_FREE_MAPS",
     "geometry_parameters",
+    "mask_bounds_score",
     "mask_is_region",
     "phase_scale",
     "returns_susceptibility",
@@ -36,9 +37,17 @@ def mask_is_region(meta: Mapping[str, Any]) -> bool:
     return meta["family"] == "field"
 
 
+def mask_bounds_score(meta: Mapping[str, Any]) -> bool:
+    """Only the voxels of the mask are scored. A method that returns a ``background`` fits it on the
+    mask's voxels and answers for all: scoring the mask alone would leave out what it is for."""
+    return mask_is_region(meta) and "background" not in {o[0] for o in meta["outputs"]}
+
+
 def phase_scale(meta: Mapping[str, Any], value: float | None) -> float | None:
-    """Radians of phase per ppm of field, stated exactly for a method that returns radians."""
-    name, phase = meta["name"], any(unit == "rad" for _, _, unit in meta["outputs"])
+    """Radians of phase per ppm of field, stated exactly for a method that returns radians. A fit
+    voxel by voxel reads complex images and no field map: its phase output is only reported."""
+    name, fits = meta["name"], meta.get("family") == "pixelwise_fit"
+    phase = not fits and any(unit == "rad" for _, _, unit in meta["outputs"])
     if phase and value is None:
         raise ValueError(
             f"classical_recon: {name!r} reads phase in radians and the field map is in ppm: state "

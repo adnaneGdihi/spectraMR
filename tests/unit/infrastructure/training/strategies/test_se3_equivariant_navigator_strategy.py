@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from spectramr.infrastructure.physics.fft_ops import _to_complex
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.se3_equivariant_navigator_strategy import (
     SE3EquivariantNavigatorStrategy,
 )
@@ -21,6 +22,7 @@ def _bare_strategy() -> SE3EquivariantNavigatorStrategy:
     """Construct without running BaseTrainingStrategy.__init__ (no DI/CUDA)."""
     s = SE3EquivariantNavigatorStrategy.__new__(SE3EquivariantNavigatorStrategy)
     s.device = torch.device("cpu")
+    s.config = None
     return s
 
 
@@ -135,6 +137,7 @@ def _eq_strategy(stack, *, lam: float = 0.0, seed: int = 3, num_rotations: int =
     from spectramr.models.losses.registry import create_loss
 
     s = _bare_strategy()
+    s.loop_state = LoopState()
     s.env = type("E", (), {"generator": _LatentGenerator(stack)})()
     s._eq_defect = create_loss(
         "se3_equivariance_defect", group="SO3", num_rotations=num_rotations, seed=seed
@@ -333,3 +336,22 @@ def test_defect_seed_derives_from_the_run_seed_plan() -> None:
         assert _bare_strategy()._build_eq_defect(cfg, "SO3")[1]["seed"] == seeds[1]
     finally:
         seeding._ACTIVE = prior
+
+
+def test_validation_grades_the_target_the_loss_sees(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``adapters.pre_loss_target`` runs on the validation target as it does in training."""
+    from types import SimpleNamespace
+
+    s = _bare_strategy()
+    seen: list[torch.Tensor] = []
+    monkeypatch.setattr(s, "_validation_chained_target", lambda t: 2.0 * t, raising=False)
+
+    def _forward(target: torch.Tensor, *, seed: int):
+        seen.append(target)
+        return target, target, None
+
+    monkeypatch.setattr(s, "_corrupt_and_forward", _forward)
+    s.config = SimpleNamespace(data=None, validation=None)
+    target = torch.randn(1, 2, 8, 8)
+    s.validation_step(target, target)
+    assert torch.equal(seen[0], 2.0 * target)

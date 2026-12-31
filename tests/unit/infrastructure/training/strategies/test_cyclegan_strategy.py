@@ -16,11 +16,10 @@ from typing import Any, cast
 import pytest
 import torch
 
-from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.config.settings import TrainingSettings
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.cyclegan_strategy import (
     CycleGANTrainingStrategy,
-    compute_cyclegan_losses,
 )
 from tests.unit.infrastructure.training.strategies._unpaired_gan_steps import run_two_steps
 
@@ -40,7 +39,7 @@ def minimal_cyclegan_config() -> TrainingSettings:
     """Tiny frozen ``TrainingSettings`` carrying the ``losses.gan`` weights the
     strategy reads (``lambda_cycle`` / ``lambda_identity``, added in Task 5)."""
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+        data={"loader": {"batch_size": 2}},
         model={
             "model_type": "cyclegan_generator",
             "in_channels": 1,
@@ -136,35 +135,12 @@ def test_train_step_returns_d_and_g_configs(
         assert torch.isfinite(loss)
 
 
-def test_pure_helper_no_paired_supervision() -> None:
-    """The pure loss helper must contain NO L1 between ``fake_B`` and ``real_B``
-    (that would be paired supervision). Behavioural check: swapping real_B for a
-    copy leaves cycle unchanged only through the generators, never a direct term."""
-    torch.manual_seed(0)
-    from spectramr.models.discriminators.patchgan_discriminator import (
-        PatchGANDiscriminator,
-    )
-    from spectramr.models.generators.cycle_gan import ResNetGenerator
-
-    gen_ab = ResNetGenerator(1, 1)
-    gen_ba = ResNetGenerator(1, 1)
-    disc_a = PatchGANDiscriminator(in_channels=1)
-    disc_b = PatchGANDiscriminator(in_channels=1)
-    real_a = torch.rand(2, 1, 32, 32)
-    real_b = torch.rand(2, 1, 32, 32)
-    out = compute_cyclegan_losses(
-        gen_ab,
-        gen_ba,
-        disc_a,
-        disc_b,
-        real_a,
-        real_b,
-        lambda_cycle=10.0,
-        lambda_identity=0.5,
-    )
-    assert out["cycle"] > 0 and torch.isfinite(out["g_total_loss"])
-    # No key implies a paired reconstruction term.
-    assert "recon" not in out and "l1" not in out
+def test_no_paired_supervision(minimal_cyclegan_config: TrainingSettings) -> None:
+    """No term compares ``fake_b`` with ``real_b``: that would be paired supervision."""
+    strat = _make_strategy(minimal_cyclegan_config)
+    losses = strat._compute_losses_impl(_batch())
+    assert losses["cycle"] > 0 and torch.isfinite(losses["g_total_loss"])
+    assert set(losses) == {"g_total_loss", "adv_g", "adv_d", "cycle", "identity"}
 
 
 def test_strategy_registered_in_factory() -> None:
@@ -262,7 +238,7 @@ if __name__ == "__main__":
 
 def _cg_cfg_with_image_losses(image_losses: list[dict]) -> TrainingSettings:
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+        data={"loader": {"batch_size": 2}},
         model={"model_type": "cyclegan_generator", "in_channels": 1, "out_channels": 1},
         optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
@@ -403,7 +379,7 @@ def test_validation_step_declares_and_forwards_field_seam(
 
 def _domain_cfg() -> TrainingSettings:
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+        data={"loader": {"batch_size": 2}},
         model={"model_type": "cyclegan_generator", "in_channels": 1, "out_channels": 1},
         optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
@@ -433,7 +409,7 @@ def test_grl_reverses_encoder_gradient_and_keeps_classifier_gradient() -> None:
     cls = list(head.classifier.parameters())
     _, z_a = strat.gen_ab.forward_with_anatomy(torch.rand(2, 1, 32, 32))
     _, z_b = strat.gen_ab.forward_with_anatomy(torch.rand(2, 1, 32, 32))
-    term, _ = strat._domain_term(z_a, z_b)
+    term = strat._domain_parts(z_a, z_b)["loss_domain"]
     z = torch.cat([z_a, z_b])
     labels = torch.cat([z.new_zeros(2, 1), z.new_ones(2, 1)])
     plain = head.loss_weight * F.binary_cross_entropy_with_logits(head.classifier(z), labels)

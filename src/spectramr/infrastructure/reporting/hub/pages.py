@@ -17,8 +17,10 @@ ASSETS = "_assets"
 DATA = "_hub_data"  # deleted and rewritten on every build, so never a name a run uses
 SCRIPTS = (
     "hub_core.js",
+    "hub_table.js",
     "hub_views.js",
     "hub_strip.js",
+    "hub_result.js",
     "hub_campaign.js",
     "hub_run.js",
     "hub_detail.js",
@@ -28,34 +30,41 @@ SCRIPTS = (
 BLOCKS: dict[str, tuple[str, str, str | None]] = {
     "overview": (
         "Campaigns at a glance",
-        "<p id='x-summary' class='x-summary'></p><div id='x-strip' class='x-strip'></div>"
-        "<div id='x-status'></div>",
+        "<dl id='x-tiles' class='x-tiles'></dl><div id='x-strip' class='x-strip'></div>",
         None,
     ),
+    "compute": ("GPU hours", "<div id='x-status'></div>", None),
     "purpose": (
         "What this campaign tests",
-        "<div id='x-cp-purpose'></div><div id='x-cp-design' class='tbl-wrap'></div>",
+        "<div id='x-cp-purpose'></div>",
         None,
     ),
-    "space": (
-        "Search space",
-        "<div class='x-ctl' id='x-cp-space-ctl'></div><div id='x-cp-space'></div>",
-        "One line per tested run, through the settings it varied to its test score. Drag along "
-        "an axis to keep only the runs in that range.",
+    "result": (
+        "Result against the baseline",
+        "<div class='x-ctl' id='x-rs-ctl'></div><p id='x-rs-verdict' class='x-verdict'></p>"
+        "<div id='x-rs-chart'></div><div id='x-rs-note' class='meta'></div>"
+        "<h3>Every metric at once</h3><div class='x-ctl' id='x-rs-card-ctl'></div>"
+        "<div id='x-rs-card' class='tbl-wrap'></div>",
+        None,
+    ),
+    "design": (
+        "What differs between the arms",
+        "<div id='x-cp-design' class='tbl-wrap'></div>",
+        "Read from each run's resolved config. The baseline row shows its values; every other "
+        "row shows only what the arm changes. Hover a heading for the full config key.",
     ),
     "leaderboard": (
         "Test leaderboard",
         "<div class='x-ctl' id='x-lb-ctl'></div><div id='x-lb-chart'></div>"
         "<button type='button' class='x-more' id='x-lb-more' hidden></button>"
         "<div id='x-lb-table' class='tbl-wrap'></div>",
-        "One row per run and inference folder; each run is drawn from its own zero-filled "
-        "score to its model score. Rows tested on a different manifest are highlighted. "
-        "Click a header to sort; tick a row to plot its curves.",
+        "One row per run and inference folder, drawn from its zero-filled input to its "
+        "reconstruction. Click a heading to sort; tick a row to plot its curves.",
     ),
     "bands": (
         "Band metrics",
         "<div class='x-ctl' id='x-band-ctl'></div><div id='x-band-chart'></div>",
-        "Low/mid/high k-space band metrics of the test rows shown.",
+        "The same quantity in the low, mid and high thirds of k-space, one row per run.",
     ),
     "sweep": (
         "Acceleration sweep",
@@ -65,13 +74,13 @@ BLOCKS: dict[str, tuple[str, str, str | None]] = {
     "scatter": (
         "Metric vs metric",
         "<div class='x-ctl' id='x-sc-ctl'></div><div id='x-sc-chart'></div>",
-        None,
+        "Named runs are not beaten on both metrics at once by any other run shown.",
     ),
     "curves": (
         "Training curves",
-        "<div class='x-ctl' id='x-cv-ctl'></div><div id='x-cv-train'></div>"
-        "<div id='x-cv-val'></div>",
-        "Tick runs in a table, or click them in the strip, to overlay them here.",
+        "<div class='x-ctl' id='x-cv-ctl'></div><div class='x-two'><div id='x-cv-train'></div>"
+        "<div id='x-cv-val'></div></div>",
+        "Add a run to overlay it; on a campaign page, tick it in a table or click it in the strip.",
     ),
     "slices": (
         "Per-slice explorer",
@@ -89,7 +98,17 @@ BLOCKS: dict[str, tuple[str, str, str | None]] = {
         "<div class='x-ctl' id='x-rn-ctl'></div><div id='x-rn-table' class='tbl-wrap'></div>",
         "Status comes from each run's run_summary.json; the campaign state is often stale.",
     ),
-    "run-facts": ("Summary", "<div id='x-run-facts'></div>", None),
+    "run-facts": (
+        "Summary",
+        "<dl id='x-run-tiles' class='x-tiles'></dl><div id='x-run-facts'></div>",
+        None,
+    ),
+    "run-result": (
+        "Against the baseline",
+        "<div class='x-ctl' id='x-rr-ctl'></div><div id='x-rr-table' class='tbl-wrap'></div>"
+        "<div id='x-rr-note' class='meta'></div>",
+        None,
+    ),
     "run-tests": (
         "Test results",
         "<div id='x-run-tests' class='tbl-wrap'></div>",
@@ -129,11 +148,22 @@ BLOCKS: dict[str, tuple[str, str, str | None]] = {
     "run-figs": ("Figures", "<div id='x-run-figs'></div>", None),
 }
 
-HOME = ("overview", "leaderboard", "bands", "sweep", "scatter", "curves", "slices", "runs")
+HOME = (
+    "overview",
+    "leaderboard",
+    "bands",
+    "sweep",
+    "scatter",
+    "curves",
+    "slices",
+    "compute",
+    "runs",
+)
 CAMPAIGN = (
     "purpose",
     "overview",
-    "space",
+    "result",
+    "design",
     "leaderboard",
     "bands",
     "sweep",
@@ -145,6 +175,7 @@ CAMPAIGN = (
 )
 RUN = (
     "run-facts",
+    "run-result",
     "run-tests",
     "run-diag",
     "run-grads",

@@ -4,6 +4,8 @@ import logging
 
 from spectramr.core import snapshot_trace
 from spectramr.core.module_utils import unwrap_model
+from spectramr.infrastructure.distributed.deepspeed_backend.zero_master import write_to_zero_master
+from spectramr.models.blocks.kan_layer import KANLayer
 
 logger = logging.getLogger(__name__)
 
@@ -90,9 +92,6 @@ def report_and_metrics(self, ctx):
     except Exception as _snap_err:  # pragma: no cover — defensive
         logger.warning(f"model_output snapshot failed: {_snap_err}")
 
-    if "loss" not in self._loss_dict_reuse and "g_total_loss" in self._loss_dict_reuse:
-        self._loss_dict_reuse["loss"] = self._loss_dict_reuse["g_total_loss"]
-    # TODO: this is a dumb fix and should be handled more elegantly in the loss computer or training loop to ensure 'loss' key is always present if 'g_total_loss' is used.
     # Every loss this arm DECLARED must reach the CSV row. The header is built
     # once at startup and the row writer drops unknown keys (``extrasaction=
     # "ignore"``), so a declared loss missing from the dict leaves a blank column
@@ -105,7 +104,7 @@ def report_and_metrics(self, ctx):
     loss_component_keys = [
         k
         for k in self._loss_dict_reuse.keys()  # noqa: SIM118
-        if k not in ["g_total_loss", "loss", "diffusion"]
+        if k not in ["g_total_loss", "diffusion"]
     ]
     if loss_component_keys:
         self.logging_service.log_debug(
@@ -170,6 +169,10 @@ def report_and_metrics(self, ctx):
             ):
                 n_updated = inner.update_kan_grids()
                 if n_updated > 0:
+                    # Without this, ZeRO restores the pre-refit coefficients at the next step.
+                    write_to_zero_master(
+                        m.spline_weight for m in inner.modules() if isinstance(m, KANLayer)
+                    )
                     self.logging_service.log_info(
                         f"[KAN] Grid extension at iter {current_step}: updated {n_updated} layers"
                     )

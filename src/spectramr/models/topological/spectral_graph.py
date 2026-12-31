@@ -171,7 +171,3 @@ class SpectralGraphTransformer(nn.Module):
         combined = (x * weights_exp).sum(dim=1)  # [B, 2, H, W]
 
         return combined
-
-
-def create_spectral_graph() -> SpectralGraphTransformer:
-    return SpectralGraphTransformer()

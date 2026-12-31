@@ -29,6 +29,7 @@ from spectramr.infrastructure.training.strategies.schrodinger_bridge_strategy im
     BlochSchrodingerBridgeStrategy,
 )
 from tests.utils.mock_environment import create_mock_training_env
+from tests.utils.weight_table_stub import declare, declared
 
 
 class _TinyVelocityNet(nn.Module):
@@ -194,6 +195,7 @@ class TestComputeLosses:
     def test_none_generator_raises_instead_of_a_zero_loss(self) -> None:
         env, _ = _make_env()
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.1)
+        declare(strat, velocity_matching=1.0)
         strat.env.generator = None
         with pytest.raises(RuntimeError, match="generator is None"):
             strat._compute_losses_impl(**_step(_batch()))
@@ -201,11 +203,12 @@ class TestComputeLosses:
     def test_returns_total_and_bloch_keys(self) -> None:
         env, _ = _make_env()
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.1)
+        declare(strat, velocity_matching=1.0)
         out = strat._compute_losses_impl(**_step(_batch()))
-        assert "loss_total" in out
+        assert "g_total_loss" in out
         assert "loss_sb_velocity" in out
         assert "loss_bloch_manifold" in out
-        lt = out["loss_total"]
+        lt = out["g_total_loss"]
         assert isinstance(lt, torch.Tensor)
         assert lt.dim() == 0  # scalar
         assert torch.isfinite(lt)
@@ -215,33 +218,37 @@ class TestComputeLosses:
         env, _ = _make_env()
         torch.manual_seed(0)
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.0)
+        declare(strat, velocity_matching=1.0)
         out = strat._compute_losses_impl(**_step(_batch()))
-        assert torch.allclose(out["loss_total"], out["loss_sb_velocity"])
+        assert torch.allclose(out["g_total_loss"], out["loss_sb_velocity"])
         # the manifold term is computed but contributes zero
         assert out["loss_bloch_manifold"].item() == pytest.approx(0.0, abs=0.0) or (
-            out["loss_total"].item() == pytest.approx(out["loss_sb_velocity"].item(), rel=1e-6)
+            out["g_total_loss"].item() == pytest.approx(out["loss_sb_velocity"].item(), rel=1e-6)
         )
 
     def test_lambda_positive_increases_total(self) -> None:
         env, _ = _make_env()
         torch.manual_seed(1)
         strat0 = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.0)
+        declare(strat0, velocity_matching=1.0)
         torch.manual_seed(1)
         out0 = strat0._compute_losses_impl(**_step(_batch()))
         env2, _ = _make_env()
         torch.manual_seed(1)
         strat1 = BlochSchrodingerBridgeStrategy(env=env2, lambda_bloch=1.0)
+        declare(strat1, velocity_matching=1.0)
         torch.manual_seed(1)
         out1 = strat1._compute_losses_impl(**_step(_batch()))
         # bloch term is non-negative; with the same RNG the velocity part matches,
         # so total with λ>0 must be >= total at λ=0.
-        assert out1["loss_total"].item() >= out0["loss_total"].item() - 1e-6
+        assert out1["g_total_loss"].item() >= out0["g_total_loss"].item() - 1e-6
         assert out1["loss_bloch_manifold"].item() >= 0.0
 
     def test_manifold_is_exercised(self) -> None:
         """The bloch term must genuinely call a BlochRelaxationManifold method."""
         env, _ = _make_env()
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.5)
+        declare(strat, velocity_matching=1.0)
         with patch.object(
             strat.manifold,
             "geodesic_distance",
@@ -261,6 +268,7 @@ class TestComputeLosses:
         """
         env, _ = _make_env(channels=1)
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.5)
+        declare(strat, velocity_matching=1.0)
         b = _batch(c=1)
         b["source"] = b["source"][:, :1]
         b["target"] = b["target"][:, :1]
@@ -271,6 +279,7 @@ class TestComputeLosses:
         """The frontier arm ships out_channels=2; that path must raise too."""
         strat = object.__new__(BlochSchrodingerBridgeStrategy)
         strat.loop_state = LoopState()
+        strat.config = SimpleNamespace(losses=declared(velocity_matching=1.0))
         strat.lambda_bloch = 0.1
         with pytest.raises(ValueError):
             strat._bloch_manifold_penalty(torch.zeros(1, 2, 4, 4))
@@ -280,12 +289,13 @@ class TestComputeLosses:
         of channel count (the trivial I2SB limit)."""
         env, _ = _make_env(channels=1)
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.0)
+        declare(strat, velocity_matching=1.0)
         b = _batch(c=1)
         b["source"] = b["source"][:, :1]
         b["target"] = b["target"][:, :1]
         out = strat._compute_losses_impl(**_step(b))
         assert out["loss_bloch_manifold"].item() == pytest.approx(0.0)
-        assert torch.allclose(out["loss_total"], out["loss_sb_velocity"])
+        assert torch.allclose(out["g_total_loss"], out["loss_sb_velocity"])
 
 
 class TestBlochCacheWiring:
@@ -297,6 +307,7 @@ class TestBlochCacheWiring:
         autograd loop."""
         env, _ = _make_env()
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.1)
+        declare(strat, velocity_matching=1.0)
         assert strat.bloch_cache_resolution > 0
         assert strat.manifold.cache_resolution > 0
         assert strat.manifold._cached_grid is not None
@@ -306,6 +317,7 @@ class TestBlochCacheWiring:
         ``_fisher_at_points`` autograd path."""
         env, _ = _make_env()
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.1)
+        declare(strat, velocity_matching=1.0)
         with patch.object(
             strat.manifold,
             "_fisher_at_points",
@@ -320,6 +332,7 @@ class TestBlochCacheWiring:
         """cache_resolution=0 opts back into the exact (slow) per-point path."""
         env, _ = _make_env()
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.1, bloch_cache_resolution=0)
+        declare(strat, velocity_matching=1.0)
         assert strat.manifold.cache_resolution == 0
         assert strat.manifold._cached_grid is None
 
@@ -362,6 +375,7 @@ class TestForwardTypeErrorNotSwallowed:
             model_type="diffusion",
         )
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.0)
+        declare(strat, velocity_matching=1.0)
         with pytest.raises(TypeError, match="genuine in-forward bug"):
             strat._compute_losses_impl(**_step(_batch()))
 
@@ -384,6 +398,7 @@ class TestSample:
     def test_sample_shape_preserved(self) -> None:
         env, gen = _make_env()
         strat = BlochSchrodingerBridgeStrategy(env=env, lambda_bloch=0.1)
+        declare(strat, velocity_matching=1.0)
         x0 = _batch()["source"]
         out = strat.sample(lambda x, t: gen(x, t), x0, n_steps=5)
         assert out.shape == x0.shape
@@ -409,19 +424,13 @@ def test_it_declares_its_own_loss_ownership() -> None:
 def _bridge_bare(weight: float, losses: dict) -> BlochSchrodingerBridgeStrategy:
     s = object.__new__(BlochSchrodingerBridgeStrategy)
     s.loop_state = LoopState()
+    s.config = SimpleNamespace(losses=declared(velocity_matching=1.0))
     s.device = torch.device("cpu")
     s.lambda_bloch = 0.0
     s._sigma = lambda t: torch.zeros_like(t)  # type: ignore[method-assign]
     s._sigma_dot = lambda t: torch.zeros_like(t)  # type: ignore[method-assign]
     s._resolve_legacy_batch = lambda input_batch, kwargs: kwargs.get("batch")  # type: ignore[method-assign]
-    entry = SimpleNamespace(name="l1", weight=weight, enabled=True, role="target")
-    s.config = SimpleNamespace(
-        losses=SimpleNamespace(
-            image_losses=[entry],
-            # past warm-up: l1 is warm-up gated by default and the fold obeys the gate
-            reconstruction=SimpleNamespace(warmup_iterations=0, warmup_losses=None),
-        )
-    )
+    s.config = SimpleNamespace(losses=declared(l1=weight, velocity_matching=1.0))
     s.env = SimpleNamespace(generator=lambda x: torch.zeros_like(x), losses=losses)
     return s
 
@@ -439,7 +448,7 @@ def test_bridge_declared_image_loss_is_folded_onto_the_endpoint_estimate() -> No
     weight = 0.5
 
     torch.manual_seed(2)
-    loss_off = _bridge_bare(weight, {})._compute_losses_impl(**_step(batch))["loss_total"]
+    loss_off = _bridge_bare(weight, {})._compute_losses_impl(**_step(batch))["g_total_loss"]
 
     torch.manual_seed(2)
     out = _bridge_bare(weight, {"l1": l1})._compute_losses_impl(**_step(batch))
@@ -449,7 +458,7 @@ def test_bridge_declared_image_loss_is_folded_onto_the_endpoint_estimate() -> No
     assert torch.equal(target, x1)
     # x1_hat = x0 + pred, and the generator here returns zeros, so pred is x0 itself.
     assert torch.equal(pred, x0)
-    assert torch.allclose(out["loss_total"] - loss_off, weight * (pred - x1).abs().mean())
+    assert torch.allclose(out["g_total_loss"] - loss_off, weight * (pred - x1).abs().mean())
 
 
 def _x1_hat_seen(**raw: torch.Tensor) -> torch.Tensor:
@@ -501,6 +510,7 @@ def test_bridge_validation_integrates_from_seeded_noise_not_from_the_input() -> 
 
     s = object.__new__(BlochSchrodingerBridgeStrategy)
     s.loop_state = LoopState()
+    s.config = SimpleNamespace(losses=declared(velocity_matching=1.0))
     s.env = SimpleNamespace(generator=_Zero())
     s.config = SimpleNamespace(
         validation=SimpleNamespace(

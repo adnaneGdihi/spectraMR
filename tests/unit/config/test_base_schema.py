@@ -2,22 +2,14 @@ import pytest
 from pydantic import ValidationError
 
 from spectramr.config.schemas.base import (
-    BiophysicalFlowObjectiveConfig,
-    DiffusionObjectiveConfig,
-    DomainAdaptationObjectiveConfig,
     EncoderDecoderDefinitionSchema,
     ExperimentMetadataSchema,
     FSDPConfigSchema,
-    GANObjectiveConfig,
-    LatentObjectiveConfig,
     ModuleDefinitionSchema,
     MultiContrastContrastiveConfigSchema,
     ParallelismConfigSchema,
     PEFTConfigSchema,
-    R1RegularizationConfig,
-    ReconstructionObjectiveConfig,
     SSLConfigSchema,
-    SSLObjectiveConfig,
     TrainingTaskConfigSchema,
 )
 
@@ -103,63 +95,6 @@ class TestBaseSchemas:
         )
         assert schema.version == "6.0" and schema.created_at == "2026-04-10"
 
-    def test_r1_regularization_config(self):
-        schema = R1RegularizationConfig(weight=5.0)
-        assert schema.weight == 5.0
-        with pytest.raises(ValidationError):
-            R1RegularizationConfig(weight=-1.0)
-
-    def test_gan_objective_config(self):
-        # Lambda fields have been moved to losses.gan (SSOT consolidation)
-        # v6.0: objectives.gan is NO LONGER supported and raises ConfigurationError
-        from spectramr.domain.exceptions import ConfigurationError
-
-        with pytest.raises(ConfigurationError):
-            GANObjectiveConfig()
-
-    def test_reconstruction_objective_config(self):
-        # Lambda fields have been moved to losses.reconstruction (SSOT consolidation)
-        # v6.0: objectives.reconstruction is NO LONGER supported and raises ConfigurationError
-        from spectramr.domain.exceptions import ConfigurationError
-
-        with pytest.raises(ConfigurationError):
-            ReconstructionObjectiveConfig()
-
-    def test_diffusion_objective_config(self):
-        # DiffusionObjectiveConfig no longer accepts timesteps (DEPRECATED)
-        # Timesteps is now SSOT in training.diffusion
-        # Test that objectives.diffusion accepts the fields that remain
-        # NOTE: DiffusionObjectiveConfig does NOT raise ConfigurationError yet in base.py
-        schema = DiffusionObjectiveConfig(cond_drop_prob=0.1)
-        assert schema.cond_drop_prob == 0.1
-        with pytest.raises(ValidationError):
-            DiffusionObjectiveConfig(cond_drop_prob=1.5)
-
-    def test_latent_objective_config(self):
-        # LatentObjectiveConfig.latent_dim is DEPRECATED (SSOT: training.latent_dim)
-        # v6.0: objectives.latent is NO LONGER supported and raises ConfigurationError
-        from spectramr.domain.exceptions import ConfigurationError
-
-        with pytest.raises(ConfigurationError):
-            LatentObjectiveConfig(n_embeddings=512)
-
-    def test_domain_adaptation_objective_config(self):
-        schema = DomainAdaptationObjectiveConfig(num_domains=3)
-        assert schema.num_domains == 3
-        with pytest.raises(ValidationError):
-            DomainAdaptationObjectiveConfig(num_domains=1)
-
-    def test_biophysical_flow_objective_config(self):
-        schema = BiophysicalFlowObjectiveConfig(lambda_dc=2.0)
-        assert schema.lambda_dc == 2.0
-        with pytest.raises(ValidationError):
-            BiophysicalFlowObjectiveConfig(lambda_dc=-1.0)
-
-    def test_ssl_objective_config(self):
-        schema = SSLObjectiveConfig(student_temp=0.2)
-        assert schema.student_temp == 0.2
-        with pytest.raises(ValidationError):
-            SSLObjectiveConfig(student_temp=0.0)
 
     def test_ssl_config_schema(self):
         schema = SSLConfigSchema(method="simclr")

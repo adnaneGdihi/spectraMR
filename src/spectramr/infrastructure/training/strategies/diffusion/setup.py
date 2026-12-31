@@ -3,6 +3,9 @@
 from spectramr.core.module_utils import unwrap_model
 from spectramr.core.parameter_free import strategy_builds_no_optimizer
 from spectramr.infrastructure.checkpointing.restore import ZeroOverlapError, weights
+from spectramr.infrastructure.training.strategies.guide_gain_seam import (
+    guide_declared_in,
+)
 from spectramr.infrastructure.training.strategies.input_noise_gain_seam import (
     gain_declared_in,
     refuse_unscorable_gain,
@@ -88,13 +91,16 @@ def _setup_strategy_specific_components(self) -> None:
         self._critic_window = attach_critic_window(
             self, (getattr(self.env, "losses", None) or {}).get("adversarial")
         )
-    refuse_unscorable_gain(
-        declared=gain_declared_in(self.config),
-        exposes_pre_dc=generator_exposes_pre_dc(unwrap_model(gen)),
-        owns_validation=isinstance(self._score_sde, ScoreSDEEngine)
+    gain_facts = {
+        "exposes_pre_dc": generator_exposes_pre_dc(unwrap_model(gen)),
+        "owns_validation": isinstance(self._score_sde, ScoreSDEEngine)
         and self._score_sde.owns_validation,
-        own_validation_path=type(self)._generate_validation_prediction
+        "own_validation_path": type(self)._generate_validation_prediction
         is not DiffusionTrainingStrategy._generate_validation_prediction,
+    }
+    refuse_unscorable_gain(declared=gain_declared_in(self.config), **gain_facts)
+    refuse_unscorable_gain(
+        declared=guide_declared_in(self.config), names="ring_guide_*", **gain_facts
     )
 
     self._log_config_features(self.logging_service)

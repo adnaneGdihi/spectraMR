@@ -87,6 +87,12 @@ def dest_path(stage: Path, source: Path, key: str) -> Path:
     return stage / rel_parent / f"{VERSION_PREFIX}{key}" / resolved.name
 
 
+def tree_path(root: Path, members: list[tuple[str, os.stat_result]]) -> Path:
+    """Where the files ``members`` of ``root`` lie under a stage, side by side as they do there:
+    ``<root>/@<digest of their names and versions>``."""
+    return Path(str(root.resolve()).lstrip(os.sep), f"{VERSION_PREFIX}{set_key(members)}")
+
+
 def source_of(stage: Path, path: str | Path) -> Path:
     """The source a copy under ``stage`` was made from; ``path`` itself when it is not a copy.
 

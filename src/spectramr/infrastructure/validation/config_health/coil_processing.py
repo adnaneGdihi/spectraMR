@@ -25,8 +25,9 @@ class CoilProcessingHealthChecks:
         2. ``compression.method == "gcc"`` is reserved / not implemented.
         3. ``estimation.method == "file"`` needs ``maps_path``.
         4. ``compression.method == "svd"`` ⇒ ``model.in_channels ==
-           2 * num_virtual_coils`` (real+imag per virtual coil), skipped for
-           models that concatenate extra channels at runtime.
+           2 * num_virtual_coils`` (real+imag per virtual coil), or one per coil for a
+           model that counts complex coils; skipped for models that concatenate extra
+           channels at runtime and for coordinate networks.
         """
         physics = getattr(config, "physics", None)
         plan = coil_plan_of(getattr(config, "data", None), physics)
@@ -104,17 +105,21 @@ class CoilProcessingHealthChecks:
             and model is not None
             and not self._expects_input_concat(model)
             and not self._is_paired_contrast(config, model_type)
+            and not getattr(
+                self._resolve_strategy_class(config), "model_input_is_coordinates", False  # ty: ignore[missing-attribute]
+            )
         ):
             in_ch = getattr(model, "in_channels", None)
             nvc = plan.num_virtual_coils
-            if in_ch is not None and nvc is not None and int(in_ch) != 2 * int(nvc):
+            per_coil = self._channels_per_virtual_coil(model_type)  # ty: ignore[missing-attribute]
+            if in_ch is not None and nvc is not None and int(in_ch) != per_coil * int(nvc):
                 return HealthCheckResult(
                     passed=False,
                     check_name="coil_processing_consistency",
                     message=(
                         f"compression.method='svd' with num_virtual_coils={nvc} "
-                        f"implies model.in_channels=={2 * int(nvc)} (real+imag per "
-                        f"virtual coil), but in_channels={in_ch}."
+                        f"implies model.in_channels=={per_coil * int(nvc)} ({per_coil} per "
+                        f"virtual coil for this model), but in_channels={in_ch}."
                     ),
                     severity="error",
                     category="channel_mismatch",
@@ -122,7 +127,7 @@ class CoilProcessingHealthChecks:
                         "physics.coil_processing.compression.num_virtual_coils",
                         "model.in_channels",
                     ],
-                    fix_hint=f"Set model.in_channels to {2 * int(nvc)}.",
+                    fix_hint=f"Set model.in_channels to {per_coil * int(nvc)}.",
                 )
 
         # 5/6. output-representation consistency. A 'magnitude' output is a single

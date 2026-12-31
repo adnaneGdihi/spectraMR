@@ -39,20 +39,24 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
-from spectramr.infrastructure.training.strategies.loss_folding import (
-    declared_loss_weights,
-    scheduled_overrides,
+from spectramr.infrastructure.training.strategies.engine import (
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
 )
-from spectramr.infrastructure.training.strategies.loss_folding_apply import (
-    fold_builder_image_losses,
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
 )
+from spectramr.infrastructure.training.strategies.engine.terms import Term, graded_loss
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.teichmuller_degrade import (
     radial_beltrami_endpoint,
     sfc_degrade,
@@ -62,9 +66,10 @@ from spectramr.models.diffusion.teichmuller_schedule import (
     TeichmullerScheduleHead,
     teichmuller_mu_schedule,
 )
+from spectramr.models.losses.elementary import shared_loss
 
 
-class TeichmullerColdDiffusionStrategy(BaseTrainingStrategy):
+class TeichmullerColdDiffusionStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Cold-diffusion-style training with a Teichmüller-geodesic schedule.
 
     The strategy holds a :class:`TeichmullerScheduleHead` and two fixed
@@ -195,14 +200,24 @@ class TeichmullerColdDiffusionStrategy(BaseTrainingStrategy):
         """Apply a ``μ_t``-parameterised k-space attenuation to ``image`` (see :func:`sfc_degrade`)."""
         return sfc_degrade(image, mu_t)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor | None = None,
-        target_batch: torch.Tensor | None = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        def smoothness(ctx: StepContext) -> torch.Tensor:
+            """Geodesic-smoothness penalty on log-dilatation second differences."""
+            log_k = ctx.prepared.batch_context["dilatation"].log()
+            return shared_loss("second_difference_energy")(log_k)
+
+        return (
+            Term("teich_cold_recon", graded_loss("l1"), self.lambda_degrade),
+            Term("teich_cold_geodesic_smoothness", smoothness, self.lambda_teich),
+            Term(
+                "teich_cold_dilatation_max",
+                lambda ctx: ctx.prepared.batch_context["dilatation"].max(),
+                None,
+            ),
+        )
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        target_batch = step.target_batch
         if target_batch is None:
             raise ValueError(
                 "TeichmullerColdDiffusionStrategy requires a target_batch; "
@@ -220,36 +235,17 @@ class TeichmullerColdDiffusionStrategy(BaseTrainingStrategy):
         # GPU sync in the training loop — CLAUDE.md performance rule) and
         # gathered out of r before μ_t is formed, so μ_t keeps its graph connection to
         # the schedule head.
-        step_idx = torch.randint(0, self.n_steps, (1,), device=device)
+        # Step 0 is the clean end of the pinned schedule and would only fit the identity.
+        step_idx = torch.randint(1, self.n_steps, (1,), device=device)
         mu_t = teichmuller_mu_schedule(self.mu0, self.muT, r.index_select(0, step_idx)).squeeze(0)
-        degraded = self._sfc_degrade(target_batch, mu_t)
-        restored = self.generator_model(degraded)
-        degrade_loss = F.l1_loss(restored, target_batch)
-
-        # Geodesic-smoothness penalty on log-dilatation second differences.
         dilatation = (1.0 + r) / (1.0 - r).clamp_min(1e-6)
-        log_k = dilatation.log()
-        teich_smooth = (log_k.diff().diff()).pow(2).mean()
-
-        out = {
-            "g_total_loss": self.lambda_degrade * degrade_loss + self.lambda_teich * teich_smooth,
-            "teich_cold_recon": degrade_loss.detach(),
-            "teich_cold_geodesic_smoothness": teich_smooth.detach(),
-            "teich_cold_dilatation_max": dilatation.detach().max(),
-        }
-        aux = fold_builder_image_losses(
-            getattr(self.env, "losses", None),
-            self._weight_table,
-            scheduled_overrides(self),
-            restored,
-            target_batch,
-            out,
-            inline_managed=self.inline_losses,
-            iteration=resolve_loop_iteration(self),
+        return PreparedInputs(
+            self._sfc_degrade(target_batch, mu_t),
+            batch_context={"target": target_batch, "dilatation": dilatation},
         )
-        if aux is not None:
-            out["g_total_loss"] = out["g_total_loss"] + aux
-        return out
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        return Prediction(self.generator_model(prepared.model_input))
 
     @torch.no_grad()
     def validation_step(
@@ -267,7 +263,7 @@ class TeichmullerColdDiffusionStrategy(BaseTrainingStrategy):
         restored = self.generator_model(self._sfc_degrade(target, mu_last))
         computer = self._get_validation_metrics_computer(self.config)
         metrics = {f"val_{k}": v for k, v in computer.compute(restored, target).items()}
-        metrics["val_teich_cold_recon"] = F.l1_loss(restored, target)
+        metrics["val_teich_cold_recon"] = shared_metric("mae", restored.device)(restored, target)
         return metrics
 
 

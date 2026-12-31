@@ -29,15 +29,17 @@ Virtual-fiducial anchor
 -----------------------
 We compute a **data-independent** marker :math:`m^*` from
 :class:`spectramr.infrastructure.physics.virtual_fiducial.VirtualFiducial`
-(a fixed Gaussian-grid probe — no dependence on the batch target, hence no
-target leak). The marker-restriction operator :math:`V(\\cdot)` keeps only the
+(a fixed Gaussian-grid probe, no dependence on the batch). It is added to the clean
+image, as the digital twin does, so the trajectory starts from :math:`x_0 + m^*` and the
+network's estimate must carry the marker; the known :math:`m^*` is subtracted again before
+the estimate is graded against :math:`x_0`. The marker-restriction operator :math:`V(\\cdot)` keeps only the
 marker support, implemented with
 :class:`spectramr.infrastructure.physics.vf_operators.MarkerPriorProjection`'s
 diagonal mask. We penalise
 
 .. math::
 
-    \\beta(t)\\,\\bigl\\lVert V\\bigl(f_\\theta(x_{t_n})\\bigr) - m^* \\bigr\\rVert_1
+    \\beta(t)\\,\\bigl\\lVert V\\bigl(f_\\theta(x_{t_n}) - x_0\\bigr) - m^* \\bigr\\rVert_1
 
 with a noise-gated weight
 
@@ -61,23 +63,29 @@ defaults (and may be overridden by attaching attributes before training).
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-from torch.nn import functional as func
 
 from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.physics.vf_operators import MarkerPriorProjection
 from spectramr.infrastructure.physics.virtual_fiducial import VirtualFiducial
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.elementary import shared_loss
 
 from .diffusion import DiffusionTrainingStrategy
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term
+from .listed_loss_build import pair_term
 from .ssl_views import ema_update
+from .target_role_fold import target_role_computer
 from .validation_rng import fixed_validation_draws
 
 
-class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
+class VFConsistencyDistillationStrategy(InlineObjectiveMixin, DiffusionTrainingStrategy):
     """Few-step consistency distillation with a noise-gated VF anchor.
 
     Constructor-default knobs (set as instance attributes; no YAML keys):
@@ -100,8 +108,13 @@ class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
     # every rank from the synchronised weights, so it needs no reduction.
     parallel_compat = frozenset({"replicated"})
 
-    #: Loss ownership (issue #1918). mse_loss(student_pred, teacher_pred) is a DISTILLATION term against the
+    #: Loss ownership (issue #1918). MSE(student_pred, teacher_pred) is a DISTILLATION term against the
     #: teacher; declared ``losses.image_losses`` are folded onto the student's clean estimate against x0.
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "consistency_matching": "image_losses",
+        "noise_gated_anchor_l1": "image_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"consistency_matching"})
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = True
     empty_loss_stack_is_design: ClassVar[bool] = True
@@ -118,6 +131,7 @@ class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
         "vf_grid_spacing": 16,
         "vf_im_size": None,
     }
+    _step_computer = target_role_computer
 
     # ------------------------------------------------------------------ knobs
     def _knob(self, name: str) -> Any:
@@ -167,8 +181,7 @@ class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
         """Build (and cache, per image size) the data-independent marker ``m*`` and its mask.
 
         Returns ``(marker, mask)`` both broadcastable to ``ref`` ([B,C,H,W]).
-        The marker is a fixed Gaussian-grid probe -- it never sees the target,
-        so anchoring to it cannot leak the reconstruction target.
+        The marker is a fixed Gaussian-grid probe -- it never sees the target.
         """
         h, w = self._knob("vf_im_size") or ref.shape[-2:]
         cached = getattr(self, "_vf_marker", None)
@@ -192,10 +205,11 @@ class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
         self._vf_mask = projector.mask
         return self._vf_marker, self._vf_mask
 
-    @staticmethod
-    def _restrict(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        """Marker-restriction operator :math:`V(x) = m \\odot x`."""
-        return mask * x
+    def _marker(self, ref: torch.Tensor) -> torch.Tensor | None:
+        """The marker carried by the clean state, or ``None`` when the anchor is off."""
+        if float(self._knob("beta0")) == 0.0:
+            return None
+        return self._ensure_vf(ref)[0].expand_as(ref)
 
     # --------------------------------------------------------------- gate
     def _beta_gate(self, sigma_t: torch.Tensor) -> torch.Tensor:
@@ -205,20 +219,34 @@ class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
         return beta0 * torch.exp(-((sigma_t / max(sigma_data, 1e-8)) ** 2))
 
     # ------------------------------------------------------------- main loss
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        def anchor(ctx: StepContext) -> torch.Tensor:
+            """``||V(f_theta(x_{t_{n+1}}) - x0) - m*||_1``, noise-gated by beta(t)."""
+            if ctx.prepared.batch_context["marker"] is None:
+                return ctx.target.new_zeros((), dtype=ctx.prediction.output.dtype)
+            beta = self._beta_gate(ctx.prepared.batch_context["t_now"])  # large sigma -> ~0
+            return shared_loss("noise_gated_anchor_l1")(
+                ctx.graded.pred, ctx.target, self._vf_mask, beta
+            )
+
+        return (
+            pair_term(
+                self,
+                "loss_consistency",
+                "consistency_matching",
+                lambda ctx: (ctx.prediction.output, ctx.prediction.intermediates[0]),
+            ),
+            *self._live(Term("loss_vf_anchor", anchor, "noise_gated_anchor_l1")),
+        )
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
         gen = getattr(self.env, "generator", None)
-        if gen is None or target_batch is None:
+        if gen is None or step.target_batch is None:
             missing = "a generator" if gen is None else "a target batch"
             raise ValueError(f"vf_consistency_distillation needs {missing}; neither loss can be formed.")
 
         # The prepared target, not ``batch["target"]``: it carries ``pre_loss_target``.
-        x0 = target_batch
+        x0 = step.target_batch
         b = x0.shape[0]
         dim_pad = [1] * (x0.dim() - 1)
 
@@ -232,11 +260,14 @@ class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
         sigma_next = t_next
         sigma_now = t_now
 
+        marker = self._marker(x0)
+        clean = x0 if marker is None else x0 + marker
+
         noise = torch.randn_like(x0)
-        x_next = x0 + sigma_next * noise  # x_{t_{n+1}}
+        x_next = clean + sigma_next * noise  # x_{t_{n+1}}
 
         # One deterministic solver step toward t_n (Euler on PF-ODE: rescale noise).
-        x_hat_now = x0 + sigma_now * noise  # x̂_{t_n}
+        x_hat_now = clean + sigma_now * noise  # x̂_{t_n}
 
         # Both forward inputs are formed here, so ``first_steps/input_prepared``
         # -- captured before the forward pass -- is the clean x0, not either of
@@ -263,13 +294,32 @@ class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
                 "model_input_key": "model_input",
                 "note": (
                     "Consistency distillation feeds the student x_{t_{n+1}} = "
-                    "x0 + sigma_next * noise and the frozen EMA teacher "
-                    "x_hat_{t_n} = x0 + sigma_now * noise -- the SAME noise "
+                    "x0 + m + sigma_next * noise and the frozen EMA teacher "
+                    "x_hat_{t_n} = x0 + m + sigma_now * noise (m: the fiducial, "
+                    "absent when beta0 is 0) -- the SAME noise "
                     "draw at two adjacent trajectory knots. "
                     "'first_steps/input_prepared' is PRE-noising."
                 ),
             },
         )
+
+        return PreparedInputs(
+            x_next,
+            batch_context={
+                "gen": gen,
+                "teacher_input": x_hat_now,
+                "t_next": t_next,
+                "t_now": t_now,
+                "marker": marker,
+                "target": x0,
+            },
+        )
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        ctx = prepared.batch_context
+        gen, t_next, t_now = ctx["gen"], ctx["t_next"], ctx["t_now"]
+        x_hat_now = ctx["teacher_input"]
+        x_next = prepared.model_input
 
         def _fwd(
             module: torch.nn.Module,
@@ -305,37 +355,20 @@ class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
                 t_now,
                 takes_time=self._generator_accepts_time(teacher),
             )
+            # f(x, 0) = x is what ties the trajectory to the data; without it a network that
+            # answers a constant has zero consistency loss.
+            teacher_pred = torch.where(t_now == 0, x_hat_now, teacher_pred)
 
-        loss_consistency = func.mse_loss(student_pred, teacher_pred)
+        return Prediction(student_pred, intermediates=[teacher_pred])
 
-        # ---- VF anchor: ||V(f_theta(x_{t_n})) - m*||_1, noise-gated by beta(t).
-        beta0 = float(self._knob("beta0"))
-        if beta0 == 0.0:
-            loss_vf_anchor = torch.zeros((), device=x0.device, dtype=loss_consistency.dtype)
-        else:
-            marker, mask = self._ensure_vf(x0)
-            # Student reconstruction at the (low-noise) origin estimate.
-            v_pred = self._restrict(student_pred, mask)
-            v_target = self._restrict(marker.expand_as(student_pred), mask)
-            beta = self._beta_gate(sigma_now)  # [B,1,..]; large sigma -> ~0
-            l1 = (v_pred - v_target).abs()
-            loss_vf_anchor = (beta * l1).mean()
-
-        loss_total = loss_consistency + loss_vf_anchor
-        components = {
-            "loss_consistency": loss_consistency.detach()
-            if loss_total is not loss_consistency
-            else loss_consistency,
-            "loss_vf_anchor": loss_vf_anchor.detach(),
-        }
-        aux = self._apply_builder_image_losses(student_pred, x0, components)
-        if aux is not None:
-            loss_total = loss_total + aux
-
-        # EMA update AFTER computing the targets for this step.
-        self._update_ema(gen)
-
-        return {"loss_total": loss_total, **components}
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        marker = prepared.batch_context["marker"]
+        estimate = prediction.output if marker is None else prediction.output - marker
+        # The teacher output is already formed, so the EMA update cannot move this step's target.
+        self._update_ema(prepared.batch_context["gen"])
+        return LossInputs(pred=estimate, target=prepared.batch_context["target"])
 
     # ------------------------------------------------------------- few-step sample
     def _generate_validation_prediction(
@@ -358,7 +391,10 @@ class VFConsistencyDistillationStrategy(DiffusionTrainingStrategy):
         with fixed_validation_draws(target_batch.device, kwargs.get("batch_idx")):
             # Training's t=1 state is x0 + 1.0 * noise; the input stands in for the unseen x0.
             x_init = input_batch + torch.randn_like(target_batch)
-            return self.sample(gen, x_init, n_steps=n_steps)
+            marker = self._marker(target_batch)
+            if marker is None:
+                return self.sample(gen, x_init, n_steps=n_steps)
+            return self.sample(gen, x_init + marker, n_steps=n_steps) - marker
 
     @torch.no_grad()
     def sample(

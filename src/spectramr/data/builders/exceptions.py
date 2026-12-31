@@ -14,9 +14,3 @@ class DatasetNotFoundError(DatasetValidationError):
     """Raised when required dataset files not found."""
 
     pass
-
-
-class DatasetTypeNotSupportedError(DatasetValidationError):
-    """Raised when dataset type not registered."""
-
-    pass

@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 else:
     _Host = object
 
-__all__ = ["SenseCombinedInputMixin", "takes_sense_combined_input", "unit_norm_maps"]
+__all__ = ["SenseCombinedInputMixin", "takes_sense_combined_input", "unit_norm_maps", "with_unit_norm_maps"]
 
 
 def takes_sense_combined_input(config: Any) -> bool:
@@ -65,7 +65,7 @@ def unit_norm_maps(maps: torch.Tensor) -> torch.Tensor:
     return unfold_depth(torch.where(support, flat / norm.clamp_min(1e-12), 0.0), layout)
 
 
-def _with_unit_norm_maps(batch: Any) -> dict[str, Any]:
+def with_unit_norm_maps(batch: Any) -> dict[str, Any]:
     """A shallow copy of the batch whose complex coil maps are :func:`unit_norm_maps`."""
     fields = dict(_as_aux_mapping(batch))
     for key in COIL_MAP_KEYS:
@@ -189,7 +189,7 @@ class SenseCombinedInputMixin(_Host):
         **kwargs: Any,
     ) -> dict[str, float]:
         if self._combining() and batch_data is not None:
-            batch_data = _with_unit_norm_maps(batch_data)
+            batch_data = with_unit_norm_maps(batch_data)
         return super().validation_step(input_batch, target_batch, batch_data=batch_data, **kwargs)
 
     def _compute_training_metrics(
@@ -205,11 +205,12 @@ class SenseCombinedInputMixin(_Host):
         The generic path would cut the target's channels to the prediction's two.
         """
         if self._combining() and self._training_metrics_due(config, current_step):
-            batch_data = _with_unit_norm_maps(batch_data)
+            batch_data = with_unit_norm_maps(batch_data)
             maps, _ = coil_maps(batch_data, pred)
             pred = as_interleaved(
                 sense_forward(as_complex_coils(pred.detach(), name="prediction"), maps)
             )
+            target, _ = fold_depth(target)  # a volume's slices are the prediction's batch
         return super()._compute_training_metrics(
             pred, target, config=config, current_step=current_step, batch_data=batch_data
         )

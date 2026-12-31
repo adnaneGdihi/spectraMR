@@ -21,31 +21,42 @@ from __future__ import annotations
 
 import math
 from contextlib import nullcontext
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, NamedTuple, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.core.module_utils import has_buffers_or_dropout
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.infrastructure.training.strategies.engine import (
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import (
+    Term,
+    ValueTerm,
+    shared_parts,
+)
 from spectramr.infrastructure.training.strategies.gan import GANTrainingStrategy
 from spectramr.infrastructure.training.strategies.loss_folding import scheduled_overrides
-from spectramr.infrastructure.training.strategies.loss_folding_apply import (
-    fold_builder_image_losses,
-)
 from spectramr.infrastructure.training.utils.training_utils import (
     clamp_to_range,
     output_range_enforced,
 )
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.generators.field_cocycle_generator import FieldCocycleGenerator
-from spectramr.models.losses.cross_field_losses import (
-    CocycleConsistencyLoss,
-    FieldIdentityLoss,
-    LatentCycleLoss,
-)
+from spectramr.models.losses.elementary import shared_loss
+from spectramr.models.losses.gan_loss_library import shared_gan_loss
+from spectramr.models.losses.registry import create_loss
 from spectramr.models.losses.weights import canonical_loss_name
 
 _N_CONTRAST = 3  # T1w, T2w, T2-FLAIR (mirrors AnatomyFieldRenderer / _CONTRAST_INDEX)
@@ -58,13 +69,14 @@ _SUPPORTED_GAN_LOSSES = ("hinge", "lsgan", "vanilla", "gan", "bce")
 def _disc_adv_loss(loss_type: str, real: torch.Tensor, fake: torch.Tensor) -> torch.Tensor:
     """Discriminator adversarial loss (real should score high, fake low)."""
     if loss_type == "hinge":
-        return F.relu(1.0 - real).mean() + F.relu(1.0 + fake).mean()
+        real_l, fake_l = shared_gan_loss("gan_hinge").compute_discriminator_loss(real, fake)
+        return real_l + fake_l
     if loss_type == "lsgan":
-        return 0.5 * (real - 1.0).pow(2).mean() + 0.5 * fake.pow(2).mean()
+        real_l, fake_l = shared_gan_loss("gan_lsgan").compute_discriminator_loss(real, fake)
+        return 0.5 * (real_l + fake_l)
     if loss_type in ("vanilla", "gan", "bce"):
-        return F.binary_cross_entropy_with_logits(
-            real, torch.ones_like(real)
-        ) + F.binary_cross_entropy_with_logits(fake, torch.zeros_like(fake))
+        real_l, fake_l = shared_gan_loss("gan_standard").compute_discriminator_loss(real, fake)
+        return real_l + fake_l
     raise ValueError(  # pitfall #9/#15: unimplemented type must fail loudly
         f"field_cocycle: unsupported losses.gan.gan_loss_type={loss_type!r}; "
         f"supported: {_SUPPORTED_GAN_LOSSES} (wgan-gp needs a gradient penalty this "
@@ -75,15 +87,24 @@ def _disc_adv_loss(loss_type: str, real: torch.Tensor, fake: torch.Tensor) -> to
 def _gen_adv_loss(loss_type: str, fake: torch.Tensor) -> torch.Tensor:
     """Generator adversarial loss (fake should fool the discriminator)."""
     if loss_type == "hinge":
-        return -fake.mean()
+        return shared_gan_loss("gan_hinge").compute_generator_loss(fake)
     if loss_type == "lsgan":
-        return 0.5 * (fake - 1.0).pow(2).mean()
+        return 0.5 * shared_gan_loss("gan_lsgan").compute_generator_loss(fake)
     if loss_type in ("vanilla", "gan", "bce"):
-        return F.binary_cross_entropy_with_logits(fake, torch.ones_like(fake))
+        return shared_gan_loss("gan_standard").compute_generator_loss(fake)
     raise ValueError(
         f"field_cocycle: unsupported losses.gan.gan_loss_type={loss_type!r}; "
         f"supported: {_SUPPORTED_GAN_LOSSES}."
     )
+
+
+class _Renders(NamedTuple):
+    """The latent of the source, its re-encoding, and the identity and composed renders."""
+
+    q: torch.Tensor
+    q_again: torch.Tensor
+    x_id: torch.Tensor
+    x_mt: torch.Tensor
 
 
 class FieldCocycleTranslationStrategy(GANTrainingStrategy):
@@ -171,15 +192,14 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
 
         # Registered loss modules ARE the runtime path (weight applied by the strategy
         # from the curriculum; module weight stays 1.0). Keeps them non-facade.
-        self._cocycle_loss = CocycleConsistencyLoss(weight=1.0)
-        self._identity_loss = FieldIdentityLoss(weight=1.0)
-        self._latent_cycle_loss = LatentCycleLoss(weight=1.0)
+        self._cocycle_loss = create_loss("cocycle_consistency", weight=1.0)
+        self._identity_loss = create_loss("field_identity", weight=1.0)
+        self._latent_cycle_loss = create_loss("latent_cycle", weight=1.0)
 
         # Exposure contract (Corollary 5): the last measured epsilon_coc.
         self.last_cocycle_residual: torch.Tensor | None = None
         # The residual that actually discriminates the method from the G=Id facade:
         # ||G(x;s,t) - G(x;s,s)||. See docs/lean/MRIxFields/MRIxFields/Cocycle.lean.
-        self.last_field_sensitivity: torch.Tensor | None = None
 
         # Mapping-like batch captured by ``train_step`` so the closures can read the
         # field/contrast scalars the GAN unpack path drops. The training loop wraps the
@@ -205,6 +225,10 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
         if canonical_loss_name(name) in self._weight_table:
             return self._live_or_static_weight(name, training_block_weight)
         return self._scheduled().get(name, training_block_weight)
+
+    def _l1_weight(self) -> float:
+        """The live ``losses.*`` l1 weight; 1.0 undeclared, since no training-block knob exists."""
+        return self._live_loss_weight("l1") if self._live_weight_is_declared("l1") else 1.0
 
     def _scheduled(self) -> dict[str, float]:
         """Curriculum overrides published to loop_state each step (empty if none)."""
@@ -329,6 +353,8 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
             else:
                 with torch.no_grad():
                     _, x_hat = self._direct(gen, input_batch, b_s, b_t, cid)
+            if output_range_enforced(self.config):  # the image the generator step scores
+                x_hat = clamp_to_range(x_hat, enable=True, telemetry=False)
             cond_t = self._field_contrast_cond(target_batch, b_t, cid)
             real_logits = discriminator(torch.cat([target_batch, cond_t], dim=1))
             fake_logits = discriminator(torch.cat([x_hat, cond_t], dim=1))
@@ -346,113 +372,25 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
         discriminator: nn.Module,
         epoch: int,
         iteration: int,
-        losses_dict: dict[str, Any] | None = None,
     ) -> Any:
-        gen = self.env.generator
-        b_s, b_t, cid = self._batch_fields(target_batch.device)
+        fields = self._batch_fields(target_batch.device)
 
         def g_closure() -> torch.Tensor:
             if isinstance(discriminator, nn.Module):
                 discriminator.requires_grad_(False)
-            components: dict[str, torch.Tensor] = {}
-
-            # q = Phi(x; b_s), x_hat = G(x; s, t)
-            q, x_hat = self._direct_pass or self._direct(gen, input_batch, b_s, b_t, cid)
-            self._direct_pass = None
-            if output_range_enforced(self.config):
-                x_hat = clamp_to_range(x_hat, enable=True, telemetry=False)
-
-            # Paired fidelity (always on — pins away from G=Id collapse).
-            loss_fid = self._term_weight("l1", 1.0) * F.l1_loss(x_hat, target_batch)
-            # Latent-cycle (coboundary consistency of the encode-once architecture).
-            loss_latent = self._latent_cycle_loss(gen.encode(x_hat, b_t), q)
-            # Field-identity: render back at the source field reproduces the source.
-            x_id = gen.render(q, b_s, cid)  # G(x; s, s)
-            loss_identity = self._identity_loss(x_id, input_batch)
-            # Cocycle: compose through a freely-sampled intermediate field m and match
-            # the direct render (detached target -> composite is pulled to the
-            # fidelity-supervised branch, which is the stable direction).
-            b_m = self._sample_intermediate_field(b_t)
-            # At weight 0 the residual is only logged, so its renders need no backward.
-            w_coc = self._term_weight("cocycle_consistency", self._cocycle_weight)
-            with nullcontext() if w_coc else torch.no_grad():
-                x_m = gen.render(q, b_m, cid)
-                inner = x_m.detach() if self._detach_inner else x_m
-                x_mt = gen.render(gen.encode(inner, b_m), b_t, cid)
-                loss_cocycle = self._cocycle_loss(x_mt, x_hat.detach())
-            # Adversarial (hinge/lsgan/vanilla against the field-conditioned D).
-            cond_t = self._field_contrast_cond(x_hat, b_t, cid)
-            fake_logits = discriminator(torch.cat([x_hat, cond_t], dim=1))
-            loss_adv = _gen_adv_loss(self._gan_loss_type, fake_logits)
-
-            # Curriculum: scheduled weight supersedes the static config weight.
-            sched = self._scheduled()
-            w_lat = self._term_weight("latent_cycle", self._latent_cycle_weight)
-            w_id = self._term_weight("field_identity", self._identity_weight)
-            w_adv = self._term_weight("adversarial", self._adversarial_weight)
-
-            g_total = (
-                loss_fid
-                + w_lat * loss_latent
-                + w_coc * loss_cocycle
-                + w_id * loss_identity
-                + w_adv * loss_adv
+            losses = self._compute_losses_impl(
+                input_batch, target_batch, epoch, fields=fields, discriminator=discriminator
             )
-
-            # Fold the declarative sharpening losses (hfen/ms_ssim/lpips) with the
-            # same curriculum map; the inline l1 placeholder and the four terms
-            # computed above are skipped (no double count).
-            aux = fold_builder_image_losses(
-                self.env.losses,
-                self._weight_table,
-                sched,
-                x_hat,
-                target_batch,
-                components,
-                inline_managed=self.inline_losses,
-                iteration=resolve_loop_iteration(self),
-            )
-            if aux is not None:
-                g_total = g_total + aux
-
+            self.last_field_sensitivity = losses["field_sensitivity"]
+            self.last_cocycle_residual = losses["cocycle_residual"]
             with torch.no_grad():
-                # Anti-facade instrument (MRIxFields/Cocycle.lean). A zero cocycle
-                # residual certifies NOTHING: the field-blind autoencoder R(q,b) = D(q)
-                # with D∘E = id is exactly G = Id, and it drives cocycle, latent-cycle
-                # AND field-identity to zero (`IsFacade.all_residuals_zero`). What
-                # separates the method from that facade is whether the render actually
-                # MOVES when only the target field changes:
-                #     field_sensitivity = ||G(x; s,t) - G(x; s,s)|| = ||x_hat - x_id||
-                # and `fieldSensitivity_ge_of_fidelity` certifies the floor
-                #     delta - eps_fid - eps_id   with delta = ||y_t - x||,
-                # so a run whose measured sensitivity sits at ~0 while delta is large is
-                # collapsed, whatever its cocycle_residual says. Both tensors are already
-                # in hand — this costs no extra forward pass.
-                field_sens = torch.mean(torch.abs(x_hat - x_id))
-                delta = torch.mean(torch.abs(target_batch - input_batch))
-                self.last_field_sensitivity = field_sens
-                self._last_step_metrics["field_sensitivity"] = field_sens
-                self._last_step_metrics["field_gap_delta"] = delta.detach()
-                self._last_step_metrics["field_sensitivity_floor"] = (
-                    delta - loss_fid.detach() - loss_identity.detach()
-                )
-                self.last_cocycle_residual = loss_cocycle.detach()
-                self._last_step_metrics["g_total_loss"] = g_total.detach()
-                self._last_step_metrics["loss_fidelity"] = loss_fid.detach()
-                self._last_step_metrics["loss_latent_cycle"] = loss_latent.detach()
-                self._last_step_metrics["loss_cocycle"] = loss_cocycle.detach()
-                self._last_step_metrics["cocycle_residual"] = loss_cocycle.detach()
-                self._last_step_metrics["loss_field_identity"] = loss_identity.detach()
-                self._last_step_metrics["g_adversarial"] = loss_adv.detach()
-                for k, v in components.items():
-                    self._last_step_metrics[k] = v
+                self._last_step_metrics.update({k: v.detach() for k, v in losses.items()})
                 if hasattr(self, "_compute_training_metrics"):
-                    current_step = resolve_loop_iteration(self)
                     train_metrics = self._compute_training_metrics(
-                        pred=x_hat,
+                        pred=self._last_prediction,
                         target=target_batch,
                         config=self.config,
-                        current_step=current_step,
+                        current_step=resolve_loop_iteration(self),
                     )
                     self._last_step_metrics.update(
                         {
@@ -460,9 +398,95 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
                             for k, v in train_metrics.items()
                         }
                     )
-            return g_total
+            return losses["g_total_loss"]
 
         return g_closure
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """Fidelity, latent cycle, cocycle, identity, critic; then the anti-facade columns.
+
+        A zero cocycle residual certifies nothing: the field-blind autoencoder, G = Id,
+        drives every residual to zero (``IsFacade.all_residuals_zero`` in
+        MRIxFields/Cocycle.lean). What separates the method from it is whether the render
+        moves with the target field alone: ``field_sensitivity = |G(x; s,t) - G(x; s,s)|``,
+        which ``fieldSensitivity_ge_of_fidelity`` bounds below by
+        ``field_sensitivity_floor = field_gap_delta - eps_fid - eps_id``. A run whose
+        sensitivity stays near 0 under a large gap has collapsed.
+        """
+        part = shared_parts(self._residuals)
+        # The scheduled weight supersedes the static config weight.
+        w_latent = self._term_weight("latent_cycle", self._latent_cycle_weight)
+        w_identity = self._term_weight("field_identity", self._identity_weight)
+        w_adversarial = self._term_weight("adversarial", self._adversarial_weight)
+        monitored = (
+            "cocycle_residual",
+            "field_sensitivity",
+            "field_gap_delta",
+            "field_sensitivity_floor",
+        )
+        return (
+            ValueTerm("loss_fidelity", part("fidelity"), self._l1_weight()),
+            Term("loss_latent_cycle", part("latent_cycle"), w_latent),
+            Term("loss_cocycle", part("cocycle_residual"), self._cocycle_term_weight()),
+            Term("loss_field_identity", part("identity"), w_identity),
+            Term("g_adversarial", self._adversarial, w_adversarial),
+            *(Term(name, part(name), None) for name in monitored),
+        )
+
+    def _cocycle_term_weight(self) -> float:
+        return self._term_weight("cocycle_consistency", self._cocycle_weight)
+
+    def _residuals(self, ctx: StepContext) -> dict[str, torch.Tensor]:
+        made = cast(_Renders, ctx.prediction.intermediates)
+        x_hat, target = ctx.graded.pred, cast(torch.Tensor, ctx.graded.target)
+        source = ctx.prepared.model_input
+        fidelity = shared_loss("l1")(x_hat, target)
+        identity = self._identity_loss(made.x_id, source)
+        with torch.no_grad():
+            gap = torch.mean(torch.abs(target - source))
+            sensitivity = torch.mean(torch.abs(x_hat - made.x_id))
+        return {
+            "fidelity": fidelity,
+            "latent_cycle": self._latent_cycle_loss(made.q_again, made.q),
+            # Detached target: the composite is pulled to the fidelity-supervised branch.
+            "cocycle_residual": self._cocycle_loss(made.x_mt, x_hat.detach()),
+            "identity": identity,
+            "field_sensitivity": sensitivity,
+            "field_gap_delta": gap,
+            "field_sensitivity_floor": gap - fidelity.detach() - identity.detach(),
+        }
+
+    def _adversarial(self, ctx: StepContext) -> torch.Tensor:
+        _, b_t, cid = ctx.prepared.batch_context["fields"]
+        cond = self._field_contrast_cond(ctx.graded.pred, b_t, cid)
+        scores = ctx.step.extras["discriminator"](torch.cat([ctx.graded.pred, cond], dim=1))
+        return _gen_adv_loss(self._gan_loss_type, scores)
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        context = {"target": step.target_batch, "fields": step.extras["fields"]}
+        return PreparedInputs(step.input_batch, batch_context=context)
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """``x_hat = G(x; s, t)`` and every other render the terms compare it with."""
+        gen, source = self.env.generator, prepared.model_input
+        b_s, b_t, cid = prepared.batch_context["fields"]
+        q, x_hat = self._direct_pass or self._direct(gen, source, b_s, b_t, cid)
+        self._direct_pass = None
+        if output_range_enforced(self.config):
+            x_hat = clamp_to_range(x_hat, enable=True, telemetry=False)
+        q_again = gen.encode(x_hat, b_t)
+        x_id = gen.render(q, b_s, cid)  # G(x; s, s)
+        b_m = self._sample_intermediate_field(b_t)
+        # At weight 0 the residual is only logged, so its renders need no backward.
+        with nullcontext() if self._cocycle_term_weight() else torch.no_grad():
+            x_m = gen.render(q, b_m, cid)
+            inner = x_m.detach() if self._detach_inner else x_m
+            x_mt = gen.render(gen.encode(inner, b_m), b_t, cid)
+        return Prediction(x_hat, intermediates=_Renders(q, q_again, x_id, x_mt))
+
+    # The declared sharpening losses (hfen, ms_ssim, lpips) are folded: no GAN computer.
+    _step_pair = InlineObjectiveMixin._step_pair
+    _step_computer = InlineObjectiveMixin._step_computer
 
     # ------------------------------------------------------------------ validation
 
@@ -570,12 +594,14 @@ class FieldCocycleTranslationStrategy(GANTrainingStrategy):
         # against a large field_gap_delta has collapsed, whatever its cocycle_residual
         # says.
         x_id = gen.render(q, b_s, cid)
-        eps_fid = torch.mean(torch.abs(hr_fakes - target_batch))
-        eps_id = torch.mean(torch.abs(x_id - input_batch))
-        delta = torch.mean(torch.abs(target_batch - input_batch))
-        metrics["field_sensitivity"] = float(torch.mean(torch.abs(hr_fakes - x_id)).item())
+        mae = shared_metric("mae", hr_fakes.device)
+        floor = shared_metric("conditioning_sensitivity_lower_bound", hr_fakes.device)(
+            hr_fakes, target_batch, source=input_batch, identity=x_id
+        )
+        delta = mae(target_batch, input_batch)
+        metrics["field_sensitivity"] = float(mae(hr_fakes, x_id).item())
         metrics["field_gap_delta"] = float(delta.item())
-        metrics["field_sensitivity_floor"] = float((delta - eps_fid - eps_id).item())
+        metrics["field_sensitivity_floor"] = float(floor.item())
 
         disc_scores: dict[str, float] = {}
         if self.env.discriminator is not None:

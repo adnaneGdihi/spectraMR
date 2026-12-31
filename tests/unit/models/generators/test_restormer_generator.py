@@ -15,6 +15,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from spectramr.models.generators.restormer_generator import (  # noqa: E402
+    LayerNorm,
     RestormerGenerator,
 )
 
@@ -55,3 +56,20 @@ def test_odd_scale_is_differentiable_end_to_end() -> None:
     model(torch.randn(1, 4, 8, 8)).pow(2).mean().backward()
     grads = [p.grad for p in model.parameters() if p.grad is not None]
     assert grads and all(torch.isfinite(g).all() for g in grads)
+
+
+@pytest.mark.parametrize("kind", ["WithBias", "BiasFree"])
+def test_layer_norm_keeps_a_spatially_constant_channel(kind: str) -> None:
+    """The SR arms hand the network its sub-pixel shifts as constant maps; an instance norm
+    maps every value of such a map to zero."""
+    norm = LayerNorm(8, kind)
+    x = torch.randn(1, 8, 16, 16)
+    shifted = x.clone()
+    shifted[:, 0] += 3.0
+    assert (norm(shifted) - norm(x)).abs().mean() > 0.1
+
+
+def test_layer_norm_with_bias_is_torch_layer_norm_over_channels() -> None:
+    x = torch.randn(2, 8, 5, 5)
+    expected = torch.nn.functional.layer_norm(x.movedim(1, -1), (8,)).movedim(-1, 1)
+    assert torch.allclose(LayerNorm(8)(x), expected, atol=1e-5)

@@ -27,3 +27,11 @@ def test_forward_caches_deformation_field() -> None:
     # The cached field is the one used to warp: differs from the output image.
     assert field.shape == out.shape  # both [B, 2, H, W] here, but distinct tensors
     assert field is not out
+
+
+def test_warp_moves_by_the_velocity_in_pixels() -> None:
+    image = torch.rand(1, 2, 33, 33)
+    velocity = torch.zeros(1, 2, 33, 33)
+    velocity[:, 0] = 8.0
+    warped = NeuralAdvectionGenerator.warp_image(image, velocity)
+    assert torch.allclose(warped[..., :24], image[..., 8:32], atol=1e-4)

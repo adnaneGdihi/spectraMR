@@ -80,7 +80,7 @@ def test_the_default_axes_name_what_the_simulator_reads() -> None:
 
 
 def test_declared_axes_replace_the_default() -> None:
-    twin = DigitalTwinConfig(enabled=True, enable_motion=True, enable_noise=True)
+    twin = DigitalTwinConfig(enabled=True, enable_motion=True)
     assert severity_axes(DigitalTwinSimulator, twin, _config(twin, [1.5])) == ("motion",)
     declared = _config(twin, [1.5], ["noise"])
     assert severity_axes(DigitalTwinSimulator, twin, declared) == ("noise",)
@@ -96,7 +96,7 @@ def test_a_declared_axis_the_twin_does_not_read_is_refused() -> None:
 
 
 def test_the_operator_holds_the_twin_at_the_level_on_the_resolved_axes() -> None:
-    twin_cfg = DigitalTwinConfig(enabled=True, enable_motion=True, enable_noise=True)
+    twin_cfg = DigitalTwinConfig(enabled=True, enable_motion=True)
     strat = VirtualFiducial.__new__(VirtualFiducial)
     strat.config = _config(twin_cfg, [2.0], ["noise"])
     seen: list[dict] = []

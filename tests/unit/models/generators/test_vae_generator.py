@@ -44,3 +44,19 @@ def test_both_registry_names_declare_the_same_capabilities() -> None:
     assert MODEL_REGISTRY["vae"].get("capabilities") == MODEL_REGISTRY["vae_generator"].get(
         "capabilities"
     )
+
+
+def test_the_posterior_heads_exist_before_the_optimizer_is_built() -> None:
+    """The optimizer takes ``parameters()`` before any forward, so no layer may appear later."""
+    import torch
+
+    from spectramr.models.generators.vae_generator import VAEGenerator
+
+    model = VAEGenerator(latent_dim=4, hidden_dims=(4, 8), input_size=16)  # ty: ignore[abstract-class-instantiation]
+    names = {n for n, _ in model.named_parameters()}
+    assert {"encoder.fc_mu.weight", "encoder.fc_logvar.weight"} <= names
+    recon, mu, _ = model(torch.rand(2, 1, 16, 16))
+    assert recon.shape == (2, 1, 16, 16) and mu.shape == (2, 4)
+    assert {n for n, _ in model.named_parameters()} == names
+    with pytest.raises(ValueError, match="input_size"):
+        model(torch.rand(2, 1, 32, 32))

@@ -57,7 +57,7 @@ def test_hallucination_interval_counts_validation_passes():
 
 
 def test_x0_pixel_unet_is_marked_as_generating_through_forward():
-    assert UNet.generate_is_forward is True
+    assert UNet.needs_pixel_chain is True
 
 
 class _VelocityNet(torch.nn.Module):

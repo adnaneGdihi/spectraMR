@@ -17,15 +17,15 @@ from __future__ import annotations
 
 from typing import Any
 
-import torch
-
+from spectramr.infrastructure.training.strategies.engine import LossTerm
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.infrastructure.training.strategies.gan import GANTrainingStrategy
 
 
 class BetaVAEGANStrategy(GANTrainingStrategy):
     """GAN strategy that adds the β-TC-VAE disentanglement term to G's loss.
 
-    The term enters through ``_auxiliary_generator_loss``, called by the generator step.
+    The term enters as an own term of the generator step.
     """
 
     # parallel_compat: Calls generator.beta_tc_term outside the wrapped forward, so DDP/ZeRO
@@ -41,7 +41,6 @@ class BetaVAEGANStrategy(GANTrainingStrategy):
                 f"{type(gen).__name__}; without it the run is a plain GAN. Use the "
                 "beta_vae_gan model_type."
             )
-        self._beta_tc_input: torch.Tensor | None = None
 
     def _beta_tc_weight(self) -> float:
         """Auxiliary weight for the β-TC term (default 1.0).
@@ -58,19 +57,12 @@ class BetaVAEGANStrategy(GANTrainingStrategy):
         w = getattr(gan_cfg, "beta_tc_weight", None) if gan_cfg is not None else None
         return float(w) if w is not None else 1.0
 
-    def _train_generator_step(
-        self, input_batch: torch.Tensor, target_batch: torch.Tensor, *args: Any, **kwargs: Any
-    ) -> Any:
-        self._beta_tc_input = input_batch
-        return super()._train_generator_step(input_batch, target_batch, *args, **kwargs)
-
-    def _auxiliary_generator_loss(
-        self, image: torch.Tensor, auxiliary: Any, target: torch.Tensor
-    ) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
-        """``weight * beta_tc_term(input)``, logged as ``loss_beta_tc``."""
-        if self._beta_tc_input is None:
-            raise RuntimeError(
-                "BetaVAEGANStrategy: no generator input recorded for the beta-TC term."
-            )
-        beta_tc = self.generator_model.beta_tc_term(self._beta_tc_input)
-        return self._beta_tc_weight() * beta_tc, {"loss_beta_tc": beta_tc}
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """``weight * beta_tc_term(input)``, logged unweighted as ``loss_beta_tc``."""
+        return (
+            Term(
+                "loss_beta_tc",
+                lambda ctx: self.generator_model.beta_tc_term(ctx.prepared.model_input),
+                self._beta_tc_weight(),
+            ),
+        )

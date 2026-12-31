@@ -93,14 +93,21 @@ def _cell(value: Any, k: int, n: int) -> str:
     return str(value)
 
 
+def case_stems(ids: dict[str, Any], n: int, fallback: str) -> list[str]:
+    """The file-name stem of each of ``n`` items from its identifiers; ``fallback`` without any."""
+    keys = INDEX_COLUMNS[2:6]  # subject, contrast, file, slice
+    stems = ("_".join(v for v in (_cell(ids.get(key), k, n) for key in keys) if v) for k in range(n))
+    return [_UNSAFE.sub("-", stem or fallback) for stem in stems]
+
+
 class HeldOutSliceWriter:
-    """Renders each observed slice and checks the first batch with ``guard``."""
+    """Renders each observed slice and checks the first non-blank batch with ``guard``."""
 
     def __init__(self, out_dir: Path, guard: DegradationGuard) -> None:
         self.out_dir = Path(out_dir)
         self.guard = guard
         self.rows: list[dict[str, Any]] = []
-        #: The guard's violation on the first batch; the test pass raises on it.
+        #: The guard's violation on the first non-blank batch; the test pass raises on it.
         self.poisoned: str | None = None
         self._checked = False
 
@@ -114,7 +121,8 @@ class HeldOutSliceWriter:
         batch_index: int | None,
     ) -> None:
         rates, stamped = realised_rates(batch_data)
-        if not self._checked:
+        # Blank slices are equal whatever the arm does, so the check waits for a batch with signal.
+        if not self._checked and bool((target_view.abs() > 1e-6).any()):
             self._checked = True
             if input_view is not None:
                 self.poisoned = self.guard.verdict(input_view, target_view, rates, stamped=stamped)
@@ -128,26 +136,15 @@ class HeldOutSliceWriter:
         ids = batch_identifiers(batch_data, n_batch) if batch_data is not None else {}
         rate = rates.cpu().tolist() if rates is not None else None
         source = "" if rates is None else ("loader" if stamped else "mask")
+        batch = "" if batch_index is None else int(batch_index)
+        stems = case_stems(ids, n, f"batch{batch}")
         for k in range(n):
             row = {key: _cell(ids.get(key), k, n) for key in INDEX_COLUMNS[2:6]}
-            row["batch_index"] = "" if batch_index is None else int(batch_index)
+            row["batch_index"] = batch
             row["sample"] = k
             row["realised_acceleration"] = rate[k * len(rate) // n] if rate else ""
             row["rate_source"] = source
-            stem = (
-                "_".join(
-                    v
-                    for v in (
-                        row["subject_id"],
-                        row["contrast"],
-                        row["file_id"],
-                        row["slice_index"],
-                    )
-                    if v
-                )
-                or f"batch{row['batch_index']}"
-            )
-            name = f"{_UNSAFE.sub('-', stem)}_b{row['batch_index']}_{k}.png"
+            name = f"{stems[k]}_b{batch}_{k}.png"
             panel = render_panel(
                 None if inputs is None or k >= inputs.shape[0] else inputs[k],
                 preds[k],

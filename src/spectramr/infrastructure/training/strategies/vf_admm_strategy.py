@@ -26,17 +26,17 @@ from typing import Any, ClassVar, NamedTuple
 import torch
 
 from spectramr.config.schemas.enums import LifecycleStage
-from spectramr.infrastructure.physics.vf_operators import MarkerPriorProjection
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.coil_map_metric_context import (
     coil_map_metric_context,
     routes_coil_map_metric,
 )
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
 from spectramr.infrastructure.training.strategies.listed_loss_build import (
     build_listed_losses,
 )
-from spectramr.infrastructure.training.strategies.loss_folding import drop_inline
 from spectramr.infrastructure.training.strategies.mixins.twin_held_out import TwinSeverityLevels
 from spectramr.infrastructure.training.strategies.ood_acceleration_readout import (
     ood_acceleration_readout,
@@ -51,10 +51,20 @@ from spectramr.infrastructure.training.strategies.simulator_builder import (
     undersampling_mask_kwargs,
 )
 from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
+from spectramr.infrastructure.training.strategies.vf_admm_steps import (
+    own_terms,
+    step_computer,
+    step_inputs,
+    step_pair,
+    step_prediction,
+    step_reporters,
+)
 from spectramr.infrastructure.training.utils.domain_inference import loss_inverts_kspace_target
+from spectramr.infrastructure.training.utils.metric_data_range import registered_psnr
 from spectramr.infrastructure.training.utils.metric_views import MetricViews
 from spectramr.models.blocks.vf_modules import NoiseVarianceEstimator
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.generators.vf_layout import block_to_complex
 from spectramr.models.losses.vf_losses import declared_vf_weight
 
 logger = logging.getLogger(__name__)
@@ -71,7 +81,7 @@ class _Reconstruction(NamedTuple):
     marker_prior_rs: torch.Tensor
 
 
-class ConcreteVFADMMStrategy(TwinSeverityLevels, BaseTrainingStrategy):
+class ConcreteVFADMMStrategy(InlineObjectiveMixin, TwinSeverityLevels, BaseTrainingStrategy):
     """Single-pass reconstruction with marker-anchored prior projection.
 
     Per training step the loss path runs:
@@ -231,117 +241,13 @@ class ConcreteVFADMMStrategy(TwinSeverityLevels, BaseTrainingStrategy):
             pred, clean_norm, target_complex, corrupted_input, marker_prior_norm, marker_prior_rs
         )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute ADMM-based reconstruction losses.
-
-        Args:
-            input_batch: Unused (we corrupt target internally).
-            target_batch: Clean ground truth [B, C, H, W].
-            epoch: Current epoch.
-
-        Returns:
-            Loss dict with 'g_total_loss' and components.
-        """
-        # ``validation_step`` hands over the pass it also scores.
-        rec = kwargs.get("reconstruction") or self._reconstruct(
-            twin_image_target(self.config, target_batch), kwargs.get("batch")
-        )
-        pred, clean_norm, marker_prior_norm = rec.pred, rec.clean_norm, rec.marker_prior
-        clean_target = torch.cat([clean_norm.real, clean_norm.imag], dim=1)
-
-        # Prior projection for this batch
-        marker_mask = self.simulator.marker_mask.to(self.device)
-        proj_mask = marker_mask
-        if rec.marker_prior_rs.shape[1] != proj_mask.shape[1]:
-            proj_mask = proj_mask.expand_as(rec.marker_prior_rs)
-        prior_proj = MarkerPriorProjection(
-            marker_mask=proj_mask,
-            marker_prior=rec.marker_prior_rs,
-        ).to(self.device)
-
-        # Apply prior projection (anchor marker voxels)
-        pred_anchored = prior_proj(pred)
-
-        # Compute standard reconstruction losses
-        env_losses: dict[str, Any] = {}
-        if self.env and hasattr(self.env, "losses"):
-            env_losses = drop_inline(self.env.losses or {}, type(self))
-
-        # Live iteration (loop_state seam). Frozen at 0 the warm-up gate never
-        # opened, so ``l1`` — undeclared by these arms and resolved from the
-        # ``lambda_l1`` schema default of 10.0 — was absent from ``components``
-        # for the whole run (pitfall #16, #1937).
-        loss_output = self.loss_computer.compute(
-            pred=pred_anchored,
-            target=clean_target,
-            epoch=epoch,
-            iteration=resolve_loop_iteration(self),
-            losses_dict=env_losses,
-        )
-
-        standard_recon_loss = loss_output.total
-        if standard_recon_loss is None:
-            standard_recon_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
-
-        loss_prior = self.loss_marker_prior(
-            pred,
-            clean_target,
-            marker_mask=marker_mask,
-            marker_prior=marker_prior_norm,
-        )
-        loss_marker = self.loss_marker(
-            pred,
-            clean_target,
-            marker_mask=marker_mask,
-            ideal_marker=marker_prior_norm,
-        )
-
-        # Noise variance from marker (monitoring)
-        noise_var = self.noise_estimator(rec.corrupted_input, marker_mask)
-
-        g_total_loss = (
-            standard_recon_loss
-            + self._live_or_static_weight("prior", self._lambda_prior) * loss_prior
-            + self._live_or_static_weight("marker_corruption", self._lambda_marker) * loss_marker
-        )
-
-        # Ensure loss is real before backward
-        if torch.is_complex(g_total_loss):
-            g_total_loss = g_total_loss.real
-
-        result = {
-            "g_total_loss": g_total_loss,
-            "loss_prior": loss_prior.detach(),
-            "loss_marker": loss_marker.detach(),
-            "noise_var": noise_var.mean().detach(),
-        }
-        step = resolve_loop_iteration(self)
-        # validation_step reuses this impl in eval mode; #183 scores training steps only,
-        # on the magnitude pair ``_score`` scores, with the complex pair
-        # kept for the phase metrics.
-        if self.generator_model.training and self._training_metrics_due(self.config, step):
-            pred_ri = pred.detach()
-            pred_c, clean = _block_complex(pred_ri), clean_norm.detach()
-            result.update(
-                self._score_training_views(
-                    MetricViews(
-                        pred_c.abs(),
-                        clean.abs(),
-                        pred_c,
-                        clean if torch.is_complex(clean) else None,
-                    )
-                )
-            )
-        for k, v in loss_output.components.items():
-            result[k] = v.detach() if hasattr(v, "detach") else v
-
-        return result
+    # The engine step: the reconstruction computer, then the marker terms (vf_admm_steps).
+    _step_inputs = step_inputs
+    _step_prediction = step_prediction
+    _step_pair = step_pair
+    _step_computer = step_computer
+    _own_terms = own_terms
+    _step_reporters = step_reporters
 
     def validation_step(
         self,
@@ -412,7 +318,7 @@ class ConcreteVFADMMStrategy(TwinSeverityLevels, BaseTrainingStrategy):
         """
         clean_norm = rec.clean_norm
         # ADMM outputs real-stacked
-        pred_c = _block_complex(rec.pred)
+        pred_c = block_to_complex(rec.pred)
         pred_mag = pred_c.abs()
         target_mag = clean_norm.abs()
         pm = pred_mag.unsqueeze(1) if pred_mag.ndim == 3 else pred_mag
@@ -425,9 +331,7 @@ class ConcreteVFADMMStrategy(TwinSeverityLevels, BaseTrainingStrategy):
             self._last_visual_pred = pm
             self._last_visual_target = tm
 
-        mse = torch.nn.functional.mse_loss(pred_mag, target_mag)
-        data_range = target_mag.max() - target_mag.min() + 1e-8
-        psnr = 10.0 * torch.log10(data_range**2 / (mse + 1e-10))
+        psnr = registered_psnr(self.config, pm, tm, default_range=1.0)
         scores: dict[str, float] = {"val_psnr": float(psnr)}
 
         # Emit YAML-configured ``validation.metrics`` so early-stopping /
@@ -449,12 +353,6 @@ class ConcreteVFADMMStrategy(TwinSeverityLevels, BaseTrainingStrategy):
             views = MetricViews(pm, tm, pred_c, target_c)
             scores.update({k: float(v) for k, v in views.compute(computer, **extra).items()})
         return scores
-
-
-def _block_complex(pred: torch.Tensor) -> torch.Tensor:
-    """Complex image from the generator's ``[re..., im...]`` block layout (as trained against)."""
-    half = pred.shape[1] // 2
-    return torch.complex(pred[:, :half], pred[:, half:])
 
 
 __all__ = ["ConcreteVFADMMStrategy"]

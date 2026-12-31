@@ -92,10 +92,6 @@ INTENTIONAL_EXEMPT: dict[str, str] = {
         "(corner-DC) layout. Not an MRI k-space round-trip; fft2c would "
         "silently break the multiplier algebra."
     ),
-    "src/spectramr/infrastructure/sensors/adapters/respiratory.py": (
-        "1D temporal respiratory-waveform low/band-pass filter, not MRI "
-        "k-space. Operates on sensor time-series."
-    ),
     "src/spectramr/core/metrics/no_reference_extended.py": (
         "Power-spectrum NR feature on a real grayscale image (forward FFT only, "
         "no k-space round-trip / reconstruction). The file's own docstring notes "
@@ -136,13 +132,6 @@ INTENTIONAL_EXEMPT: dict[str, str] = {
         "self-consistent; ortho-norm would only rescale a log1p band feature. "
         "Same class as the no_reference_extended / nr_texture exemptions."
     ),
-    "src/spectramr/infrastructure/physics/acquisition_codesign.py": (
-        "1-D LOUPE-style sampling co-design on synthetic [N, W] rows: "
-        "ifft(mask*gain * fft(x)) along a single axis. The mask is LEARNED over "
-        "raw column indices, so no absolute k-space position is assumed and the "
-        "unshifted layout is self-consistent; fft/ifft without norm are exact "
-        "inverses. Not a 2-D MRI k-space round-trip — fft2c does not apply."
-    ),
 }
 
 # Pre-SSOT-migration tech debt. The number is the current per-file count
@@ -157,13 +146,10 @@ LEGACY_EXEMPT_BUDGET: dict[str, int] = {
     # torch.fft.* calls) — stale budget entry removed per the "drop the entry"
     # contract of test_legacy_budget_entries_still_violate.
     "src/spectramr/infrastructure/physics/dipole.py": 2,
-    "src/spectramr/infrastructure/physics/motion_correction.py": 3,
     "src/spectramr/infrastructure/physics/motion_simulation.py": 1,
     "src/spectramr/infrastructure/physics/qsm.py": 6,
     # ulf_forward_operator.py fully migrated to fft_ops (0 raw torch.fft.* calls)
     # — stale budget entry removed per test_legacy_budget_entries_still_violate.
-    "src/spectramr/infrastructure/physics/vf_corrections.py": 7,
-    "src/spectramr/infrastructure/physics/vf_field_extraction.py": 5,
     "src/spectramr/models/generators/aftnet_generator.py": 3,
     "src/spectramr/models/generators/vf_field_generators.py": 3,
 }

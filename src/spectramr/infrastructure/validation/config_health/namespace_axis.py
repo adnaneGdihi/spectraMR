@@ -36,7 +36,7 @@ class NamespaceAxisHealthChecks:
         # If it resolves as a model, it is correctly filed — never flag.
         try:
             MODEL_REGISTRY = model_registry(populate="if_empty")  # noqa: N806
-            resolves_as_model = model_type in MODEL_REGISTRY or model_type in self._model_registry
+            resolves_as_model = model_type in MODEL_REGISTRY
         except Exception:
             resolves_as_model = model_type in self._model_registry
         if resolves_as_model:

@@ -15,7 +15,6 @@ __all__ = [
 ]
 
 _SYMBOLS = (
-    "csm_power_start",
     "csm_power_iter_into",
     "csm_calibrated_into",
     "csm_calibrated_methods",

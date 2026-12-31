@@ -16,6 +16,8 @@ from __future__ import annotations
 import inspect
 import re
 
+from spectramr.infrastructure.training.loop_state import LoopState
+
 
 def _source() -> str:
     import spectramr.infrastructure.training.strategies.pretraining as pre
@@ -94,6 +96,10 @@ class _Recorder:
 
     def __call__(self, x, **kwargs):
         self.calls.append((x.clone(), dict(kwargs)))
+        if kwargs.get("return_mask"):
+            mask = x.new_zeros(x.shape)
+            mask[..., : x.shape[-1] // 2] = 1.0
+            return x + 1.0 + (1.0 - mask), mask
         return x
 
     def eval(self):
@@ -118,6 +124,7 @@ def _strategy_from_twin(generator: _Recorder):
     s.config = config
     s.device = torch.device("cpu")
     s._loss_dict_reuse = {}
+    s.loop_state = LoopState()
     s._mask_rng = torch.Generator().manual_seed(0)
     s.env = types.SimpleNamespace(generator=generator, losses={})
     s._resolve_legacy_batch = lambda ib, kw: ib
@@ -197,6 +204,36 @@ def test_generator_that_owns_masking_receives_the_clean_image() -> None:
     fed, kwargs = gen.calls[0]
     assert torch.equal(fed, clean)
     assert "disable_spatial_masking" not in kwargs
+
+
+def test_model_owned_masking_scores_the_dropped_patches_only() -> None:
+    """He et al. 2022: the recorder errs by 1 on dropped pixels and by 2 on visible ones."""
+    import types
+
+    import torch
+
+    from spectramr.models.losses.computers.base import LossOutput
+
+    s = _val_strategy(_Recorder(owns_spatial_masking=True))
+    seen = {}
+    s.loss_computer = types.SimpleNamespace(
+        compute=lambda **kw: (
+            seen.update(kw)
+            or LossOutput(total=torch.zeros((), requires_grad=True), components={}, metrics={})
+        )
+    )
+    clean = torch.rand(1, 1, 64, 64)
+    s._compute_losses_impl(clean, clean, epoch=0)
+    assert seen["mask"].mean() == 0.5
+    # Validation grades the visible patches as given: half the pixels are off by 1.
+    assert abs(float(s.validation_step(_val_batch(clean, ["a"], [0]), batch_idx=0)["val_mse"]) - 0.5) < 1e-5
+
+
+def test_declared_losses_are_owned_by_the_mae_computer() -> None:
+    from spectramr.infrastructure.training.strategies.pretraining import MAEPretrainingStrategy
+
+    assert MAEPretrainingStrategy.inline_losses == {"l1", "l2"}
+    assert MAEPretrainingStrategy.folds_image_losses is True
 
 
 def test_mae_patch_size_is_validated() -> None:

@@ -333,33 +333,9 @@ class EqDEQ(nn.Module):
         return out
 
 
-def create_eq_deq(
-    hidden_channels: int = 32,
-    groups: int = 4,
-    max_iters: int = 50,
-) -> EqDEQ:
-    """Factory function for Eq-DEQ.
-
-    Args:
-        hidden_channels: Hidden feature channels
-        groups: Rotation groups
-        max_iters: Maximum iterations
-
-    Returns:
-        Configured Eq-DEQ model
-    """
-    return EqDEQ(
-        in_channels=2,
-        hidden_channels=hidden_channels,
-        groups=groups,
-        max_iters=max_iters,
-    )
-
-
 __all__ = [
     "AndersonAcceleration",
     "DEQBlock",
     "EqDEQ",
     "GroupConv2d",
-    "create_eq_deq",
 ]

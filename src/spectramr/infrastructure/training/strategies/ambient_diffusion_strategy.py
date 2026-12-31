@@ -33,23 +33,34 @@ generator (exposing ``_model_forward`` + ``_predict_start_from_noise``).
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from typing import Any, ClassVar
 
 import torch
 
 from spectramr.core.module_utils import unwrap_model
-from spectramr.infrastructure.physics.multicoil_ei_operator import interleaved_to_complex
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.infrastructure.training.strategies.ambient_diffusion_step import (
+    ambient_diffusion_step,
+    own_terms,
+    step_prediction,
+)
 from spectramr.infrastructure.training.strategies.ambient_measurement import (
     AmbientMeasurement,
     ambient_image_metrics,
-    declare_ambient_input,
     read_measurement,
     sample_image,
 )
 from spectramr.infrastructure.training.strategies.diffusion import (
     DiffusionTrainingStrategy,
+)
+from spectramr.infrastructure.training.strategies.engine import (
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
 )
 from spectramr.infrastructure.training.strategies.mixins.validation_context import fold_depth
 from spectramr.infrastructure.training.strategies.mixins.validation_objective import (
@@ -65,47 +76,14 @@ from spectramr.infrastructure.training.strategies.ssdu_strategy import (
     split_acquired_mask,
 )
 from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
-from spectramr.models.losses.ambient_consistency_loss import ambient_consistency_residual
 
 logger = logging.getLogger(__name__)
 
 
-def ambient_diffusion_step(
-    model_eps: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-    predict_x0: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
-    q_sample: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
-    x_start: torch.Tensor,
-    t: torch.Tensor,
-    noise: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    r"""Run one diffusion step and recover the clean-image estimate.
-
-    Args:
-        model_eps: ``(x_t, t) -> eps_pred`` (the score/eps network).
-        predict_x0: ``(x_t, t, eps) -> x0`` (the schedule's eps→x₀ map).
-        q_sample: ``(x_start, t, noise) -> x_t`` (forward diffusion).
-        x_start: the Λ zero-filled surrogate clean image.
-        t: diffusion timesteps.
-        noise: the Gaussian noise injected by ``q_sample``.
-
-    Returns:
-        ``(eps_pred, x0_pred, x_t)``. ``x_t`` is returned rather than discarded
-        because it is the tensor the network is fed, and the caller owes it to
-        the debug-snapshot contract (non-negotiable 14): the strategy's
-        ``first_steps/input_prepared`` is captured before any of this runs.
-        Recomputing ``q_sample`` at the call site to recover it would duplicate
-        work in the training loop for no reason (non-negotiable 9).
-    """
-    x_t = q_sample(x_start, t, noise)
-    eps_pred = model_eps(x_t, t)
-    x0_pred = predict_x0(x_t, t, eps_pred)
-    return eps_pred, x0_pred, x_t
-
-
-class AmbientDiffusionStrategy(DiffusionTrainingStrategy):
+class AmbientDiffusionStrategy(InlineObjectiveMixin, DiffusionTrainingStrategy):
     """Reference-free diffusion reconstruction via the Ambient (SSDU-lifted) objective."""
 
-    #: Loss ownership (issue #1918). Ambient-noise objective: mse_loss(eps_pred, noise) predicts the NOISE, not
+    #: Loss ownership (issue #1918). Ambient-noise objective: MSE(eps_pred, noise) predicts the NOISE, not
     #: the target, so no declared image loss is computed here -- and the hook
     #: overrides DiffusionTrainingStrategy's without calling it or the computer.
     inline_losses: ClassVar[frozenset[str]] = frozenset()
@@ -114,6 +92,8 @@ class AmbientDiffusionStrategy(DiffusionTrainingStrategy):
     #: The loader masks; validation scores one sample of that measurement, not a cascade.
     validation_reads_context_measurement = True
     feeds_measurement_adjoint: ClassVar[bool] = True
+    #: Training and validation both build the input from the measurement; the loaded one gives shapes only.
+    prepares_model_input: ClassVar[bool] = False
     passes_batch_to_metric_transform: ClassVar[bool] = True
     #: The zero-filled columns of the SSDU control this arm is compared with.
     _ZF_BASELINE_METRICS = SSDUReconstructionStrategy._ZF_BASELINE_METRICS
@@ -179,25 +159,30 @@ class AmbientDiffusionStrategy(DiffusionTrainingStrategy):
                 "and the `espirit_sensitivity` transform."
             )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del target_batch, epoch  # Ambient is reference-free.
-        measurement = read_measurement(kwargs.get("batch"), input_batch)
-        return self._ambient_objective(measurement, declare_input=True)
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return own_terms(self)
 
     def _ambient_objective(
         self,
         measurement: AmbientMeasurement,
         *,
-        declare_input: bool = False,
         split_generators: list[torch.Generator] | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Split, noise, denoise and score: the one owner of the training and validation loss."""
+        """The training objective on a measurement already read, as validation scores it."""
+        held = {"ambient_validation": (measurement, split_generators)}
+        step = TrainingStepInput(
+            input_batch=None, target_batch=None, epoch=0, extras=held
+        )
+        return self._step_engine(self._own_terms()).run(step).losses
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """Split the measurement, noise the Λ surrogate; the drawn noise is what is graded."""
+        # Ambient is reference-free: the target and epoch are never read.
+        held = step.extras.get("ambient_validation")
+        training = held is None
+        measurement, split_generators = (
+            held or (read_measurement(step.batch, step.input_batch), None)
+        )
         gen = unwrap_model(self.generator_model)
         for attr in ("_model_forward", "_predict_start_from_noise", "q_sample"):
             if not hasattr(gen, attr):
@@ -219,28 +204,22 @@ class AmbientDiffusionStrategy(DiffusionTrainingStrategy):
 
         timesteps = torch.randint(0, int(gen.timesteps), (x_start.shape[0],), device=x_start.device)
         noise = torch.randn_like(x_start)
-        eps_pred, x0_pred, x_t = ambient_diffusion_step(
-            gen._model_forward,
-            gen._predict_start_from_noise,
-            gen.q_sample,
+        return PreparedInputs(
             x_start,
-            timesteps,
-            noise,
+            batch_context={
+                "gen": gen,
+                "t": timesteps,
+                "y": y,
+                "maps": maps,
+                "theta": theta,
+                "acquired": acquired,
+                "declare": training,
+                "target": noise,
+            },
         )
 
-        if declare_input:
-            declare_ambient_input(self, x_t, x_start, acquired)
-
-        denoise = torch.nn.functional.mse_loss(eps_pred, noise)
-        coil_x0 = maps * interleaved_to_complex(x0_pred)
-        consistency = ambient_consistency_residual(coil_x0, y, theta, weight=self.ambient_weight)
-        total = self.denoise_weight * denoise + consistency
-        return {
-            "g_total_loss": total,
-            "loss": total,
-            "loss_diffusion_denoise": denoise.detach(),
-            "loss_ambient_consistency": consistency.detach(),
-        }
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        return step_prediction(self, prepared)
 
     def validation_batch_context(
         self, input_batch: torch.Tensor, target_batch: torch.Tensor, batch_data: Any
@@ -272,7 +251,7 @@ class AmbientDiffusionStrategy(DiffusionTrainingStrategy):
         measurement = self._measurement(batch_context)
         rows = measurement.y.shape[0]
         splits = validation_sample_generators("ambient", batch_data, rows, self._split_root)
-        return self._ambient_objective(measurement, split_generators=splits)["loss"]
+        return self._ambient_objective(measurement, split_generators=splits)["g_total_loss"]
 
     @torch.no_grad()
     def validation_step(

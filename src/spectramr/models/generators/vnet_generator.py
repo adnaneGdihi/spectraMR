@@ -259,34 +259,3 @@ class VNetGenerator(Base3DGenerator):
             input_shape[3],
             input_shape[4],
         )
-
-
-def create_vnet_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    base_channels: int = 32,
-    num_levels: int = 4,
-    output_activation: nn.Module | None = None,
-    **kwargs,
-) -> VNetGenerator:
-    """Factory function to create VNet generator.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output channels
-        base_channels: Base number of channels
-        num_levels: Number of encoder/decoder levels
-        output_activation: Output activation function
-        **kwargs: Additional arguments passed to VNetGenerator
-
-    Returns:
-        VNetGenerator instance
-
-    """
-    return VNetGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        base_channels=base_channels,
-        num_levels=num_levels,
-        output_activation=output_activation,
-    )

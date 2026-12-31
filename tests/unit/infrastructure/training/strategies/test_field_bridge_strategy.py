@@ -15,10 +15,12 @@ from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.field_bridge_strategy import (
     FieldBridgeStrategy,
     bridge_sample,
-    compute_field_bridge_losses,
 )
 from spectramr.models.generators.field_velocity_unet import FieldVelocityUNet
-from tests.utils.weight_table_stub import weight_table
+from tests.unit.infrastructure.training.strategies._inline_step import (
+    inline_step,
+    inline_strategy,
+)
 
 
 class _OracleVelocity(nn.Module):
@@ -57,10 +59,22 @@ def _batch() -> dict:
     }
 
 
+def _losses(model, batch: dict, sigma_bridge: float = 0.1, lambda_endpoint_l1: float = 0.0) -> dict:
+    strategy = inline_strategy(
+        FieldBridgeStrategy,
+        model,
+        {"field_flow_velocity": 1.0},
+        _fb_sigma=sigma_bridge,
+        _fb_lambda_endpoint=lambda_endpoint_l1,
+        _fb_norm="l2",
+    )
+    return inline_step(strategy, batch)
+
+
 def test_loss_keys_and_finite() -> None:
-    out = compute_field_bridge_losses(FieldVelocityUNet(width=8), _batch(), sigma_bridge=0.1)
-    assert {"loss_total", "loss_velocity"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _losses(FieldVelocityUNet(width=8), _batch(), sigma_bridge=0.1)
+    assert {"g_total_loss", "loss_velocity"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_endpoint_l1_anchor_trains_the_denoiser_property() -> None:
@@ -75,9 +89,9 @@ def test_endpoint_l1_anchor_trains_the_denoiser_property() -> None:
         "field_strength": torch.tensor([1.0]),       # tau_s = 0
         "field_strength_target": torch.tensor([10.0]),  # tau_t = 1
     }
-    denoiser = compute_field_bridge_losses(
+    denoiser = _losses(
         _DenoiserOracle(x_t, tau_t=1.0), batch, sigma_bridge=0.3, lambda_endpoint_l1=1.0)
-    constant = compute_field_bridge_losses(
+    constant = _losses(
         _OracleVelocity(torch.ones(1, 1, 4, 4)), batch, sigma_bridge=0.3, lambda_endpoint_l1=1.0)
     assert "loss_endpoint_l1" in denoiser
     assert float(denoiser["loss_endpoint_l1"]) < 1e-5
@@ -85,14 +99,14 @@ def test_endpoint_l1_anchor_trains_the_denoiser_property() -> None:
 
 
 def test_endpoint_l1_omitted_when_disabled() -> None:
-    out = compute_field_bridge_losses(
+    out = _losses(
         FieldVelocityUNet(width=8), _batch(), sigma_bridge=0.1, lambda_endpoint_l1=0.0)
     assert "loss_endpoint_l1" not in out
 
 
 def test_velocity_loss_zero_for_matching_oracle() -> None:
-    # Even with the stochastic interpolant, an oracle returning the secant velocity
-    # u = (x_t - x_s)/span scores ~0 (the target is independent of the noise).
+    # Without bridge noise the drift is the secant u = (x_t - x_s)/span, so an oracle
+    # returning it scores ~0.
     x_s = torch.zeros(1, 1, 4, 4)
     x_t = torch.ones(1, 1, 4, 4)
     batch = {
@@ -100,8 +114,23 @@ def test_velocity_loss_zero_for_matching_oracle() -> None:
         "field_strength": torch.tensor([1.0]),  # tau 0
         "field_strength_target": torch.tensor([10.0]),  # tau 1 -> span 1 -> u = 1
     }
-    out = compute_field_bridge_losses(_OracleVelocity(torch.ones(1, 1, 4, 4)), batch, sigma_bridge=0.5)
+    out = _losses(_OracleVelocity(torch.ones(1, 1, 4, 4)), batch, sigma_bridge=0.0)
     assert float(out["loss_velocity"]) < 1e-10
+
+
+def test_velocity_and_endpoint_losses_share_their_minimiser_under_noise() -> None:
+    # The sampler needs x + v*remaining == x_t from a noisy point. The oracle that does this
+    # must score zero on BOTH terms; against the noise-free secant it scored sigma^2 s/(1-s).
+    x_t = torch.ones(8, 1, 4, 4)
+    batch = {
+        "input": torch.zeros_like(x_t), "target": x_t,
+        "field_strength": torch.full((8,), 1.0), "field_strength_target": torch.full((8,), 10.0),
+    }
+    torch.manual_seed(0)
+    out = _losses(
+        _DenoiserOracle(x_t, tau_t=1.0), batch, sigma_bridge=0.5, lambda_endpoint_l1=1.0)
+    assert float(out["loss_velocity"]) < 1e-4
+    assert float(out["loss_endpoint_l1"]) < 1e-4
 
 
 def test_sigma_zero_is_deterministic_sampler() -> None:
@@ -161,8 +190,8 @@ def test_velocity_loss_reduces() -> None:
     out = None
     for _ in range(60):
         opt.zero_grad(set_to_none=True)
-        out = compute_field_bridge_losses(m, batch, sigma_bridge=0.1)
-        out["loss_total"].backward()
+        out = _losses(m, batch, sigma_bridge=0.1)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
             first = float(out["loss_velocity"].detach())
@@ -199,20 +228,23 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     # batch=<TrainingBatch>, which is NOT a dict. The original `isinstance(batch, dict)`
     # guard rejected it and crashed every MICCAI arm at step 0; the dict-only helper tests
     # never exercised this path. The guard must accept any mapping exposing .get.
-    import types
 
     from spectramr.data.batch_types import BatchAdapter
 
     tb = BatchAdapter.from_dict(_batch())
-    strat = object.__new__(FieldBridgeStrategy)
-    strat.loop_state = LoopState()
-    strat._loss_weight_table = weight_table({"field_flow_velocity": 1.0})
-    strat.env = types.SimpleNamespace(generator=FieldVelocityUNet(width=8))
+    strat = inline_strategy(
+        FieldBridgeStrategy,
+        FieldVelocityUNet(width=8),
+        {"field_flow_velocity": 1.0},
+        _fb_sigma=0.1,
+        _fb_lambda_endpoint=0.0,
+        _fb_norm="l2",
+    )
 
     out = strat._compute_losses_impl(
         input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
     )
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
 
 
 # --- Multi-contrast: contrast_id threaded to the velocity model (train + sampler) ---
@@ -236,7 +268,7 @@ def test_contrast_id_threaded_train_and_sampling() -> None:
         "field_strength_target": torch.tensor([7.0, 7.0]),
         "contrast_id": cid,
     }
-    compute_field_bridge_losses(spy, batch, sigma_bridge=0.1)
+    _losses(spy, batch, sigma_bridge=0.1)
     assert seen["cid"] is cid  # training forward threads it
     seen.clear()
     bridge_sample(

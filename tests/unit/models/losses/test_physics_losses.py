@@ -341,7 +341,7 @@ def test_physics_constraint_forward_makes_no_host_sync(monkeypatch) -> None:
     assert all(isinstance(v, torch.Tensor) and not v.requires_grad for v in metrics.values())
 
 
-@pytest.mark.parametrize("n", [10, 11, 1024, 1025, 101 * 37])
+@pytest.mark.parametrize("n", [10, 11, 1024, 1025, 101 * 37, 4096])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_row_quantile_is_bit_identical_to_torch_quantile(n: int, dtype: torch.dtype) -> None:
     from spectramr.models.losses.physics_losses import _row_quantile

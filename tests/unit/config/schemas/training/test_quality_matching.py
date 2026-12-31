@@ -277,3 +277,13 @@ def test_fit_seeds_and_residual_ceiling_must_be_positive():
         QualityMatchingConfig(axes=["complex_gaussian"], target=_target(), fit_seeds=0)
     with pytest.raises(ValidationError):
         QualityMatchingConfig(axes=["complex_gaussian"], target=_target(), max_residual=0.0)
+
+
+def test_a_spacing_operator_without_match_spacing_is_refused():
+    with pytest.raises(ValidationError, match="needs match_spacing"):
+        QualityMatchingConfig(
+            axes=["complex_gaussian"],
+            target=_target(),
+            match_spacing=False,
+            spacing_resample={"method": "kspace"},
+        )

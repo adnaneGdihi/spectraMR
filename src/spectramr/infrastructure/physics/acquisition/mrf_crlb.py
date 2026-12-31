@@ -13,8 +13,6 @@ the :math:`\log M_0` column is the signal itself (unit :math:`M_0`). With
 is the trace of the T1/T2 block of :math:`F^{-1}`, i.e. the inverse Schur complement
 :math:`(C - b b^\top / a)^{-1}` with :math:`M_0` a nuisance, as in Zhao et al. [18]: the
 normalised bound :math:`\sum_{i\in\{T_1,T_2\}}\operatorname{Var}(\hat\theta_i)/\theta_i^2`.
-:func:`~spectramr.infrastructure.physics.fisher_efficient_fingerprinting.cramer_rao_lower_bound`
-is the general certificate this specialises (a parity test pins the two).
 
 References:
     [2] Y. Jiang, D. Ma, N. Seiberlich, V. Gulani, M. A. Griswold, "MR fingerprinting using

@@ -209,6 +209,34 @@ class TestTheBatchSupportPolicy:
         with pytest.raises(ValueError, match="gaps"):
             sigma_from_kspace_batch(kspace, maps, support_policy="band")
 
+    def test_a_narrow_acs_does_not_read_the_signal_leak_as_noise(self) -> None:
+        """Planted: a bright, soft-edged object behind varying maps, fitted on 24 of 128 columns."""
+        from spectramr.infrastructure.physics.coil_noise_fit import (
+            sigma_from_coil_nullspace,
+            sigma_from_kspace_batch,
+        )
+        from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+
+        noisy, maps, _ = TestTheScalarSigma._scene(0.5)
+        yy, xx = torch.meshgrid(*(torch.linspace(-1, 1, 128),) * 2, indexing="ij")
+        obj = torch.sigmoid((0.5 - xx**2 - yy**2) * 20).to(torch.complex64) * 3000.0
+        noise = noisy - maps * (noisy * maps.conj()).sum(1, keepdim=True)
+        kspace = fft2c(maps * obj + noise)
+        keep = torch.zeros(128, dtype=torch.bool)
+        keep[52:76] = True
+        keep[::9] = True
+        columns_only = torch.zeros(128, dtype=torch.bool)
+        columns_only[52:76] = True
+        unfiltered = sigma_from_coil_nullspace(
+            ifft2c(kspace * columns_only), maps, fraction=torch.tensor([24 / 128])
+        )
+        truth_in_null_space = float(
+            sigma_from_coil_nullspace(noise, maps)
+        )
+        assert float(unfiltered) > 1.2 * truth_in_null_space
+        got = float(sigma_from_kspace_batch(kspace * keep, maps, support_policy="acs"))
+        assert got == pytest.approx(truth_in_null_space, rel=0.08)
+
     def test_an_unknown_policy_raises(self) -> None:
         from spectramr.infrastructure.physics.coil_noise_fit import sigma_from_kspace_batch
 

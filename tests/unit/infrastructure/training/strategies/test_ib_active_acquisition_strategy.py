@@ -10,17 +10,16 @@ adapters. The inherited metric pass is stubbed to record what it is handed.
 from __future__ import annotations
 
 import inspect
-
 import pathlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.config.settings import TrainingSettings
 from spectramr.infrastructure.builders.leaf.adapter_builders import AdapterChainBuilder
 from spectramr.infrastructure.physics.fft_ops import fft2c
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.ib_active_acquisition_strategy import (
     IBActiveAcquisitionStrategy,
 )
@@ -154,8 +153,8 @@ def test_declared_losses_train_through_the_loss_computer(settings, monkeypatch) 
             return SimpleNamespace(total=(pred - target).abs().mean(), components={"l1": 0})
 
     s.loss_computer = _Computer()
-    s.env = SimpleNamespace(losses={"l1": object()})
     identity = torch.nn.Identity()
+    s.env = SimpleNamespace(losses={"l1": object()}, generator=identity)
     monkeypatch.setattr(
         IBActiveAcquisitionStrategy, "generator_model", property(lambda self: identity)
     )

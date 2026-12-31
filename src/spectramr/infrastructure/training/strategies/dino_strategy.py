@@ -15,11 +15,11 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.config.schemas.training.ssl_views import DinoTrainingConfigSchema
@@ -31,8 +31,12 @@ from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
 )
 from spectramr.infrastructure.training.strategies.rng_streams import validation_generator
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 
 from .base import BaseTrainingStrategy
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term
 from .jepa_targets import flatten_volume_rows
 from .ssl_views import (
     GLOBAL_SCALE,
@@ -49,12 +53,15 @@ logger = logging.getLogger(__name__)
 _N_GLOBAL = 2
 
 
-class DINOPretrainingStrategy(BaseTrainingStrategy):
+class DINOPretrainingStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """DINO student/teacher self-distillation on two global views and optional local crops."""
 
     inference_requires: ClassVar[str | None] = (
         "It trains a self-distilled embedding; there is no reconstruction to write."
     )
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "dino_centred_cross_entropy": "latent_losses",
+    }
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
     parallel_compat = frozenset({"replicated"})
@@ -141,14 +148,14 @@ class DINOPretrainingStrategy(BaseTrainingStrategy):
             - (k.momentum_final - k.momentum) * (1 + math.cos(math.pi * progress)) / 2
         )
 
-    def _views_loss(
+    def _view_logits(
         self, image: torch.Tensor, generator: torch.Generator | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The DINO cross-entropy on fresh views of ``image`` and the teacher logits it used."""
+        """Student and teacher logits on fresh views of ``image``."""
         gen, k = self.env.generator, self._knobs
         if gen is None:
             raise RuntimeError("DINOPretrainingStrategy: env.generator is None")
-        b, (h, w) = image.shape[0], image.shape[-2:]
+        h, w = image.shape[-2:]
         self._ensure_teacher_encoder(gen)
         views = [random_views(image, _N_GLOBAL, (h, w), GLOBAL_SCALE, generator)]
         n_local = k.num_local_crops
@@ -161,15 +168,18 @@ class DINOPretrainingStrategy(BaseTrainingStrategy):
         self._ensure_heads(s_emb.shape[1])
         with torch.no_grad():
             t_logits = self._teacher_head(t_emb)
-            centred = (t_logits - self._teacher_head.center) / k.teacher_temperature
-            t_prob = F.softmax(centred, dim=-1).view(_N_GLOBAL, b, -1)
-        s_logp = F.log_softmax(
-            self.call_owned("_student_head", s_emb) / k.student_temperature, dim=-1
-        ).view(_N_GLOBAL + n_local, b, -1)
-        cross = -torch.einsum("qbk,vbk->qv", t_prob, s_logp) / b
-        pairs = torch.ones_like(cross)
-        pairs[:, :_N_GLOBAL] -= torch.eye(_N_GLOBAL, device=cross.device, dtype=cross.dtype)
-        return (cross * pairs).sum() / pairs.sum(), t_logits
+        return self.call_owned("_student_head", s_emb), t_logits
+
+    def _cross_entropy(self, s_logits: torch.Tensor, t_logits: torch.Tensor) -> torch.Tensor:
+        k = self._knobs
+        return shared_loss("dino_centred_cross_entropy")(
+            s_logits,
+            t_logits,
+            center=self._teacher_head.center,
+            teacher_temperature=k.teacher_temperature,
+            student_temperature=k.student_temperature,
+            n_global=_N_GLOBAL,
+        )
 
     @torch.no_grad()
     def _update_teacher(self, t_logits: torch.Tensor) -> None:
@@ -186,12 +196,18 @@ class DINOPretrainingStrategy(BaseTrainingStrategy):
         )
         self._step += 1
 
-    def _compute_losses_impl(
-        self, input_batch: torch.Tensor, target_batch: Any, epoch: int, **kwargs: Any
-    ) -> dict[str, torch.Tensor]:
-        loss, t_logits = self._views_loss(input_batch)
-        self._update_teacher(t_logits)
-        return {"loss_total": loss, "loss_dino": loss.detach()}
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        s_logits, t_logits = self._view_logits(prepared.model_input)
+        return Prediction(s_logits, intermediates=[t_logits])
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (Term("loss_dino", self._student_loss, "dino_centred_cross_entropy"),)
+
+    def _student_loss(self, ctx: StepContext) -> torch.Tensor:
+        (t_logits,) = ctx.prediction.intermediates
+        loss = self._cross_entropy(ctx.graded.pred, t_logits)
+        self._update_teacher(t_logits)  # after the loss, which reads the pre-step centre
+        return loss
 
     @torch.no_grad()
     def validation_step(
@@ -209,4 +225,4 @@ class DINOPretrainingStrategy(BaseTrainingStrategy):
         prepared = validation_prepared_input(self, input_batch.to(self.device, non_blocking=True))
         image = flatten_volume_rows(apply_pre_model(self.adapter_chains, prepared))
         rng = validation_generator("dino", 0, image.device)
-        return {"dino_loss": self._views_loss(image, rng)[0]}
+        return {"dino_loss": self._cross_entropy(*self._view_logits(image, rng))}

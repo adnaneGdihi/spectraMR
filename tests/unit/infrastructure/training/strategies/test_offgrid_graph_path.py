@@ -190,6 +190,22 @@ def test_gat_cap_pools_along_the_readout():
     assert next(iter(generator._node_adjacency))[0] <= 100
 
 
+def test_the_gain_of_one_trajectory_is_not_used_for_another():
+    path = OffGridGraphPath(_dc_config(enabled=False, backend="native"))
+    size, device = (SIZE, SIZE), torch.device("cpu")
+    line = torch.linspace(-torch.pi, torch.pi * (1 - 2 / SIZE), SIZE)
+    grid = torch.stack([g.reshape(-1) for g in torch.meshgrid(line, line, indexing="ij")])
+    uniform = torch.ones(1, 1, grid.shape[-1])
+    first = path._adjoint_gain(grid, uniform, size, device)
+    assert first.isfinite() and torch.equal(
+        path._adjoint_gain(grid.clone(), uniform.clone(), size, device), first
+    )
+    assert path._adjoint_gain(0.5 * grid, uniform, size, device).isnan()
+    assert path._adjoint_gain(grid, 2 * uniform, size, device).isnan()
+    # Another length is another entry, so it gets a gain of its own.
+    assert path._adjoint_gain(grid[:, ::2], uniform[..., ::2], size, device).isfinite()
+
+
 def _identity_image(backend: str) -> torch.Tensor:
     path = OffGridGraphPath(_dc_config(enabled=False, backend=backend))
     return path(lambda nodes: nodes[..., :2], _batch_context())

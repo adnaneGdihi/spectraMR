@@ -27,3 +27,11 @@ def test_the_config_is_frozen():
     cfg = NormalizationConfig(strategy=NormalizationStrategy.ZSCORE)
     with pytest.raises(AttributeError):
         cfg.eps = 1.0  # type: ignore[misc]
+
+
+def test_as_stored_overrides_the_paired_nifti_legacy_default():
+    from spectramr.data.normalization.image_spec import ImageNormalizationSpec
+
+    assert ImageNormalizationSpec.from_declared("none", "nifti_paired").enabled
+    spec = ImageNormalizationSpec.from_declared("as_stored", "nifti_paired")
+    assert (spec.enabled, spec.source) == (False, "declared_as_stored")

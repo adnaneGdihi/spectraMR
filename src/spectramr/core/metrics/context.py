@@ -78,8 +78,8 @@ class MetricContext:
     encoder: Any | None = None  # SSL encoder    (pmmd, ncpd)
     group_actions: list[Any] | None = None  # G for equivariance (fmed)
 
-    # --- per-metric numeric tunables (from NRMetricConfig) ------------------
-    # A flat, read-only view of cfg.metrics.nr_metrics so a metric can pull its
+    # --- per-metric numeric tunables ----------------------------------------
+    # A flat, read-only mapping so a metric can pull its
     # own knob without the schema object leaking into ``core``.
     nr_params: dict[str, Any] | None = None
 
@@ -93,6 +93,8 @@ class MetricContext:
     # The model's output on a second repetition of the same slice, same layout as
     # the prediction (rep_variance, bias_squared).
     pred_alt: Tensor | None = None
+    # The prediction under a placebo guide, linear coil k-space (ring_guide_gain_*).
+    pred_null_guide: Tensor | None = None
     # The second repetition itself, as complex coil k-space in y_kspace's layout
     # (rep_cross_error).
     alt_kspace: Tensor | None = None
@@ -117,6 +119,8 @@ class MetricContext:
     # The tensor the model was handed, for metrics that re-run ``reconstructor`` on a
     # transformed copy of it (monotone_remap_invariance).
     model_input: Tensor | None = None
+    # Pooled sums of the change probe (change_sensitivity.CHANGE_RULES names the keys).
+    change_sums: dict[str, float] | None = None
     # What prediction/target/pred_alt ARE -- 'kspace' or 'image' -- as the caller
     # states it; None leaves the metric's documented default (null_space_residual,
     # rep_variance and the rest of the coil-manifold family read k-space).
@@ -126,10 +130,23 @@ class MetricContext:
     voxel_size_mm: Tensor | None = None
     # Measurement planes as area-weighted normals, [n_dir, *spatial] in mm^2, so
     # sum(v . plane) is a flow rate in mL/s (mass_conservation, net_flow_error).
+    # With flow_masks_move they are [n_dir, T, *spatial] and foreground_mask is [T, *spatial]: a lumen
+    # for each heart phase (core.flow_masks).
     inlet_mask: Tensor | None = None
     outlet_mask: Tensor | None = None
+    flow_masks_move: bool = False
     # Static tissue, where the true velocity is zero (vnr).
     static_mask: Tensor | None = None
+    # --- activation of a simulated BOLD run (bold_amplitude_error, bold_activation_dice) ---
+    bold_design: Tensor | None = None  # [B, T, K] true regressors
+    bold_amplitude: Tensor | None = None  # [B, K, H, W] fall of R2* of each, 1/s
+    bold_activation: Tensor | None = None  # [B, 1, H, W] active voxels
+    bold_te_s: Tensor | None = None  # [B] echo time
+    # --- a simulated saturation series of I images (saturation_asymmetry_error, _mt_ratio_error) ---
+    series_target: Tensor | None = None  # [B, I, H, W] true magnitudes, or [B I, 1, H, W]
+    series_regions: Tensor | None = None  # [., 2, H, W] exchanging tissue, lesion
+    series_offsets_ppm: Tensor | None = None  # [., I] offset of the train from water
+    series_b1_ut: Tensor | None = None  # [., I] its amplitude, 0: no train
 
     def has(self, *names: str) -> bool:
         """True iff every named field is non-None.

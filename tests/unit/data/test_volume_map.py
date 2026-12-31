@@ -7,6 +7,7 @@ from typing import ClassVar
 import pytest
 
 from spectramr.data.volume_map import ForwardsVolumeMap
+from spectramr.infrastructure.builders.directors.volume_sampling import _build_slice_sampler
 
 
 class _Base:
@@ -35,6 +36,16 @@ def test_a_wrapper_over_a_dataset_without_the_map_reports_no_map() -> None:
     assert getattr(w, "_index_map", None) is None
     with pytest.raises(AttributeError):
         w.container_volume_paths()
+
+
+def test_an_index_map_without_volume_paths_falls_back_to_the_plain_order() -> None:
+    """``SliceVolumeDataset`` has an index map and no volume paths."""
+
+    class _Slab:
+        _index_map: ClassVar = [(0, 0)]
+
+    assert getattr(_Wrapper(_Slab()), "container_volume_paths", None) is None
+    assert _build_slice_sampler(_Wrapper(_Slab()), seed=0) is None
 
 
 def test_forwarding_composes_through_nested_wrappers() -> None:

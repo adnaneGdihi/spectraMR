@@ -14,6 +14,7 @@ from spectramr.infrastructure.services.logging_service import LoggingService
 from spectramr.infrastructure.training.builders.optimization_builder import (
     OptimizationBuilder,
 )
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.diffusion import (
     DiffusionTrainingStrategy,
     timesteps,
@@ -22,6 +23,7 @@ from spectramr.models.diffusion.cold_rung import level_is_declared
 from spectramr.models.losses.weights import build_loss_weight_table
 from tests.utils.corpus import tracked_yamls
 from tests.utils.mock_environment import create_mock_training_env
+from tests.utils.weight_table_stub import weight_table
 
 from ._diffusion_source import (
     LOSS_STAGES,
@@ -846,20 +848,24 @@ class TestXDiffusionIterationThreadsToWarmupGate:
         return strategy
 
     def test_iteration_kwarg_reaches_get_loss_weight(
-        self, mock_diffusion_config, training_env
+        self, mock_diffusion_config, training_env, monkeypatch
     ):
-        """The real training ``iteration`` is forwarded to ``_get_loss_weight``."""
+        """The real training ``iteration`` is forwarded to the objective's weight lookup."""
+        from spectramr.infrastructure.training.strategies.diffusion.x_diffusion_step import (
+            DeclaredObjective,
+        )
+
         strategy = self._make_strategy(training_env, mock_diffusion_config, 1000)
         # Provide a single env loss so the X-Diffusion weight-lookup branch runs.
         strategy.env.losses = {"l1": lambda p, t: torch.nn.functional.l1_loss(p, t)}
         calls: list[tuple[str, object]] = []
-        orig = strategy._get_loss_weight
+        orig = DeclaredObjective.applied_weight
 
-        def _spy(loss_name, **kwargs):
+        def _spy(computer, loss_name, **kwargs):
             calls.append((loss_name, kwargs.get("iteration", "__missing__")))
-            return orig(loss_name, **kwargs)
+            return orig(computer, loss_name, **kwargs)
 
-        strategy._get_loss_weight = _spy
+        monkeypatch.setattr(DeclaredObjective, "applied_weight", _spy)
         strategy._compute_losses_impl(
             torch.randn(2, 1, 16, 16),
             torch.randn(2, 1, 16, 16),
@@ -961,7 +967,8 @@ def _make_xmodal_strategy(generator, cross_modal, logging_service=None):
     s.env = _types.SimpleNamespace(
         generator=generator, losses={"l2": torch.nn.functional.mse_loss}, opt_g=opt_g
     )
-    s._get_loss_weight = lambda name, **kw: 1.0
+    s._loss_weight_table = weight_table({"l2": 1.0})
+    s.loop_state = LoopState()
     s.config = _types.SimpleNamespace(
         training=_types.SimpleNamespace(
             diffusion=_types.SimpleNamespace(timesteps=50, cross_modal=cross_modal)
@@ -1087,7 +1094,8 @@ class TestXDiffusionCrossModalConditioning:
         s.env = _types.SimpleNamespace(
             generator=gen, losses={"l2": torch.nn.functional.mse_loss}, opt_g=None
         )
-        s._get_loss_weight = lambda name, **kw: 1.0
+        s._loss_weight_table = weight_table({"l2": 1.0})
+        s.loop_state = LoopState()
         s.config = _types.SimpleNamespace(
             training=_types.SimpleNamespace(
                 diffusion=_types.SimpleNamespace(timesteps=50)
@@ -1113,7 +1121,7 @@ def _estimation_config(**estimation):
     from spectramr.config.settings import TrainingSettings
 
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 1}},
+        data={"loader": {"batch_size": 1}},
         model={"model_type": "unet"},
         optimization={"optimizer": {"learning_rate": 1e-4}},
         logging={},

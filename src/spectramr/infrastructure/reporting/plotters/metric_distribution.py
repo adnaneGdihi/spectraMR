@@ -21,6 +21,9 @@ import pandas as pd
 from spectramr.core.metrics.metric_directions import resolve_direction
 from spectramr.infrastructure.reporting.legend import arm_palette, sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata
+from spectramr.infrastructure.reporting.metric_names import parse_metric_name
+from spectramr.infrastructure.reporting.palette import INK
+from spectramr.infrastructure.reporting.plotters._stats import MIN_BOX_N
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
 from spectramr.infrastructure.reporting.style import (
     column_width,
@@ -50,13 +53,27 @@ def _from_cases(frame) -> pd.DataFrame | None:
     rows = frame[frame["split"] == "test"] if "split" in frame else frame
     if rows.empty:
         return None
+    # logged as ``val_<metric>[_mean]``; the per-R copies would mix accelerations
+    parsed = {m: parse_metric_name(m) for m in rows["metric"].astype(str).unique()}
+    headline = {m: p.base for m, p in parsed.items() if p.is_headline}
+    if headline:
+        rows = rows[rows["metric"].isin(headline)]
+        rows = rows.assign(metric=rows["metric"].map(headline))
+    if "acceleration" in rows and rows["acceleration"].nunique() > 1:
+        # one box over several accelerations shows the gap between them, not between cases
+        rows = rows.sort_values("acceleration")
+        rate = rows["acceleration"].map("R = {:g}".format)
+        many = "method" in rows and rows["method"].nunique() > 1
+        rows = rows.assign(method=rows["method"] + ", " + rate if many else rate)
     rows = rows.assign(
         method=rows.get("method", "run"),
         case_id=rows["case_id"] if "case_id" in rows else rows.groupby(["metric"]).cumcount(),
     )
-    return rows.pivot_table(
+    tab = rows.pivot_table(
         index=["method", "case_id"], columns="metric", values="value", aggfunc="mean"
     )
+    # the pivot sorts names, which puts R = 32 before R = 8
+    return tab.reindex(rows["method"].unique(), level="method")
 
 
 def _subject_test(tab: pd.DataFrame, metric: str, a: str, b: str) -> tuple[float, int] | None:
@@ -88,6 +105,26 @@ def _subject_test(tab: pd.DataFrame, metric: str, a: str, b: str) -> tuple[float
     return float(p), len(table)
 
 
+def _draw_shapes(ax, data: list[np.ndarray], positions: list[int], colours: list[str]) -> None:
+    parts = ax.violinplot(data, positions=positions, widths=0.7, showextrema=False)
+    for body, colour in zip(parts["bodies"], colours, strict=True):
+        body.set_facecolor(colour)
+        body.set_edgecolor("none")
+        body.set_alpha(0.22)
+    thin = {"color": INK, "lw": 0.6}
+    ax.boxplot(
+        data,
+        positions=positions,
+        widths=0.16,
+        showfliers=False,
+        boxprops=thin,
+        whiskerprops=thin,
+        capprops=thin,
+        medianprops={"color": INK, "lw": 1.3},
+        zorder=3,
+    )
+
+
 def make(
     df: pd.DataFrame,
     out_path: str | Path,
@@ -105,8 +142,9 @@ def make(
         tab, identity = keyed
         source = "validation, selected pass, per slice"
     else:
-        tab, identity = _from_cases(predictions_df if predictions_df is not None else df), False
-        source = "test split, per case"
+        recorded = predictions_df is not None
+        tab, identity = _from_cases(predictions_df if recorded else df), False
+        source = "recorded cases" if recorded else "test split, per case"
     if tab is None or tab.empty:
         return None
     chosen = _frame.pick_metrics(tab, list(metrics) if metrics else None, k=3)
@@ -123,23 +161,22 @@ def make(
         ax = axes[0][j]
         data = [tab[metric].xs(a, level="method").dropna().to_numpy() for a in arms]
         keep = [i for i, d in enumerate(data) if d.size]
-        parts = ax.violinplot(
-            [data[i] for i in keep], positions=[i + 1 for i in keep], showextrema=False
-        )
-        for i, body in zip(keep, parts["bodies"], strict=True):
-            body.set_facecolor(colours[arms[i]])
-            body.set_alpha(0.3)
-        ax.boxplot(
-            [data[i] for i in keep], positions=[i + 1 for i in keep], widths=0.15, showfliers=False
-        )
+        # a box or a density asserts a spread; too few or identical values have none to show
+        boxed = [i for i in keep if data[i].size >= MIN_BOX_N and np.ptp(data[i]) > 0]
+        if boxed:
+            _draw_shapes(ax, [data[i] for i in boxed], [i + 1 for i in boxed],
+                         [colours[arms[i]] for i in boxed])
+        for i in set(keep) - set(boxed):
+            med = float(np.median(data[i]))
+            ax.plot([i + 0.85, i + 1.15], [med, med], color=INK, lw=1.0, zorder=3)
         for i in keep:
             jitter = np.random.default_rng(i).uniform(-0.06, 0.06, data[i].size)
             ax.scatter(
                 i + 1 + jitter,
                 data[i],
-                s=2,
+                s=4 if data[i].size > 50 else 9,
                 color=colours[arms[i]],
-                alpha=0.4,
+                alpha=0.55,
                 linewidths=0,
                 rasterized=True,
             )
@@ -167,7 +204,7 @@ def make(
                     [a + 1, a + 1, b + 1, b + 1],
                     [y, y + 0.02 * span, y + 0.02 * span, y],
                     lw=0.6,
-                    color="#333333",
+                    color=INK,
                 )
                 ax.text(
                     (a + b) / 2 + 1,
@@ -179,7 +216,7 @@ def make(
                 )
     fig.suptitle(
         source + ("; bracket: Wilcoxon over subjects, best two arms" if identity else ""),
-        fontsize="x-small",
+        fontsize="small",
     )
     if len(arms) > 4:
         _frame.swatch_legend(fig, arms, colours)

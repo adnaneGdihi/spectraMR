@@ -3,7 +3,7 @@
 A parent names each child slot in a ``child_slots`` class attribute. :func:`child_node_findings`
 is the only place that decides whether a ``{type, params}`` node fits its slot: the load-time
 judge (``infrastructure/builders/child_node_judge.py``) and :func:`build_child
-<spectramr.models.factories.child_builder.build_child>` both call it, so a node refused at
+<spectramr.models.construction.child_builder.build_child>` both call it, so a node refused at
 load is the node refused at build and the two cannot drift.
 """
 

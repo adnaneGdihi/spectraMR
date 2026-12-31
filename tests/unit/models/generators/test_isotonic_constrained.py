@@ -39,3 +39,11 @@ def test_monotone_after_a_training_step():
 def test_output_shape_matches_input():
     g = _tiny()
     assert g(torch.rand(2, 1, 12, 12, dtype=torch.float64)).shape == (2, 1, 12, 12)
+
+
+def test_the_built_network_keeps_the_scale_of_its_input():
+    """Four open gates squared the features in turn: a unit image left with a maximum of 1.9e4."""
+    torch.manual_seed(0)
+    g = IsotonicConstrainedGenerator(in_channels=1, out_channels=1, feature_dim=16)
+    with torch.no_grad():
+        assert g(torch.ones(1, 1, 32, 32)).abs().max() < 10.0

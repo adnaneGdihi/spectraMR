@@ -15,12 +15,15 @@ so rank correlation is the meaningful comparison.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import pandas as pd
 
+from spectramr.infrastructure.reporting.legend import cell_axes
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.metric_names import parse_metric_name, quality_metrics
 from spectramr.infrastructure.reporting.style import (
     column_width,
     pretty_label,
@@ -28,7 +31,18 @@ from spectramr.infrastructure.reporting.style import (
     use_default_style,
 )
 
+logger = logging.getLogger(__name__)
+
+_SPLITS = {"val": "Validation", "train": "Training", "test": "Test"}
 _MIN_STEPS = 3  # fewer paired observations make rank correlation meaningless
+
+
+def _leading_columns(names: list[str], k: int) -> list[str]:
+    """One column per quality metric, leading ones first; all ``names`` when none qualifies."""
+    by_base = {p.base: p.raw for p in map(parse_metric_name, names) if p.is_headline}
+    chosen = [by_base[b] for b in quality_metrics(by_base, k)]
+    logger.info("metric_correlation: %d of %d metrics drawn", len(chosen or names[:k]), len(names))
+    return chosen if len(chosen) >= 2 else names[:k]
 
 
 def make(
@@ -60,7 +74,7 @@ def make(
     # constant columns have zero rank variance → NaN ρ; drop them up front
     pivot = pivot.loc[:, pivot.nunique() > 1]
     if pivot.shape[1] > max_metrics:
-        pivot = pivot.iloc[:, :max_metrics]
+        pivot = pivot[_leading_columns(list(pivot.columns), max_metrics)]
     if pivot.shape[0] < _MIN_STEPS or pivot.shape[1] < 2:
         return None
     corr = pivot.corr(method="spearman")
@@ -74,14 +88,15 @@ def make(
         layout="constrained",
     )
     im = ax.imshow(corr.to_numpy(), cmap="RdBu_r", vmin=-1, vmax=1)
-    labels = [pretty_label(str(c)) for c in corr.columns]
+    labels = [pretty_label(parse_metric_name(str(c)).base) for c in corr.columns]
     ax.set_xticks(range(len(labels)))
-    ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=6)
+    ax.set_xticklabels(labels, rotation=45, ha="right")
     ax.set_yticks(range(len(labels)))
-    ax.set_yticklabels(labels, fontsize=6)
+    ax.set_yticklabels(labels)
+    cell_axes(ax)
     cbar = fig.colorbar(im, ax=ax, shrink=0.7)
     cbar.set_label("Spearman ρ")
-    ax.set_title(f"{split} metric correlation", pad=8)
+    ax.set_title(f"{_SPLITS.get(split, split)} metrics across training", pad=8)
     if metadata is not None:
         stamp_figure(fig, metadata)
     written = save_figure(fig, out_path.parent, out_path.stem, formats=formats, dpi=dpi)

@@ -29,8 +29,13 @@ import torch
 import torch.nn as nn
 
 from spectramr.data.batch_types import read_batch_field, with_batch_fields
+from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_model
 from spectramr.infrastructure.distributed.owned_modules import OWNED_PARAM_GROUP
+from spectramr.infrastructure.physics.fft_ops import ifft2c
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 
+from .engine import LossTerm
+from .engine.parts import with_step_batch
 from .owned_param_groups import add_owned_param_group
 from .reconstruction import ReconstructionTrainingStrategy
 
@@ -120,16 +125,29 @@ class FieldProbeCoupledStrategy(ReconstructionTrainingStrategy):
             out[:, i + 1 : i + 2] = r * rot_im + im * rot_re
         return out
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
-        # See TODO/audit/smoke_audit_20260516.md §F6.
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
+    def _model_input(self, kspace: torch.Tensor, prepared: torch.Tensor) -> torch.Tensor:
+        """The demodulated k-space in the form the model reads.
+
+        ``train_step`` prepared ``prepared`` from the uncorrected acquisition, so the arm's
+        own ``pre_model`` chain runs again on the corrected coil images.
+        """
+        x = kspace if torch.is_complex(kspace) else torch.complex(kspace[:, 0::2], kspace[:, 1::2])
+        if self.config.model.model_domain != "kspace":
+            x = ifft2c(x)
+        x = apply_pre_model(getattr(self, "adapter_chains", None) or {}, x)
+        if torch.is_complex(x):
+            x = torch.view_as_real(x).permute(0, 1, 4, 2, 3).flatten(1, 2)
+        if x.shape != prepared.shape:
+            raise ValueError(
+                f"field_probe_coupled built a {tuple(x.shape)} model input from the demodulated "
+                f"k-space, but the prepared input is {tuple(prepared.shape)}."
+            )
+        return x
+
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
         kspace = read_batch_field(batch, "kspace")
         b0_trace = read_batch_field(batch, "b0_trace")
         if b0_trace is None or kspace is None:
@@ -143,11 +161,6 @@ class FieldProbeCoupledStrategy(ReconstructionTrainingStrategy):
 
         kspace_corr = self.apply_demod(kspace, phase)
 
-        patched = with_batch_fields(batch, kspace=kspace_corr)
-        base = super()._compute_losses_impl(
-            input_batch=input_batch,
-            target_batch=target_batch,
-            epoch=epoch,
-            **{**kwargs, "batch": patched},
-        )
-        return base
+        step = with_step_batch(step, with_batch_fields(batch, kspace=kspace_corr))
+        model_input = self._model_input(kspace_corr, step.input_batch)
+        return super()._plan_step(replace(step, input_batch=model_input))

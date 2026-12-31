@@ -93,18 +93,13 @@ def test_a_key_read_out_of_kwargs_by_literal_is_declared(monkeypatch) -> None:
 
 def test_the_declaration_follows_the_parameter_mapper(monkeypatch) -> None:
     """A key the mapper drops is undeclared whatever the class takes."""
-    from spectramr.models.factories import model_factory
+    from spectramr.models.construction import generator_params
 
-    class _Mapper:
-        def map_generator_params(self, model_type, **kw):
-            return {("depth" if k == "layers" else k): v for k, v in kw.items() if k != "gone"}
-
-    creator = type(
-        "C",
-        (),
-        {"parameter_mapper": _Mapper(), "bound_generator_class": lambda self, t: None},
-    )()
-    monkeypatch.setattr(model_factory, "get_model_factory", lambda: type("F", (), {"model_creator": creator})())
+    monkeypatch.setattr(
+        generator_params,
+        "map_generator_params",
+        lambda _type, kw: {("depth" if k == "layers" else k): v for k, v in kw.items() if k != "gone"},
+    )
     monkeypatch.setattr(registry_mod, "get_model_class", lambda name: _VarKwargs)
     assert mapped_param_name("fake", "layers") == "depth" and mapped_param_name("fake", "gone") is None
     assert declaration("fake", "layers") is Declaration.NAMED

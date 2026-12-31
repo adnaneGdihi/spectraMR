@@ -15,19 +15,13 @@ from spectramr.models.reconstruction.unet import (
     UNet,
     create_configurable_unet_generator,
     create_enhanced_unet_generator,
-    create_standard_unet_generator,
 )
 
 # Mixins (Composition over Inheritance)
 from .mixins import DiffusionMixin, LatentMixin, PhysicsMixin
 
 # Protocols (Static Polymorphism)
-from .protocols import (
-    IDiffusionGeneratorProtocol,
-    IGeneratorProtocol,
-    ILatentGeneratorProtocol,
-    IPhysicsGeneratorProtocol,
-)
+from .protocols import IGeneratorProtocol  # noqa: E402
 
 from ..gans.kan_gan import KANGenerator
 from ..gans.vit_kan_gan import ViTKANGenerator
@@ -36,6 +30,8 @@ from ..gans.vit_kan_gan import ViTKANGenerator
 from .adversarial_purification import AdversarialPurificationDiffusion
 from .anisotropic_voxel_generator import AnisotropicVoxelGenerator
 from .autoencoder_pretrain_generator import AutoencoderPretrainGenerator
+from .slice_to_volume_flow_generator import SliceToVolumeFlowGenerator  # noqa: E402
+from .volume_latent_autoencoder import VolumeLatentAutoencoder  # noqa: E402
 from .base_3d_generator import Base3DGenerator
 from .bloch_cycle_network import BlochCycleNetwork
 from .bloch_parameter_bottleneck import BlochParameterBottleneckGenerator
@@ -169,6 +165,7 @@ from .dino_trellis import DINOTrellisGenerator
 # Phase 3: Cross-package and experimental registrations
 from .dummy_generator import DummyGenerator  # noqa: F401
 from .dynamic_mr_nerf import DynamicMRNeRF
+from .earlier_scan_unrolled_generator import EarlierScanUnrolledGenerator  # noqa: E402
 from .efficient_unet import EfficientUNetGenerator
 from .ensemble_disagreement import EnsembleDisagreementGenerator
 from .evidential_unet import EvidentialUNet
@@ -340,11 +337,9 @@ from .xdta import XDTA  # IMPLEMENTATION_SPEC.md §11 — Cross-Domain Traversal
 __all__ = [
     # Protocols (Static Polymorphism)
     "IGeneratorProtocol",
-    "IDiffusionGeneratorProtocol",
-    "ILatentGeneratorProtocol",
-    "IPhysicsGeneratorProtocol",
     # Mixins (Composition over Inheritance)
     "DiffusionMixin",
+    "EarlierScanUnrolledGenerator",
     "PhysicsMixin",
     "LatentMixin",
     # Generators
@@ -352,7 +347,6 @@ __all__ = [
     "StandardUNetGenerator",
     "UNet",
     "EnhancedUNetGenerator",
-    "create_standard_unet_generator",
     "create_enhanced_unet_generator",
     "create_configurable_unet_generator",
     "AdversarialPurificationDiffusion",
@@ -400,6 +394,8 @@ __all__ = [
     "LatentDiffusionGenerator",
     "LatentGaussianDiffusion",
     "LatentFlowGenerator",
+    "SliceToVolumeFlowGenerator",
+    "VolumeLatentAutoencoder",
     "MultiContrastConditionalGenerator",
     "MultiContrastFusionGenerator",
     "NAFNetGenerator",

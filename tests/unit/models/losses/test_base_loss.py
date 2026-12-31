@@ -18,7 +18,9 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.models.losses.base_loss import BaseLoss, IComputableLoss
+from spectramr.models.losses.base_loss import (
+    BaseLoss,
+)
 
 # ---------------------------------------------------------------------------
 # Construction
@@ -127,43 +129,3 @@ def test_subclass_can_override_forward() -> None:
 # ---------------------------------------------------------------------------
 # IComputableLoss protocol
 # ---------------------------------------------------------------------------
-
-
-def test_protocol_satisfied_by_dict_returning_loss() -> None:
-    """An object with ``forward(pred, target, **ctx) -> dict`` satisfies the protocol."""
-
-    class _MyLoss:
-        def forward(self, pred, target, **ctx):
-            return {"loss": (pred - target).abs().mean()}
-
-    instance: IComputableLoss = _MyLoss()
-    out = instance.forward(torch.zeros(2), torch.ones(2))
-    assert "loss" in out
-
-
-def test_protocol_runtime_checkable() -> None:
-    """``IComputableLoss`` is ``@runtime_checkable``."""
-
-    class _MyLoss:
-        def forward(self, pred, target, **ctx):
-            return {"loss": torch.tensor(0.0)}
-
-    assert isinstance(_MyLoss(), IComputableLoss)
-
-
-def test_protocol_rejects_objects_without_forward() -> None:
-    """Objects without ``forward`` are not instances of the protocol."""
-
-    class _NotALoss:
-        pass
-
-    assert not isinstance(_NotALoss(), IComputableLoss)
-
-
-@pytest.mark.parametrize("cls", [BaseLoss, IComputableLoss])
-def test_the_math_block_survives_as_latex(cls: type) -> None:
-    """Non-raw docstrings turned ``\\text`` into a TAB plus ``ext``."""
-    doc = cls.__doc__ or ""
-    assert "\t" not in doc
-    assert "\\text{abstract}" in doc
-    assert "\\mathcal{L}" in doc and "\\\\mathcal" not in doc

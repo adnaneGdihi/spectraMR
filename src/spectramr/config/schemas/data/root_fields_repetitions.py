@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class _DataRepetitionFields(BaseModel):
-    model_config = ConfigDict(protected_namespaces=(), extra="ignore", frozen=True)
+    model_config = ConfigDict(protected_namespaces=(), extra="forbid", frozen=True)
 
     emit_alternate_input: bool = Field(
         default=False,
@@ -32,7 +32,9 @@ class _DataRepetitionFields(BaseModel):
             "(ring_heldout_slope_*, ring_unsupported_power_*, ring_power_over_signal_*) can "
             "score the output against acquisitions the model never read. heldout_a is the "
             "last other repetition, heldout_b the first (under val_target_mode rep_pair, the "
-            "target). Refused on a split mode, an n2n pairing, the cross-contrast route, "
+            "target). rep_cross_error, rep_heldout_error and n2n_pairing 'direction_pair' "
+            "score against heldout_a and require this knob. Refused on a split mode, the "
+            "cross-contrast route, "
             "an RSS coil combine and a 1-repetition group."
         ),
     )

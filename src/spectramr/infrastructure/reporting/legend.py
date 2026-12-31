@@ -9,18 +9,51 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
+import numpy as np
+from matplotlib.category import StrCategoryLocator
 from matplotlib.legend import Legend
 from matplotlib.lines import Line2D
-from matplotlib.ticker import MaxNLocator
+from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, MaxNLocator, NullFormatter
 
-from .style import colour_for
+from spectramr.core.design_tokens import CATEGORICAL, OVERFLOW
+
+from .style import METHOD_COLOURS, colour_for
 
 MAX_LEGEND_ENTRIES = 12
 LEGEND_COLUMNS = 6
 
+#: Redmean distance under which two hues are hard to tell apart as thin lines.
+_TOO_CLOSE = 150.0
+
+
+def _distance(a: str, b: str) -> float:
+    """Perceptual ("redmean") distance of two hex colours; black to white is about 765."""
+    (r1, g1, b1), (r2, g2, b2) = (
+        [int(c[i : i + 2], 16) for i in (1, 3, 5)] for c in (a, b)
+    )
+    red = (r1 + r2) / 2
+    return (
+        (2 + red / 256) * (r1 - r2) ** 2
+        + 4 * (g1 - g2) ** 2
+        + (2 + (255 - red) / 256) * (b1 - b2) ** 2
+    ) ** 0.5
+
+
 def arm_palette(arms: Sequence[str]) -> dict[str, str]:
     """Colour per arm, stable across figures (registered methods keep their own colour)."""
-    return {str(arm): colour_for(str(arm), i) for i, arm in enumerate(arms)}
+    names = [str(arm) for arm in arms]
+    taken = [METHOD_COLOURS[key] for n in names if (key := n.lower().strip()) in METHOD_COLOURS]
+    if not taken:
+        return {name: colour_for(name, i) for i, name in enumerate(names)}
+    # a registered method's own blue beside the first free blue would read as one arm; clashing hues go last
+    clash = {hue: any(_distance(hue, t) <= _TOO_CLOSE for t in taken) for hue in CATEGORICAL}
+    free = iter(sorted(CATEGORICAL, key=clash.__getitem__))
+    return {
+        name: colour_for(name)
+        if name.lower().strip() in METHOD_COLOURS
+        else next(free, OVERFLOW)
+        for name in names
+    }
 
 
 def collect_handles(axes: Iterable) -> tuple[list, list[str]]:
@@ -52,7 +85,6 @@ def shared_legend(
     labels: Sequence[str],
     *,
     max_entries: int = MAX_LEGEND_ENTRIES,
-    anchor_y: float = -0.02,
 ) -> Legend | None:
     """One frameless legend under the panels, capped at ``max_entries``.
 
@@ -72,11 +104,11 @@ def shared_legend(
         loc="lower center",
         ncol=legend_columns(labels),
         frameon=False,
-        bbox_to_anchor=(0.5, anchor_y),
+        borderaxespad=0.0,
     )
 
 
-def reserve_legend_space(fig, row_inches: float = 0.19, pad_inches: float = 0.12) -> float:
+def reserve_legend_space(fig, pad_inches: float = 0.04) -> float:
     """Grow ``fig`` by its bottom legend's height; return the fraction to leave free below the axes.
 
     Reserving a fixed fraction squeezed the data when the legend had many rows on a short
@@ -86,22 +118,41 @@ def reserve_legend_space(fig, row_inches: float = 0.19, pad_inches: float = 0.12
     if not fig.legends:
         return 0.0
     legend = fig.legends[-1]
-    rows = -(-len(legend.get_texts()) // max(legend._ncols, 1))
-    extra = rows * row_inches + pad_inches
+    extra = legend.get_window_extent().height / fig.dpi + pad_inches
     width, height = fig.get_size_inches()
     fig.set_size_inches(width, height + extra)
     return extra / (height + extra)
 
 
-def sparse_ticks(ax, n: int = 4, *, axes: str = "xy") -> None:
-    """At most ``n`` major ticks on each of ``axes`` (the default thicket reads as clutter).
+def _log_ticks(axis, n: int) -> None:
+    """Powers of ten; 1-2-5 steps, then even steps, as the span gets too short for them."""
+    lo, hi = sorted(axis.get_view_interval())
+    if lo <= 0:
+        return
+    if np.floor(np.log10(hi)) - np.ceil(np.log10(lo)) >= 1:
+        axis.set_major_locator(LogLocator(base=10, numticks=n + 1))
+    else:
+        steps = LogLocator(base=10, subs=(1.0, 2.0, 5.0), numticks=n + 1)
+        shown = [v for v in steps.tick_values(lo, hi) if lo <= v <= hi]
+        axis.set_major_locator(steps if len(shown) >= 2 else MaxNLocator(nbins=n, min_n_ticks=2))
+        axis.set_major_formatter(FuncFormatter(lambda v, _pos: f"{v:g}"))
+    axis.set_minor_formatter(NullFormatter())
 
-    A categorical axis (fixed tick labels) must be left out: ``axes="y"``.
+
+def sparse_ticks(ax, n: int = 4, *, axes: str = "xy") -> None:
+    """At most about ``n`` major ticks on each of ``axes``, on linear and log scales.
+
+    An axis with fixed ticks is categorical and keeps every label. Call it after drawing:
+    the log rule reads the axis limits.
     """
-    if "x" in axes and ax.get_xscale() == "linear":
-        ax.xaxis.set_major_locator(MaxNLocator(nbins=n, min_n_ticks=2))
-    if "y" in axes and ax.get_yscale() == "linear":
-        ax.yaxis.set_major_locator(MaxNLocator(nbins=n, min_n_ticks=2))
+    for name in axes:
+        axis = getattr(ax, f"{name}axis")
+        if isinstance(axis.get_major_locator(), FixedLocator | StrCategoryLocator):
+            continue
+        if axis.get_scale() == "linear":
+            axis.set_major_locator(MaxNLocator(nbins=n, min_n_ticks=2))
+        elif axis.get_scale() == "log":
+            _log_ticks(axis, n)
 
 
 def quiet_axes(ax) -> None:
@@ -109,3 +160,10 @@ def quiet_axes(ax) -> None:
     ax.grid(False)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
+
+
+def cell_axes(ax) -> None:
+    """Axes of a heatmap: no grid line through the cells, no frame, no tick marks."""
+    ax.grid(False)
+    ax.spines[:].set_visible(False)
+    ax.tick_params(length=0)

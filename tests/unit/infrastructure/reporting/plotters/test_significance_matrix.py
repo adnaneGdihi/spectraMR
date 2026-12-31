@@ -1,8 +1,10 @@
 import numpy as np
 import pandas as pd
 
-from spectramr.infrastructure.reporting.plotters import get
-from spectramr.infrastructure.reporting.plotters import significance_matrix  # noqa: F401
+from spectramr.infrastructure.reporting.plotters import (
+    get,
+    significance_matrix,
+)
 
 
 def _frame():
@@ -20,3 +22,28 @@ def test_significance_matrix_renders(tmp_path):
     res = get("significance_matrix")(_frame(), out, metric="psnr",
                                      formats=("pdf",), dpi=150)
     assert res is not None and res.exists()
+
+
+def _capture(monkeypatch, module, name="save_figure"):
+    figs = []
+    real = getattr(module, name)
+    monkeypatch.setattr(module, name, lambda fig, *a, **k: (figs.append(fig), real(fig, *a, **k))[1])
+    return figs
+
+
+def test_an_untested_pair_is_not_reported_as_equal(tmp_path, monkeypatch):
+    """A pair with one shared subject was entered as p = 1 and weakened every other test."""
+    figs = _capture(monkeypatch, significance_matrix)
+    rows = [("a", s, 30.0 + 0.1 * s) for s in range(8)]
+    rows += [("b", s, 32.0 + 0.1 * s) for s in range(8)]
+    rows += [("c", 0, 31.0)]
+    df = pd.DataFrame(rows, columns=["method", "subject_id", "value"]).assign(metric="psnr")
+    seen = []
+    real = significance_matrix._stats.holm_bonferroni
+    monkeypatch.setattr(
+        significance_matrix._stats, "holm_bonferroni", lambda p: (seen.append(p), real(p))[1]
+    )
+    significance_matrix.make(df, tmp_path / "s.pdf", formats=("pdf",), dpi=72)
+    texts = {t.get_text(): t.get_color() for t in figs[0].axes[0].texts}
+    assert len(seen[0]) == 1 and "n/a" in texts
+    assert texts["<0.001"] == "white"  # light text on the darkest cell

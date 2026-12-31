@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 
+from spectramr.config.schemas.data.scanner_twin_kinds import ITEM_KINDS
 from spectramr.core.coil_map_names import COIL_MAP_ALIASES
 from spectramr.core.metrics.coil_manifold import (
     as_complex_coils,
@@ -28,6 +29,8 @@ __all__ = [
     "measured_kspace",
     "measurement_operands",
     "project_prediction",
+    "simulated_kspace",
+    "simulates_scans",
     "with_measurement",
 ]
 
@@ -148,6 +151,26 @@ def measurement_operands(batch_data: Any, like: torch.Tensor) -> MeasurementOper
 def measured_kspace(input_batch: torch.Tensor) -> torch.Tensor:
     """The model's k-space input as complex coils, the ``y_kspace`` convention."""
     return as_complex_coils(input_batch, name="input")
+
+
+def simulates_scans(config: Any) -> bool:
+    """Whether the arm's batches carry one simulated multi-coil measurement per image."""
+    data = getattr(config, "data", None)
+    # Every arm carries the twin's defaults, so only the dataset type tells a simulator arm.
+    if getattr(data, "dataset_type", None) != "scanner_twin":
+        return False
+    return ITEM_KINDS[data.scanner_twin.item].one_measurement
+
+
+def simulated_kspace(batch_data: Any, like: torch.Tensor) -> torch.Tensor:
+    """The coil k-space ``y = mask * fft2c(sensitivity_complex * x)`` a simulated scan serves."""
+    served = batch_tensor(batch_data, "measured_kspace")
+    if served is None:
+        raise ValueError(
+            "a validation batch of data.scanner_twin (item: scan) has no measured_kspace, "
+            "which its context metrics read."
+        )
+    return as_complex_coils(flatten_like(served, like, name="measured_kspace"), name="measured_kspace")
 
 
 #: The complex spelling first: ``espirit_sensitivity`` writes the magnitude under

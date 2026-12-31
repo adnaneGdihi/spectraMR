@@ -29,14 +29,19 @@ from torch.func import functional_call, vmap
 
 from spectramr.infrastructure.physics.fft_ops import ifft2c
 from spectramr.infrastructure.physics.multicoil_ei_operator import interleaved_to_complex
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.blocks.siren_inr import kspace_coordinate_grid
+from spectramr.models.losses.elementary import shared_loss
 
+from .engine import DeclaredLossComputer, LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, NamedTotal, declared_losses
+from .engine.terms import Term
 from .reconstruction import ReconstructionTrainingStrategy
 
 logger = logging.getLogger(__name__)
 
 
-class KSpaceINRStrategy(ReconstructionTrainingStrategy):
+class KSpaceINRStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Per-slice SIREN k-space fit with a learned initialisation and an image-domain term."""
 
     capabilities = replace(
@@ -142,9 +147,9 @@ class KSpaceINRStrategy(ReconstructionTrainingStrategy):
     @staticmethod
     def _dc(pred_k: torch.Tensor, y: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """Per-slice mean squared k-space residual over the sampled points, ``[B]``."""
-        residual = (pred_k - y).abs().pow(2) * mask
-        sampled = (mask.sum(dim=(1, 2, 3)) * y.shape[1]).clamp(min=1.0)
-        return residual.sum(dim=(1, 2, 3)) / sampled
+        # The registered loss averages over real and imaginary parts, hence the 2.
+        mask = mask.expand(y.shape[0], *mask.shape[1:])
+        return 2.0 * vmap(shared_loss("masked_kspace_l2"))(pred_k, y, mask)
 
     def _fit(
         self, y: torch.Tensor, mask: torch.Tensor, *, second_order: bool | None = None
@@ -177,33 +182,28 @@ class KSpaceINRStrategy(ReconstructionTrainingStrategy):
         power = ifft2c(pred_k).abs().pow(2).sum(dim=1, keepdim=True)
         return power.clamp(min=1e-12).sqrt()
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        context = self._prepare_batch_context(input_batch, target_batch, **kwargs)
-        y, mask = self._measurement(context)
-        pred_k = self._fit(y, mask)
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (Term("loss_kspace_dc", self._relative_dc, self.lambda_dc),)
+
+    def _relative_dc(self, ctx: StepContext) -> torch.Tensor:
+        """The k-space residual relative to the measured energy, per sample."""
+        y, mask = ctx.prepared.model_input, ctx.prepared.batch_context["mask"]
         scale2 = self._dc(torch.zeros_like(y), y, mask).clamp(min=1e-24)
-        dc = (self._dc(pred_k, y, mask) / scale2).mean()
-        env_losses: dict[str, Any] = (getattr(self.env, "losses", None) or {}) if self.env else {}
-        image_out = self.loss_computer.compute(
-            pred=self._image(pred_k),
-            target=context["hr"],
-            epoch=epoch,
-            iteration=int(kwargs.get("iteration", 0) or 0),
-            losses_dict=env_losses,
-        )
-        total = image_out.total + self.lambda_dc * dc
-        return {
-            **image_out.components,
-            "loss_total": total,
-            "loss_image": image_out.total.detach(),
-            "loss_kspace_dc": dc.detach(),
-        }
+        return (self._dc(ctx.prediction.intermediates[0], y, mask) / scale2).mean()
+
+    def _step_computer(
+        self, terms: tuple[LossTerm, ...]
+    ) -> tuple[DeclaredLossComputer, dict[str, Any]]:
+        return NamedTotal(self.loss_computer, "loss_image"), declared_losses(self)
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        context = self._prepare_batch_context(step.input_batch, step.target_batch, **step.extras)
+        y, mask = self._measurement(context)
+        return PreparedInputs(y, batch_context={"target": context["hr"], "mask": mask})
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        pred_k = self._fit(prepared.model_input, prepared.batch_context["mask"])
+        return Prediction(self._image(pred_k), intermediates=[pred_k])
 
     def _validation_forward(
         self,

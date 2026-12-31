@@ -18,76 +18,6 @@ from torch import nn
 from spectramr.models.param_roles import register_param_role
 
 
-class ChannelProjector2D(nn.Module):
-    """Project 2D feature map channels via 1x1 conv."""
-
-    def __init__(self, in_channels: int, out_channels: int, bias: bool = True):
-        super().__init__()
-        self.proj = nn.Conv2d(
-            in_channels,
-            out_channels,
-            kernel_size=1,
-            bias=bias,
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Move conv to input device and dtype if needed
-        if (
-            x.device != next(self.proj.parameters()).device
-            or x.dtype != next(self.proj.parameters()).dtype
-        ):
-            self.proj.to(x.device, x.dtype)
-        return self.proj(x)
-
-
-class ChannelProjector3D(nn.Module):
-    """Project 3D feature map channels via 1x1x1 conv."""
-
-    def __init__(self, in_channels: int, out_channels: int, bias: bool = True):
-        super().__init__()  # pyright: ignore[reportGeneralTypeIssues]
-        self.proj = nn.Conv3d(
-            in_channels,
-            out_channels,
-            kernel_size=1,
-            bias=bias,
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Move conv to input device and dtype if needed
-        if (
-            x.device != next(self.proj.parameters()).device
-            or x.dtype != next(self.proj.parameters()).dtype
-        ):
-            self.proj.to(x.device, x.dtype)
-        return self.proj(x)
-
-
-class SpatialResizer2D(nn.Module):
-    """Resize 2D feature maps to a target spatial size using interpolation."""
-
-    def __init__(
-        self,
-        size: tuple[int, int],
-        mode: str = "bilinear",
-        align_corners: bool = False,
-    ):
-        super().__init__()  # pyright: ignore[reportGeneralTypeIssues]
-        self.size = size
-        self.mode = mode
-        self.align_corners = align_corners
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return cast(
-            torch.Tensor,
-            F.interpolate(
-                x,
-                size=self.size,
-                mode=self.mode,
-                align_corners=self.align_corners,
-            ),
-        )
-
-
 class SpatialResizer3D(nn.Module):
     """Resize 3D feature maps to a target size using
     trilinear interpolation.
@@ -241,54 +171,6 @@ class TimeFiLM3D(nn.Module):
         gamma = gamma.view(b, c, 1, 1, 1)
         beta = beta.view(b, c, 1, 1, 1)
         return gamma * x + beta
-
-
-class ContextProjector3D(nn.Module):
-    """Project a context embedding vector to a 3D spatial tensor and
-    optionally resize.
-
-    Args:
-        context_dim: input context vector dimension [B, context_dim]
-        out_channels: desired channel count in the spatial map
-    """
-
-    def __init__(self, context_dim: int, out_channels: int):
-        super().__init__()
-        self.linear = nn.Linear(context_dim, out_channels)
-
-    def forward(
-        self,
-        context: torch.Tensor,
-        spatial_size: tuple[int, int, int],
-    ) -> torch.Tensor:
-        b = context.shape[0]
-        c = self.linear(context)  # [B, out_channels]
-        c = c.view(b, -1, 1, 1, 1)
-        return c.expand(-1, -1, *spatial_size)
-
-
-class ContextProjector2D(nn.Module):
-    """Project a context embedding vector to a 2D spatial tensor and
-    optionally resize.
-
-    Args:
-        context_dim: input context vector dimension [B, context_dim]
-        out_channels: desired channel count in the spatial map
-    """
-
-    def __init__(self, context_dim: int, out_channels: int):
-        super().__init__()
-        self.linear = nn.Linear(context_dim, out_channels)
-
-    def forward(
-        self,
-        context: torch.Tensor,
-        spatial_size: tuple[int, int],
-    ) -> torch.Tensor:
-        b = context.shape[0]
-        c = self.linear(context)  # [B, out_channels]
-        c = c.view(b, -1, 1, 1)
-        return c.expand(-1, -1, *spatial_size)
 
 
 class LatentReshape2D(nn.Module):

@@ -7,6 +7,9 @@ sides, so a file this build cannot interpret is refused rather than half-loaded.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +26,7 @@ from spectramr.infrastructure.checkpointing.payload import RunState, validate
 
 _SCALARS = (bool, int, float, complex, str, type(None))
 _NUMERIC_KINDS = frozenset("biufc")
+_REUSED: ContextVar[dict[Path, RunState] | None] = ContextVar("checkpoint_reads", default=None)
 
 
 def _check_storable(obj: Any, where: str) -> None:
@@ -69,13 +73,34 @@ def write(path: str | Path, state: RunState) -> None:
     codec_for(fmt).write(path, checked)
 
 
+@contextmanager
+def reuse_reads() -> Generator[None]:
+    """Serve repeated reads of one file from the first, until the block ends.
+
+    For a loader that asks one checkpoint several questions. The files must not be
+    rewritten inside the block, and callers must not mutate what they are handed. A block
+    within another shares its reads.
+    """
+    token = _REUSED.set({} if (held := _REUSED.get()) is None else held)
+    try:
+        yield
+    finally:
+        _REUSED.reset(token)
+
+
 def read(path: str | Path) -> RunState:
     """Read and validate the RunState at ``path``."""
     path = Path(path)
+    reused = _REUSED.get()
+    if reused is not None and path in reused:
+        return reused[path]
     fmt = _format_of(path)
     if not path.is_file():
         raise FileNotFoundError(f"checkpoint {path} does not exist")
-    return validate(codec_for(fmt).read(path), source=str(path))
+    state = validate(codec_for(fmt).read(path), source=str(path))
+    if reused is not None:
+        reused[path] = state
+    return state
 
 
 def model_state_keys(path: str | Path, model: str) -> list[str]:
@@ -94,4 +119,4 @@ def model_state_keys(path: str | Path, model: str) -> list[str]:
     return list(read(path)["models"].get(model, {}))
 
 
-__all__ = ["model_state_keys", "read", "write"]
+__all__ = ["model_state_keys", "read", "reuse_reads", "write"]

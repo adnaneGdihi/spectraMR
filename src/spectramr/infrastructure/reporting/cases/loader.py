@@ -169,6 +169,15 @@ def load_image_pair_cases(
 
 
 _CASE_STEP_RE = re.compile(r"step(\d+)")
+_CASE_ACCEL_RE = re.compile(r"(?:^|_)R(\d+(?:\.\d+)?)x(?:_|$)")
+
+
+def _case_acceleration(case: dict) -> float | None:
+    """The case's acceleration: recorded, else named by its id, else ``None``."""
+    if case.get("acceleration") is not None:
+        return float(case["acceleration"])
+    m = _CASE_ACCEL_RE.search(str(case.get("case_id", "")))
+    return float(m.group(1)) if m else None
 
 
 def _cases_at_pass(cases: list[dict], step: int) -> list[dict]:
@@ -246,6 +255,7 @@ def load_report_cases(
                     "value": float(v),
                     "subject_id": c["case_id"],
                     "split": "test",
+                    "acceleration": _case_acceleration(c),
                     **{f"strat_{k}": val for k, val in c["domain"].items()},
                 }
             )

@@ -18,12 +18,10 @@ the container's hard-coded ``10.0`` / ``0.5``. The registered ``cyclegan_generat
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple, cast
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.module_utils import has_buffers_or_dropout, unwrap_model
@@ -32,9 +30,8 @@ from spectramr.infrastructure.distributed.owned_modules import (
     OWNED_MODULE,
     refuse_outside_forward_call,
 )
-from spectramr.infrastructure.training.step_io import accepts_step_io
+from spectramr.infrastructure.training.step_io import TrainingStepInput, accepts_step_io
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
-from spectramr.infrastructure.training.strategies.loss_folding_apply import unpaired_source_terms
 from spectramr.infrastructure.training.strategies.mixins.adversarial import (
     AdversarialMixin,
 )
@@ -54,8 +51,15 @@ from spectramr.models.generators.b0_hypernetwork import B0ConditionedGenerator
 from spectramr.models.generators.cycle_gan import ResNetGenerator
 from spectramr.models.initialization.initializer import refuse_non_default_scheme
 from spectramr.models.losses.domain_adversarial_grl import DomainAdversarialLoss
+from spectramr.models.losses.elementary import shared_loss
+from spectramr.models.losses.gan_loss_library import shared_gan_loss
+from spectramr.models.losses.registry import create_loss
 from spectramr.models.losses.static_weight import static_loss_weight
 from spectramr.models.registry import get_model_class
+
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, source_role_computer
+from .engine.terms import Term, ValueTerm, shared_parts
 
 logger = logging.getLogger(__name__)
 
@@ -66,12 +70,13 @@ logger = logging.getLogger(__name__)
 
 def _lsgan_g_loss(pred_fake: torch.Tensor) -> torch.Tensor:
     """LSGAN generator term: push the discriminator score on fakes toward 1."""
-    return torch.mean((pred_fake - 1.0) ** 2)
+    return shared_gan_loss("gan_lsgan").compute_generator_loss(pred_fake)
 
 
 def _lsgan_d_loss(pred_real: torch.Tensor, pred_fake: torch.Tensor) -> torch.Tensor:
     """LSGAN discriminator term (real->1, fake->0), averaged (the ``* 0.5``)."""
-    return 0.5 * (torch.mean((pred_real - 1.0) ** 2) + torch.mean(pred_fake**2))
+    real, fake = shared_gan_loss("gan_lsgan").compute_discriminator_loss(pred_real, pred_fake)
+    return 0.5 * (real + fake)
 
 
 def _call_gen(gen: nn.Module, x: torch.Tensor, field: torch.Tensor | None) -> torch.Tensor:
@@ -108,6 +113,27 @@ def shares_fake_across_steps(*gens: nn.Module) -> bool:
 
 #: ``(fake_b, z_a, rec_a, fake_a)`` of one batch.
 _Translations = tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]
+
+
+class _Made(NamedTuple):
+    """Every image one step makes, with Z_anat of both domains when the domain head reads it."""
+
+    fake_b: torch.Tensor
+    fake_a: torch.Tensor
+    rec_a: torch.Tensor
+    rec_b: torch.Tensor
+    id_a: torch.Tensor
+    id_b: torch.Tensor
+    z_a: torch.Tensor | None
+    z_b: torch.Tensor | None
+
+
+def _made(ctx: StepContext) -> _Made:
+    return cast(_Made, ctx.prediction.intermediates)
+
+
+def _reals(ctx: StepContext) -> tuple[torch.Tensor, torch.Tensor]:
+    return ctx.prepared.model_input, ctx.prepared.batch_context["real_b"]
 
 
 def _translations(
@@ -149,93 +175,6 @@ def unpaired_gan_adv_weight(owner: Any, strategy: str) -> float:
     return owner._live_loss_weight("adversarial")
 
 
-def compute_cyclegan_losses(
-    gen_ab: nn.Module,
-    gen_ba: nn.Module,
-    disc_a: nn.Module,
-    disc_b: nn.Module,
-    real_a: torch.Tensor,
-    real_b: torch.Tensor,
-    *,
-    lambda_cycle: float = 10.0,
-    lambda_identity: float = 0.5,
-    lambda_adv: float = 1.0,
-    source_fold: Callable[[torch.Tensor, torch.Tensor], tuple[Any, dict[str, Any]]] | None = None,
-    field_ab: torch.Tensor | None = None,
-    field_ba: torch.Tensor | None = None,
-    domain_fold: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, dict[str, Any]]]
-    | None = None,
-    translations: _Translations | None = None,
-) -> dict[str, torch.Tensor]:
-    """CycleGAN losses for one unpaired batch.
-
-    Runs A->B->A and B->A->B, returning the generator total plus its raw
-    (un-weighted) cycle / identity components and the separate discriminator loss
-    on **detached** fakes. Only same-domain L1 terms appear (cycle: ``rec`` vs its
-    own source; identity: ``gen(real)`` vs the same ``real``); there is deliberately
-    no ``L1(fake_b, real_b)`` paired term.
-
-    Args:
-        gen_ab / gen_ba: the two generators (A->B, B->A).
-        disc_a / disc_b: PatchGAN discriminators for the A- and B-domains.
-        real_a: A-domain samples (the batch ``input``).
-        real_b: B-domain samples (the batch ``target``) -- used ONLY as a real
-            B-domain example, never as a pixel target for ``fake_b``.
-        lambda_cycle / lambda_identity: weights from ``config.losses.gan``.
-        field_ab / field_ba: output-domain B0 of ``gen_ab`` (domain B) and ``gen_ba``
-            (domain A), forwarded only to B0-conditioned generators.
-        domain_fold: optional ``(z_a, z_b) -> (weighted term, components)`` over the
-            bottleneck of ``gen_ab`` on the A and B samples; reuses the forwards below.
-        translations: :func:`_translations` of this batch, when already made with gradients.
-
-    Returns:
-        ``{"g_total_loss", "adv_g", "adv_d", "cycle", "identity"}`` (all scalar
-        tensors; ``cycle`` / ``identity`` are the raw sums, weighted into the
-        total).
-    """
-    want_anat = domain_fold is not None
-    fake_b, z_a, rec_a, fake_a = translations or _translations(
-        gen_ab, gen_ba, real_a, real_b, field_ab, field_ba, want_anat
-    )
-    rec_b = _call_gen(gen_ab, fake_a, field_ab)
-
-    # Adversarial: generators try to fool the opposite-domain discriminator.
-    adv_g = _lsgan_g_loss(disc_b(fake_b)) + _lsgan_g_loss(disc_a(fake_a))
-
-    # Cycle consistency (raw L1; weighted by lambda_cycle in the total).
-    cycle = F.l1_loss(rec_a, real_a) + F.l1_loss(rec_b, real_b)
-
-    # Identity (raw L1; weighted by lambda_identity). Requires in==out channels
-    # (the M4Raw 1-ch magnitude case), matching the container's id_A / id_B.
-    id_a = _call_gen(gen_ba, real_a, field_ba)
-    id_b, z_b = _call_gen_anat(gen_ab, real_b, field_ab, want_anat)
-    identity = F.l1_loss(id_a, real_a) + F.l1_loss(id_b, real_b)
-
-    # Discriminator loss on DETACHED fakes (no generator gradient path).
-    adv_d = _lsgan_d_loss(disc_a(real_a), disc_a(fake_a.detach())) + _lsgan_d_loss(
-        disc_b(real_b), disc_b(fake_b.detach())
-    )
-
-    g_total = lambda_adv * adv_g + lambda_cycle * cycle + lambda_identity * identity
-    out = {
-        "g_total_loss": g_total,
-        "adv_g": adv_g,
-        "adv_d": adv_d,
-        "cycle": cycle,
-        "identity": identity,
-    }
-    if source_fold is not None:
-        # Declared ``role: source`` image losses compare the translation with the input.
-        extra, components = source_fold(fake_b, real_a)
-        if extra is not None:
-            out["g_total_loss"] = g_total + extra
-            out.update(components)
-    if domain_fold is not None:
-        assert z_a is not None and z_b is not None  # set by _call_gen_anat when want_anat
-        term, components = domain_fold(z_a, z_b)
-        out["g_total_loss"] = out["g_total_loss"] + term
-        out.update(components)
-    return out
 
 
 def _domain_grl_enabled(config: Any) -> bool:
@@ -243,7 +182,7 @@ def _domain_grl_enabled(config: Any) -> bool:
     return bool(getattr(getattr(gan, "domain_grl", None), "enabled", False))
 
 
-class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
+class CycleGANTrainingStrategy(InlineObjectiveMixin, BaseTrainingStrategy, AdversarialMixin):
     """Unpaired two-generator CycleGAN for cross-field / cross-contrast translation.
 
     Resolves the primary ``cyclegan_generator`` / ``patch_gan`` from the training
@@ -366,7 +305,8 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
                     "losses.gan.domain_grl.enabled needs a generator with a bottleneck tap "
                     f"(cyclegan_generator); gen_ab is {type(inner_ab).__name__}."
                 )
-            self.domain_head = DomainAdversarialLoss(
+            self.domain_head = create_loss(
+                "domain_adversarial_grl",
                 latent_dim=inner_ab.latent_channels,
                 alpha=1.0,
                 loss_weight=static_loss_weight(self._weight_table, "lambda_domain"),
@@ -493,50 +433,93 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
     # ------------------------------------------------------------------ #
     # Loss computation (the required extension point)
     # ------------------------------------------------------------------ #
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        translations: _Translations | None = None,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute the CycleGAN losses for one unpaired batch."""
-        real_a, real_b = self._resolve_domains(input_batch, target_batch, kwargs)
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """Same-domain L1 terms only: there is deliberately no ``L1(fake_b, real_b)``."""
         lambda_cycle, lambda_identity = self._weights()
-        field_ab, field_ba = self._fields_from(kwargs.get("batch"))
-        if field_ab is None and field_ba is None:
-            field_ab, field_ba = self._step_fields
-        return compute_cyclegan_losses(
-            self.forward_of("gen_ab"),
-            self.forward_of("gen_ba"),
-            self.forward_of("disc_a"),
-            self.forward_of("disc_b"),
-            real_a,
-            real_b,
-            lambda_cycle=lambda_cycle,
-            lambda_adv=self._adv_weight(),
-            lambda_identity=lambda_identity,
-            source_fold=lambda pred, src: unpaired_source_terms(self, pred, src),
-            field_ab=field_ab,
-            field_ba=field_ba,
-            domain_fold=self._domain_term if self.domain_head is not None else None,
-            translations=translations,
+        own: tuple[LossTerm, ...] = (
+            Term("adv_g", self._adversarial, self._adv_weight()),
+            Term("adv_d", self._discriminator_score, None),
+            Term("cycle", self._cycle, lambda_cycle),
+            Term("identity", self._identity, lambda_identity),
+        )
+        if self.domain_head is None:
+            return own
+        part = shared_parts(
+            lambda ctx: self._domain_parts(
+                cast(torch.Tensor, _made(ctx).z_a), cast(torch.Tensor, _made(ctx).z_b)
+            )
+        )
+        return (
+            *own,
+            ValueTerm("loss_domain", part("loss_domain")),
+            Term("domain_acc", part("domain_acc"), None),
         )
 
-    def _domain_term(
-        self, z_a: torch.Tensor, z_b: torch.Tensor
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    def _adversarial(self, ctx: StepContext) -> torch.Tensor:
+        """Each generator against the opposite domain's discriminator."""
+        made = _made(ctx)
+        disc_a, disc_b = self.forward_of("disc_a"), self.forward_of("disc_b")
+        return _lsgan_g_loss(disc_b(made.fake_b)) + _lsgan_g_loss(disc_a(made.fake_a))
+
+    @torch.no_grad()
+    def _discriminator_score(self, ctx: StepContext) -> torch.Tensor:
+        """The discriminator loss, for the log: the D-closure trains on its own."""
+        made, real_a, real_b = _made(ctx), *_reals(ctx)
+        disc_a, disc_b = self.forward_of("disc_a"), self.forward_of("disc_b")
+        return _lsgan_d_loss(disc_a(real_a), disc_a(made.fake_a)) + _lsgan_d_loss(
+            disc_b(real_b), disc_b(made.fake_b)
+        )
+
+    @staticmethod
+    def _cycle(ctx: StepContext) -> torch.Tensor:
+        made, (real_a, real_b) = _made(ctx), _reals(ctx)
+        return shared_loss("l1")(made.rec_a, real_a) + shared_loss("l1")(made.rec_b, real_b)
+
+    @staticmethod
+    def _identity(ctx: StepContext) -> torch.Tensor:
+        """Needs in == out channels (the M4Raw 1-ch magnitude case)."""
+        made, (real_a, real_b) = _made(ctx), _reals(ctx)
+        return shared_loss("l1")(made.id_a, real_a) + shared_loss("l1")(made.id_b, real_b)
+
+    def _domain_parts(self, z_a: torch.Tensor, z_b: torch.Tensor) -> dict[str, torch.Tensor]:
         """Weighted GRL domain loss on Z_anat, labelled A = batch input (0), B = target (1)."""
-        assert self.domain_head is not None
-        head = self.forward_of("domain_head")
         z = torch.cat([z_a, z_b], dim=0)
         labels = torch.cat([z_a.new_zeros(z_a.shape[0], 1), z_a.new_ones(z_b.shape[0], 1)], dim=0)
-        out = head(z, labels)
-        return out["domain_loss"], {
-            "loss_domain": out["domain_loss"].detach(),
-            "domain_acc": out["domain_acc"],
-        }
+        out = self.forward_of("domain_head")(z, labels)
+        return {"loss_domain": out["domain_loss"], "domain_acc": out["domain_acc"]}
+
+    _step_computer = source_role_computer
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        real_a, real_b = self._resolve_domains(step.input_batch, step.target_batch, step.extras)
+        fields = self._fields_from(step.extras.get("batch"))
+        if all(field is None for field in fields):
+            fields = self._step_fields
+        return PreparedInputs(
+            real_a,
+            batch_context={
+                "target": real_a,
+                "real_b": real_b,
+                "fields": fields,
+                "translations": step.extras.get("translations"),
+            },
+        )
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """A->B->A, B->A->B and both identities; the pair graded is the A->B translation."""
+        gen_ab, gen_ba = self.forward_of("gen_ab"), self.forward_of("gen_ba")
+        real_a, context = prepared.model_input, prepared.batch_context
+        real_b, (field_ab, field_ba) = context["real_b"], context["fields"]
+        want_anat = self.domain_head is not None
+        fake_b, z_a, rec_a, fake_a = context["translations"] or _translations(
+            gen_ab, gen_ba, real_a, real_b, field_ab, field_ba, want_anat
+        )
+        rec_b = _call_gen(gen_ab, fake_a, field_ab)
+        id_a = _call_gen(gen_ba, real_a, field_ba)
+        id_b, z_b = _call_gen_anat(gen_ab, real_b, field_ab, want_anat)
+        made = _Made(fake_b, fake_a, rec_a, rec_b, id_a, id_b, z_a, z_b)
+        return Prediction(fake_b, intermediates=made)
+
 
     def _fields_from(self, batch: Any) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Return ``(field_strength_t, field_strength_source_t)`` stamped on a batch, or Nones."""
@@ -594,7 +577,13 @@ class CycleGANTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
             if shares_fake_across_steps(gen_ab, gen_ba):
                 with self._capture_model_output(module=self.gen_ab):
                     shared["translations"] = _translations(
-                        gen_ab, gen_ba, real_a, real_b, field_ab, field_ba, self.domain_head is not None
+                        gen_ab,
+                        gen_ba,
+                        real_a,
+                        real_b,
+                        field_ab,
+                        field_ba,
+                        self.domain_head is not None,
                     )
                 fake_b, _, _, fake_a = shared["translations"]
             else:

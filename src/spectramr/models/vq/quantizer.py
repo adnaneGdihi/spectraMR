@@ -46,14 +46,14 @@ class VQQuantizer(nn.Module):
         self.decay = decay
         self.epsilon = epsilon
 
-        # Initialize codebook
-        self.register_buffer("embeddings", torch.randn(num_embeddings, embedding_dim))
-        self.register_buffer("ema_count", torch.zeros(num_embeddings))
+        limit = 1 / num_embeddings
+        self.register_buffer(
+            "embeddings", torch.empty(num_embeddings, embedding_dim).uniform_(-limit, limit)
+        )
+        # Every update sets embeddings = ema_weight / ema_count, so the averages must start
+        # at the codebook itself or the first step throws every unused code out of reach.
+        self.register_buffer("ema_count", torch.ones(num_embeddings))
         self.register_buffer("ema_weight", self.embeddings.clone())
-
-        # Initialize with uniform distribution
-        limit = 1 / self.num_embeddings
-        self.embeddings.data.uniform_(-limit, limit)
 
     def forward(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Forward pass through quantizer.

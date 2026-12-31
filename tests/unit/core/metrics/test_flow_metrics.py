@@ -120,6 +120,23 @@ def test_net_flow_error_is_in_millilitres_per_second() -> None:
     assert got == pytest.approx(expected, rel=1e-5)
 
 
+def test_the_plane_of_each_heart_phase_weighs_its_own_velocity() -> None:
+    """A lumen that doubles while the speed halves carries the same flow in both phases."""
+    v = torch.zeros(1, 3, 2, *SHAPE)
+    v[:, 0, 0], v[:, 0, 1] = 1.0, 0.5
+    plane = _plane(3)
+    planes = torch.stack([plane, 2 * plane], 1)  # [n_dir, T, *spatial]
+    area = plane[0].sum().item()
+    ctx = _ctx(inlet_mask=planes, outlet_mask=planes, flow_masks_move=True)
+    assert ConsistencyOfMass()(v, context=ctx).item() == pytest.approx(0.0, abs=1e-4)
+    assert NetFlowError()(2 * v, v, context=ctx).item() == pytest.approx(area, rel=1e-5)
+    still = _ctx(inlet_mask=torch.stack([plane, plane], 1), flow_masks_move=True)
+    one = NetFlowError()(2 * v, v, context=_ctx(inlet_mask=plane)).item()
+    assert NetFlowError()(2 * v, v, context=still).item() == pytest.approx(one, rel=1e-6)
+    with pytest.raises(ValueError, match="moving walls"):
+        NetFlowError()(v, v, context=_ctx(inlet_mask=plane[:, None], flow_masks_move=True))
+
+
 def test_vnr_is_speed_over_static_noise() -> None:
     torch.manual_seed(0)
     sigma = 0.05
@@ -148,3 +165,11 @@ def test_the_validation_computer_routes_the_context() -> None:
     out = computer.compute(v, v, context=ctx)
     for name in names:
         assert out[name] == pytest.approx(0.0, abs=1e-4), name
+
+
+def test_the_divergence_of_a_single_slice_is_not_applicable() -> None:
+    v = _poiseuille()[:, :, :, :1]
+    ctx = _ctx(foreground_mask=_lumen()[:1].float())
+    with pytest.raises(MetricNotApplicableError) as refused:
+        Divergence()(v, context=ctx)
+    assert refused.value.reason is NotApplicableReason.DEGENERATE_VELOCITY_FIELD

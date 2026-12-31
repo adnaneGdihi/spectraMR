@@ -11,8 +11,16 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 from spectramr.core.metrics.diagnostic_columns import D_ACC_COLUMN, GP_NORM_COLUMN
+from spectramr.infrastructure.reporting.legend import sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
-from spectramr.infrastructure.reporting.style import save_figure, use_default_style
+from spectramr.infrastructure.reporting.palette import REFERENCE, SECOND, SERIES
+from spectramr.infrastructure.reporting.style import (
+    column_width,
+    panel_label,
+    panel_letter,
+    save_figure,
+    use_default_style,
+)
 
 
 def make(
@@ -37,20 +45,19 @@ def make(
         return None
 
     use_default_style()
-    fig, axes = plt.subplots(1, 2, figsize=(5.0, 2.2))
+    fig, axes = plt.subplots(1, 2, figsize=(column_width("onehalf"), 2.0))
     # Left: D acc
     ax_acc = axes[0]
     plotted_acc = False
     if D_ACC_COLUMN in avail:
         d = df[df["metric"] == D_ACC_COLUMN].groupby("step")["value"].mean()
-        ax_acc.plot(d.index, d.values, color="#0072B2", label=avail[D_ACC_COLUMN])
+        ax_acc.plot(d.index, d.values, color=SERIES)
         plotted_acc = True
     if plotted_acc:
-        ax_acc.axhline(0.5, color="#888", linestyle="--", linewidth=0.6)
-        ax_acc.set_xlabel("step")
+        ax_acc.axhline(0.5, color=REFERENCE, linestyle="--", linewidth=0.6)
+        ax_acc.set_xlabel("training step")
         ax_acc.set_ylabel("discriminator accuracy")
-        ax_acc.set_title("(a) D-acc → 0.5 at equilibrium", fontsize=8)
-        ax_acc.legend(frameon=False, fontsize=6)
+        ax_acc.set_title("Discriminator accuracy (line: equilibrium)")
     else:
         ax_acc.set_axis_off()
 
@@ -61,21 +68,24 @@ def make(
         d = df[df["metric"] == "d_loss"].groupby("step")["value"].mean()
         common = g.index.intersection(d.index)
         ratio = (g.loc[common] / d.loc[common].replace(0, float("nan"))).dropna()
-        ax_lr.plot(ratio.index, ratio.values, color="#D55E00")
-        ax_lr.axhline(1.0, color="#888", linestyle="--", linewidth=0.6)
-        ax_lr.set_xlabel("step")
+        ax_lr.plot(ratio.index, ratio.values, color=SECOND)
+        ax_lr.axhline(1.0, color=REFERENCE, linestyle="--", linewidth=0.6)
+        ax_lr.set_xlabel("training step")
         ax_lr.set_ylabel("G/D loss ratio")
-        ax_lr.set_title("(b) loss ratio", fontsize=8)
+        ax_lr.set_title("Generator to discriminator loss")
     elif GP_NORM_COLUMN in avail:
         g = df[df["metric"] == GP_NORM_COLUMN].groupby("step")["value"].mean()
-        ax_lr.plot(g.index, g.values, color="#009E73")
-        ax_lr.axhline(1.0, color="#888", linestyle="--", linewidth=0.6)
-        ax_lr.set_xlabel("step")
+        ax_lr.plot(g.index, g.values, color=SERIES)
+        ax_lr.axhline(1.0, color=REFERENCE, linestyle="--", linewidth=0.6)
+        ax_lr.set_xlabel("training step")
         ax_lr.set_ylabel("‖∇D‖")
-        ax_lr.set_title("(b) gradient-penalty norm", fontsize=8)
+        ax_lr.set_title("Gradient-penalty norm")
     else:
         ax_lr.set_axis_off()
 
+    for i, ax in enumerate(a for a in axes if a.axison):
+        panel_label(ax, panel_letter(i))
+        sparse_ticks(ax)
     fig.tight_layout()
     if metadata is not None:
         stamp_figure(fig, metadata)

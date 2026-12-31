@@ -25,15 +25,19 @@ _DEVICE_VERBS = [
     "train",
     "sanity_check",
     "ablation",
+    "fit-scanner",
     "infer",
     "experiment",
     "predict",
     "benchmark",
     "bench",
     "audit",
+    "analyse",
     # `profile` forwards --device verbatim to the verb it profiles, so its
     # absence must stay representable exactly as for the target verb.
     "profile",
+    "stress-test",
+    "serve",
 ]
 
 # Verbs that deliberately pin a device. Listed, not skipped, so a new hardcoded

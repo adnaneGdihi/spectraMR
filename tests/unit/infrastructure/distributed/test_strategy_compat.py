@@ -227,7 +227,6 @@ class TestRealStrategies:
 OWNED_PARAM_STRATEGIES = [
     ("scas_strategy", "SCASStrategy"),
     ("mri_slam_strategy", "MRISLAMStrategy"),
-    ("pipeline_strategy", "MultiTrainingStrategy"),
     ("tto_strategy", "ConcreteTTOStrategy"),
 ]
 
@@ -352,3 +351,40 @@ class TestPipelineDeclaration:
             ReconstructionTrainingStrategy, "ddp", pipeline=2
         ).refused
         assert evaluate_parallel_compat(GANTrainingStrategy, "ddp", pipeline=2).refused
+
+
+TWIN_ARMS = ("universal", "universal_minimal", "universal_draws", "universal_m4raw", "agent_universal", "agent_ppo")
+
+
+@pytest.mark.parametrize("arm", TWIN_ARMS)
+@pytest.mark.parametrize(
+    "backend",
+    [
+        {"strategy": "ddp"},
+        {"strategy": "fsdp", "fsdp": {"enabled": True, "auto_wrap_policy": "declared_blocks"}},
+        {"strategy": "deepspeed", "deepspeed": {"enabled": True, "zero_stage": 3}},
+    ],
+    ids=lambda b: b["strategy"],
+)
+def test_the_twin_arms_may_be_run_on_several_gpus(arm, backend) -> None:
+    from pathlib import Path
+
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.training.strategies.multi_param_mapping_strategy import (
+        OneShotMultiParameterStrategy,
+    )
+
+    folder = Path(__file__).parents[4] / "experiments/inprogress/scanner_twin"
+    settings = TrainingSettings.from_yaml(str(folder / f"scanner_twin_{arm}.yaml"))
+    raw = settings.model_dump(exclude_unset=True) | {"parallel": backend}
+    if backend["strategy"] != "ddp":  # their forward is collective
+        raw.setdefault("validation", {}).setdefault("loader", {})["shard_across_ranks"] = False
+    config = TrainingSettings.model_validate(raw)
+    assert config.training.strategy_class.endswith("OneShotMultiParameterStrategy")
+    verdict = check_strategy_for_parallel(config, OneShotMultiParameterStrategy)
+    assert not verdict.refused, verdict.message
+    weighted = config.training.multi_parameter.model_copy(update={"uncertainty_weighting": True})
+    training = config.training.model_copy(update={"multi_parameter": weighted})
+    config = config.model_copy(update={"training": training})
+    refused = check_strategy_for_parallel(config, OneShotMultiParameterStrategy).refused
+    assert refused is (backend["strategy"] != "ddp")

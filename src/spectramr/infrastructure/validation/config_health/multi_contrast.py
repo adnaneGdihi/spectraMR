@@ -15,27 +15,15 @@ def _contrast_aware_critics(registry: dict[str, Any]) -> tuple[list[str], int]:
     denominator rather than a constant (non-negotiable 18), and reading the
     declared role imports nothing, so the absence it guarded cannot occur.
 
-    This exists because the sentence it feeds used to be hard-coded as
-    "0 of 21". No registry has ever held 21: when that constant was written
-    ``MODEL_REGISTRY`` carried 14 discriminator *names* (``patch_gan`` and
-    ``patchgan_discriminator`` being two names for one class) and
-    ``ModelFactory``'s separate registry carried 13. So it was already wrong,
-    and it could not self-correct: the day a critic declares the flag, the
-    check stops firing on that arm, and the now-false sentence stays on every
-    *other* arm with nobody reading it.
-
-    That day has since arrived -- ``sense_bridge_patchgan_conditioned`` declares
-    the flag (#1931 half 2), moving the census off zero -- which is the whole
-    argument for recomputing rather than quoting. No number is repeated in this
-    docstring for the same reason; run the function.
+    The sentence it feeds quotes a count that moves whenever a critic declares the flag
+    (#1931), so the count is recomputed, never written down.
 
     A name counts as a critic if it was **registered** as one -- ``role=
     "discriminator"`` on ``register_model``. That replaces an
     ``IDiscriminator``-subclass-or-module-path union (#1916/#1932): the union
     was a second resolver for "is this a critic", guessing from two unrelated
-    properties what registration can simply state, and this function then
-    disagreed with ``ModelRegistry``'s own bucketing about the denominator it
-    publishes. Measured at the swap: the union answered **15**, the declared
+    properties what registration can simply state, and the
+    two disagreed about the denominator published here. Measured at the swap: the union answered **15**, the declared
     role answers **21**, and the union is a strict subset (0 names the role
     misses), so this also satisfies the criterion the union was chosen for --
     "none of them" asserted over the *widest* candidate set, not the narrowest.
@@ -93,14 +81,8 @@ class MultiContrastHealthChecks:
         ``config.model.model_type`` only, and no check in this ladder
         validates ``discriminator_component.name``. Deferring would defer to
         nobody, and passing would infer support from absence (non-negotiable
-        18: absent is a state to report, never a state to infer). Measured
-        2026-09-07: ``MODEL_REGISTRY`` (which owns the capability flags) and
-        ``ModelFactory``'s ``ModelRegistry`` (which owns buildability) have
-        divergent membership in both directions, so absence here is genuinely
-        "unknown", not "unsupported" (#1932). 4 corpus arms name a critic absent
-        from ``MODEL_REGISTRY`` yet buildable (``patch_gan_discriminator`` x3,
-        ``patchgan`` x1); all 4 have ``multi_contrast`` off, so this branch
-        costs 0 arms today.
+        18: absent is a state to report, never a state to infer).
+        ``MODEL_REGISTRY`` owns both the capability flags and what can be built (#1932).
 
         Both consumers are reported in **one** result. A chain of early
         returns would surface the generator only, and the user would fix it,
@@ -197,9 +179,8 @@ class MultiContrastHealthChecks:
             )
             yaml_keys.append("model.discriminator_component.name")
             hints.append(
-                f"For the critic: {disc_name!r} is not in MODEL_REGISTRY (it may still "
-                f"build -- ModelFactory keeps a separate registry -- but no capability "
-                f"flags are recorded for it, and no audit check validates this key -- #1932). "
+                f"For the critic: {disc_name!r} is not in MODEL_REGISTRY, so it cannot "
+                f"be built, and no other audit check validates this key (#1932). "
                 f"Register it with @register_model(..., supports_contrast_conditioning=...) "
                 f"so the declaration is auditable, or set "
                 f"data.multi_contrast.enabled=False."

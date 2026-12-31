@@ -11,9 +11,11 @@ from torch import nn
 from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.heteroscedastic_ulf_strategy import (
     HeteroscedasticULFStrategy,
-    compute_heteroscedastic_ulf_losses,
 )
-from tests.utils.weight_table_stub import weight_table
+from tests.unit.infrastructure.training.strategies._inline_step import (
+    inline_step,
+    inline_strategy,
+)
 
 
 class _TwoChannelNet(nn.Module):
@@ -35,16 +37,37 @@ def _batch() -> dict:
     }
 
 
+#: What setup binds from the schema defaults of ``training.heteroscedastic_ulf``.
+_KNOBS = {
+    "_het_lambda": 0.1,
+    "_het_lambda_mean": 0.0,
+    "_het_logvar_min": -10.0,
+    "_het_logvar_max": 2.0,
+    "_het_sigma_floor": 0.05,
+    "_het_max_sigma": 0.2,
+    "_het_source_field": None,
+}
+
+
+def _losses(net, batch: dict, **knobs: float) -> dict:
+    """``knobs`` are the ``training.heteroscedastic_ulf`` values setup would bind."""
+    attrs = {"_het_lambda" if k == "lambda_var_prior" else f"_het_{k}": v for k, v in knobs.items()}
+    strategy = inline_strategy(
+        HeteroscedasticULFStrategy, net, {"heteroscedastic_ulf": 1.0}, **{**_KNOBS, **attrs}
+    )
+    return inline_step(strategy, batch)
+
+
 def test_compute_losses_keys_and_finite() -> None:
-    out = compute_heteroscedastic_ulf_losses(_TwoChannelNet(), _batch())
-    assert {"loss_total", "loss_nll", "loss_var_prior"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _losses(_TwoChannelNet(), _batch())
+    assert {"g_total_loss", "loss_nll", "loss_var_prior"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_requires_two_channel_output() -> None:
     one_ch = nn.Conv2d(1, 1, 3, padding=1)
     with pytest.raises(ValueError):
-        compute_heteroscedastic_ulf_losses(one_ch, _batch())
+        _losses(one_ch, _batch())
 
 
 def test_nll_reduces_under_training() -> None:
@@ -56,8 +79,8 @@ def test_nll_reduces_under_training() -> None:
     out = None
     for _ in range(60):
         opt.zero_grad(set_to_none=True)
-        out = compute_heteroscedastic_ulf_losses(net, batch, lambda_var_prior=0.0)
-        out["loss_total"].backward()
+        out = _losses(net, batch, lambda_var_prior=0.0)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
             first = float(out["loss_nll"].detach())
@@ -165,7 +188,7 @@ def test_var_prior_not_degenerate_at_ulf() -> None:
     # NLL on [0,1] data at 0.1T (was ~1e7x larger, gradient-starving the mean).
     net = _TwoChannelNet()
     batch = _batch()  # field_strength 0.1T
-    out = compute_heteroscedastic_ulf_losses(net, batch, lambda_var_prior=0.1, max_sigma=0.2)
+    out = _losses(net, batch, lambda_var_prior=0.1, max_sigma=0.2)
     nll = float(out["loss_nll"].detach())
     vp = float(out["loss_var_prior"].detach())
     assert vp < 100.0 * max(nll, 1e-3)  # not orders of magnitude larger
@@ -177,20 +200,18 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     # batch=<TrainingBatch>, which is NOT a dict. The original `isinstance(batch, dict)`
     # guard rejected it and crashed every MICCAI arm at step 0; the dict-only helper tests
     # never exercised this path. The guard must accept any mapping exposing .get.
-    import types
 
     from spectramr.data.batch_types import BatchAdapter
 
     tb = BatchAdapter.from_dict(_batch())
-    strat = object.__new__(HeteroscedasticULFStrategy)
-    strat.loop_state = LoopState()
-    strat._loss_weight_table = weight_table({"heteroscedastic_ulf": 1.0})
-    strat.env = types.SimpleNamespace(generator=_TwoChannelNet())
+    strat = inline_strategy(
+        HeteroscedasticULFStrategy, _TwoChannelNet(), {"heteroscedastic_ulf": 1.0}, **_KNOBS
+    )
 
     out = strat._compute_losses_impl(
         input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
     )
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_predicts_distribution_params_flag_set() -> None:
@@ -252,7 +273,7 @@ def test_missing_source_field_raises_not_floor() -> None:
         _hoult_sigma_per_sample(None, sigma_floor=0.05, max_sigma=0.2)
     batch = {"input": torch.rand(2, 1, 16, 16), "target": torch.rand(2, 1, 16, 16)}
     with pytest.raises(ValueError, match="source field"):
-        compute_heteroscedastic_ulf_losses(_TwoChannelNet(), batch)
+        _losses(_TwoChannelNet(), batch)
 
 
 def test_declared_source_field_anchor_is_built_on_the_requested_device() -> None:
@@ -270,7 +291,7 @@ def test_declared_source_field_anchor_is_built_on_the_requested_device() -> None
 def test_paired_route_losses_run_on_cuda_without_device_mix() -> None:
     net = _TwoChannelNet().cuda()
     batch = {"input": torch.rand(2, 1, 16, 16).cuda(), "target": torch.rand(2, 1, 16, 16).cuda()}
-    losses = compute_heteroscedastic_ulf_losses(
+    losses = _losses(
         net, batch, lambda_var_prior=0.1, source_field=0.064
     )
     assert all(torch.isfinite(v).all() for v in losses.values() if torch.is_tensor(v))

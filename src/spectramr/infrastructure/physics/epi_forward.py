@@ -36,7 +36,7 @@ GAMMA_HZ_PER_T = 4.2576e7  # 1H gyromagnetic ratio (Hz/T)
 
 
 def b0_to_displacement(
-    delta_b0: torch.Tensor, *, t_esp: float, phase_encode_axis: int = -2
+    delta_b0: torch.Tensor, *, t_esp: float | torch.Tensor, phase_encode_axis: int = -2
 ) -> torch.Tensor:
     """Convert a B0 inhomogeneity map (Hz) to a displacement field (pixels).
 
@@ -51,7 +51,8 @@ def b0_to_displacement(
 
     Args:
         delta_b0: ``[B, 1, H, W]`` field map in Hz.
-        t_esp: Effective echo spacing in seconds.
+        t_esp: Effective echo spacing in seconds, a number or ``[B, 1, 1, 1]``; negative where
+            k-space is read in the other phase-encode direction.
         phase_encode_axis: -2 (H) by default; -1 (W) for transverse PE.
 
     Returns:
@@ -66,7 +67,7 @@ def apply_epi_distortion(
     image: torch.Tensor,
     delta_b0: torch.Tensor,
     *,
-    t_esp: float = 0.5e-3,
+    t_esp: float | torch.Tensor = 0.5e-3,
     phase_encode_axis: int = -2,
 ) -> torch.Tensor:
     """Simulate the EPI image of ``image`` under the field ``delta_b0``.
@@ -105,7 +106,7 @@ def apply_epi_distortion(
 
 
 def beltrami_from_b0(
-    delta_b0: torch.Tensor, *, t_esp: float = 0.5e-3, phase_encode_axis: int = -2
+    delta_b0: torch.Tensor, *, t_esp: float | torch.Tensor = 0.5e-3, phase_encode_axis: int = -2
 ) -> torch.Tensor:
     r"""Closed-form real Beltrami coefficient of the EPI distortion.
 

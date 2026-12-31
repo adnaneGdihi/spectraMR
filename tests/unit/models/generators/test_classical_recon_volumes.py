@@ -6,10 +6,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from spectramr_io.solvers import solver_meta
 
 from spectramr.models.generators.classical_recon_outputs import refuse_undeliverable
 from spectramr.models.generators.classical_recon_volumes import (
     geometry_parameters,
+    mask_bounds_score,
     phase_scale,
     scored_map_record,
     solve_volume,
@@ -138,3 +140,15 @@ def test_a_method_in_the_fields_own_unit_needs_no_phase_scale() -> None:
     assert (
         phase_scale({"name": "qsm_l2", "outputs": [("chi", "float32", "as_input")]}, None) is None
     )
+
+
+def test_only_a_mask_the_answer_ends_at_bounds_the_score() -> None:
+    bounded = {n: mask_bounds_score(solver_meta(n)) for n in ("pdf", "pc_background", "cg_sense")}
+    assert bounded == {"pdf": True, "pc_background": False, "cg_sense": False}
+
+
+def test_a_phase_that_a_voxelwise_fit_reports_needs_no_scale() -> None:
+    meta = {"name": "x", "family": "pixelwise_fit", "outputs": [("phase0", "float32", "rad")]}
+    assert phase_scale(meta, None) is None
+    with pytest.raises(ValueError, match="does not read phase_rad_per_ppm"):
+        phase_scale(meta, 4.0)

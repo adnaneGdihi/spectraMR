@@ -9,8 +9,6 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from spectramr.core.step0_probe import report_weighted_terms
-
 #: Loss-dict key of the weighted locality term; the CSV header must name it too.
 TALL_LOCALITY_LOSS_KEY = "loss_locality"
 
@@ -58,25 +56,8 @@ def tall_locality_term(generator: nn.Module, weight: float) -> torch.Tensor | No
     return weight * locality_fn()
 
 
-def add_tall_locality(
-    total_loss: torch.Tensor,
-    losses: dict[str, torch.Tensor],
-    locality: torch.Tensor | None,
-) -> torch.Tensor:
-    """Fold the locality term into ``total_loss`` and record it under its key.
-
-    Returns ``total_loss`` unchanged when there is no term (weight 0).
-    """
-    if locality is None:
-        return total_loss
-    losses[TALL_LOCALITY_LOSS_KEY] = locality
-    report_weighted_terms({TALL_LOCALITY_LOSS_KEY: (locality, 1.0)})  # already weighted
-    return total_loss + locality
-
-
 __all__ = [
     "TALL_LOCALITY_LOSS_KEY",
-    "add_tall_locality",
     "arm_tall_locality",
     "tall_locality_term",
 ]

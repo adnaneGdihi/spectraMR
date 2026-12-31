@@ -359,11 +359,12 @@ def declares_parameter_free_arm(config_path: str | Path) -> bool:
     model_type = model.get("model_type") if isinstance(model, dict) else None
     if not model_type:
         return False
+    from spectramr.core.parameter_free import class_is_parameter_free
     from spectramr.models.init_registry import populate_model_registry
     from spectramr.models.registry import get_model_class
 
     populate_model_registry()
-    return getattr(get_model_class(str(model_type)), "parameter_free", False) is True
+    return class_is_parameter_free(get_model_class(str(model_type)))
 
 
 def _strategy_builds_no_optimizer_arm(cfg: dict) -> bool:

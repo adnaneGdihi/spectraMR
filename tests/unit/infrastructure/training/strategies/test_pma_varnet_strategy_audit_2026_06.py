@@ -56,7 +56,7 @@ def test_validation_step_does_not_reseed_global_rng() -> None:
         captured["unpacked"] = batch
         return sentinel_input, sentinel_target
 
-    def fake_compute(input_batch, target_batch, epoch):  # noqa: ANN001
+    def fake_compute(input_batch, target_batch, epoch, batch):
         captured["compute_args"] = (input_batch, target_batch, epoch)
         fake_self._last_prediction = torch.ones(1, 1, 8, 8)
         fake_self._last_target = torch.ones(1, 1, 8, 8)
@@ -64,7 +64,7 @@ def test_validation_step_does_not_reseed_global_rng() -> None:
 
     fake_self = object.__new__(ConcretePMAVarNetStrategy)
     fake_self._unpack_batch = fake_unpack
-    fake_self._compute_losses_impl = fake_compute
+    fake_self._compute_losses_impl = fake_compute  # ty: ignore[invalid-assignment]
     fake_self.env = SimpleNamespace(generator=None)
     fake_self.device = torch.device("cpu")
     fake_self.config = SimpleNamespace(
@@ -124,7 +124,7 @@ def test_simulator_unpack_order_and_marker_mask_source() -> None:
     as the mask. Lock in the corrected unpack at source level so a future edit
     cannot silently re-introduce the swap.
     """
-    src = inspect.getsource(ConcretePMAVarNetStrategy._compute_losses_impl)
+    src = inspect.getsource(ConcretePMAVarNetStrategy._step_inputs)
 
     # The corrected unpack: second slot is marker_prior, third is discarded.
     assert "corrupted_complex, _marker_prior, _joint_clean = self.simulator(" in src, (
@@ -207,8 +207,8 @@ def test_marker_term_is_live_and_agrees_with_the_target() -> None:
     """#2381: with the target as the prior, the marker term is zero only at the target."""
     from spectramr.models.losses.m4_losses import PMAGlobalLoss
 
-    src = inspect.getsource(ConcretePMAVarNetStrategy._compute_losses_impl)
-    assert "marker_prior=joint_clean" in src
+    src = inspect.getsource(ConcretePMAVarNetStrategy._own_terms)
+    assert "marker_prior=ctx.target" in src
 
     torch.manual_seed(2)
     target = torch.randn(1, 3, 8, 8, dtype=torch.complex64)

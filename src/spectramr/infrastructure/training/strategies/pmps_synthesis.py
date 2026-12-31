@@ -21,7 +21,6 @@ from torch import nn
 from spectramr.config.schemas.training.pmps import AcquisitionParam, ProtocolSamplingConfig
 from spectramr.config.schemas.training.pmps_blocks import PairedSynthesisConfig
 from spectramr.data.pmps_shard_writer import write_manifest, write_pair
-from spectramr.infrastructure.checkpointing.restore import weights
 from spectramr.infrastructure.training.schedulers.diffusion_scheduler import DiffusionScheduler
 
 logger = logging.getLogger(__name__)
@@ -30,7 +29,6 @@ __all__ = [
     "MAX_RENDERS_PER_PAIR",
     "ULF_B0_CEILING_T",
     "SynthesisGeometry",
-    "load_frozen",
     "protocol_pairs",
     "require_paired_synthesis_config",
     "run_paired_synthesis",
@@ -90,16 +88,6 @@ def protocol_pairs(cfg: ProtocolSamplingConfig) -> list[tuple[str, dict, str, di
             f"above {ULF_B0_CEILING_T} T; got {len(ulf)} ULF and {len(hf)} HF"
         )
     return [(u.name, _protocol(u), h.name, _protocol(h)) for u, h in itertools.product(ulf, hf)]
-
-
-def load_frozen(module: nn.Module, checkpoint: Path, part: str, device: torch.device) -> str:
-    """Load ``part`` of ``checkpoint`` (a file, or a run directory's best) exactly; freeze."""
-    ref: Any = {"run_dir": checkpoint, "select": "best"} if checkpoint.is_dir() else checkpoint
-    report = weights(ref, part, module, policy="exact")
-    module.to(device).eval()
-    for param in module.parameters():
-        param.requires_grad_(False)
-    return str(report.source)
 
 
 @torch.no_grad()

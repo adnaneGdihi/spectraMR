@@ -12,12 +12,11 @@ from spectramr.infrastructure.training.strategies.ulf_lowpass_operator import Ul
 from spectramr.infrastructure.training.strategies.ulf_map_strategy import ulf_degrade
 from spectramr.infrastructure.training.strategies.ulf_redegrad_tta_strategy import (
     UlfReDegradationTTAStrategy,
-    compute_redegrad_tta_train_loss,
     redegrad_tta_render,
 )
 from spectramr.models.generators.field_conditioned_inr import FieldConditionedINR
+from tests.unit.infrastructure.training.strategies._inline_step import inline_step, inline_strategy
 from tests.utils.config_block_stub import block_stub
-from tests.utils.weight_table_stub import weight_table
 
 
 def _net() -> FieldConditionedINR:
@@ -33,10 +32,16 @@ def _batch() -> dict:
     }
 
 
+def _step(model, batch: dict, **attrs) -> dict:
+    """One production step at l1 weight 1.0."""
+    strat = inline_strategy(UlfReDegradationTTAStrategy, model, {"l1": 1.0}, **attrs)
+    return inline_step(strat, batch)
+
+
 def test_train_loss_keys_and_finite() -> None:
-    out = compute_redegrad_tta_train_loss(_net(), _batch())
-    assert {"loss_total", "loss_l1"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _step(_net(), _batch())
+    assert {"g_total_loss", "loss_l1"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_builder_image_losses_folded_via_seam() -> None:
@@ -45,18 +50,16 @@ def test_builder_image_losses_folded_via_seam() -> None:
     from spectramr.models.losses.charbonnier_loss import CharbonnierLoss
     from spectramr.models.losses.hfen_loss import HFENLoss
 
-    strat = object.__new__(UlfReDegradationTTAStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(
-        generator=_net(), losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()})
-    strat.config = types.SimpleNamespace(losses=types.SimpleNamespace(
-        image_losses=[{"name": "l1", "weight": 1.0}, {"name": "hfen", "weight": 0.2}],
-        kspace_losses=[], complex_losses=[]))
-    strat._tta_lambda_l1 = 1.0
+    strat = inline_strategy(
+        UlfReDegradationTTAStrategy,
+        _net(),
+        {"l1": 1.0, "hfen": 0.2},
+        losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()},
+    )
 
     out = strat._compute_losses_impl(input_batch=_batch(), target_batch=None, epoch=0)
     assert "loss_builder_aux" in out and "loss_hfen" in out
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
     assert "prediction" not in out and "target_image" not in out
 
 
@@ -92,7 +95,7 @@ def test_rollback_never_increases_residual_at_production_point() -> None:
     batch = _batch()
     for _ in range(40):  # near-converge the supervised prior
         opt.zero_grad(set_to_none=True)
-        compute_redegrad_tta_train_loss(m, batch)["loss_total"].backward()
+        _step(m, batch)["g_total_loss"].backward()
         opt.step()
     m.eval()
     src, b_t = batch["input"][:1], batch["field_strength_target"][:1]
@@ -236,20 +239,15 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     # batch=<TrainingBatch>, which is NOT a dict. The original `isinstance(batch, dict)`
     # guard rejected it and crashed every MICCAI arm at step 0; the dict-only helper tests
     # never exercised this path. The guard must accept any mapping exposing .get.
-    import types
-
     from spectramr.data.batch_types import BatchAdapter
 
     tb = BatchAdapter.from_dict(_batch())
-    strat = object.__new__(UlfReDegradationTTAStrategy)
-    strat.loop_state = LoopState()
-    strat._loss_weight_table = weight_table({"l1": 1.0})
-    strat.env = types.SimpleNamespace(generator=_net())
+    strat = inline_strategy(UlfReDegradationTTAStrategy, _net(), {"l1": 1.0})
 
     out = strat._compute_losses_impl(
         input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
     )
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
 
 
 # --- Multi-contrast: contrast_id threaded to the ULF->HF translator (train + render) ---
@@ -257,7 +255,6 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
 
 def test_contrast_id_threaded_train_and_render() -> None:
     from spectramr.infrastructure.training.strategies.ulf_redegrad_tta_strategy import (
-        compute_redegrad_tta_train_loss,
         redegrad_tta_render,
     )
 
@@ -274,7 +271,7 @@ def test_contrast_id_threaded_train_and_render() -> None:
         "field_strength_target": torch.tensor([7.0, 7.0]),
         "contrast_id": cid,
     }
-    compute_redegrad_tta_train_loss(spy, batch)
+    _step(spy, batch)
     assert seen["cid"] is cid
     seen.clear()
     # adaptation_steps=0 -> plain feed-forward render (still threads contrast)

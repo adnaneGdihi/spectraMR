@@ -22,11 +22,22 @@ _INLINE_TERMS = frozenset({"l1", "l2"})
 logger = logging.getLogger(__name__)
 
 
+def _masked_mean(error: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    """Mean of ``error`` over the masked pixels (1 = masked); over every pixel without a mask."""
+    if mask is None:
+        return error.mean()
+    weight = mask.to(error.dtype).expand_as(error)
+    return (error * weight).sum() / weight.sum().clamp_min(1.0)
+
+
 class UnifiedMAELossComputer(BaseLossComputer):
     """Unified loss computer for MAE (Masked Autoencoder) pretraining.
 
     Implements the MAE reconstruction loss with optional L1 and MSE components.
     Follows SSOT pattern with centralized loss weighting.
+
+    With a ``mask`` every term scores the masked patches only, as in the paper; without one
+    (k-space masking, or a network that is fed the masked image) every pixel counts.
 
     Paper: He et al. "Masked Autoencoders Are Scalable Vision Learners"
     https://arxiv.org/abs/2111.06377
@@ -48,9 +59,9 @@ class UnifiedMAELossComputer(BaseLossComputer):
         - Reconstruction loss (MSE or L1)
         - Optional perceptual loss
         """
-        # MSE loss is the primary loss for MAE
-        self.mse_loss = torch.nn.MSELoss(reduction="mean")
-        self.l1_loss = torch.nn.L1Loss(reduction="mean")
+        # Element-wise: ``_masked_mean`` reduces them over the masked patches.
+        self.mse_loss = torch.nn.MSELoss(reduction="none")
+        self.l1_loss = torch.nn.L1Loss(reduction="none")
 
     def compute(
         self,
@@ -58,16 +69,18 @@ class UnifiedMAELossComputer(BaseLossComputer):
         target: torch.Tensor,
         epoch: int = 0,
         iteration: int = 0,
+        mask: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> LossOutput:
         """Standard compute method required by BaseLossComputer."""
-        return self.compute_forward_loss(pred, target, iteration=iteration, **kwargs)
+        return self.compute_forward_loss(pred, target, iteration=iteration, mask=mask, **kwargs)
 
     def compute_forward_loss(
         self,
         pred: torch.Tensor,
         target: torch.Tensor,
         iteration: int = 0,
+        mask: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> LossOutput:
         """Compute MAE reconstruction loss (forward pass only, no backward).
@@ -75,7 +88,9 @@ class UnifiedMAELossComputer(BaseLossComputer):
         Args:
             pred: Reconstructed image tensor [B, C, H, W]
             target: Target image tensor [B, C, H, W]
-            **kwargs: Additional optional arguments (mask, etc.)
+            iteration: Current iteration, for scheduled loss weights
+            mask: Masked pixels, 1 = masked and scored, broadcastable to ``pred``
+            **kwargs: ``losses_dict``, the terms LossBuilder built
 
         Returns:
             LossOutput with total loss and component dict.
@@ -98,8 +113,8 @@ class UnifiedMAELossComputer(BaseLossComputer):
             table, "l1", scheduled=scheduled, iteration=iteration, declared_only=True
         )
 
-        mse_loss = self.mse_loss(pred, target)
-        l1_loss = self.l1_loss(pred, target)
+        mse_loss = _masked_mean(self.mse_loss(pred, target), mask)
+        l1_loss = _masked_mean(self.l1_loss(pred, target), mask)
 
         weighted_mse = mse_loss * mse_weight
         weighted_l1 = l1_loss * l1_weight
@@ -109,8 +124,10 @@ class UnifiedMAELossComputer(BaseLossComputer):
         if l1_weight > 0:
             components["l1_loss"] = weighted_l1
 
+        # A built term takes images, so its visible patches are the target's: no error, no gradient.
+        scored = pred if mask is None else torch.where(mask.bool(), pred, target)
         for name, loss_fn in self._builder_terms(kwargs.get("losses_dict")):
-            value = loss_fn(pred, target)
+            value = loss_fn(scored, target)
             if not isinstance(value, torch.Tensor):
                 raise ConfigurationError(
                     f"UnifiedMAELossComputer: loss {name!r} returned "

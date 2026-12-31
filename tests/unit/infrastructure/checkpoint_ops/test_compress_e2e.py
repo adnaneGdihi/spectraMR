@@ -10,7 +10,7 @@ from spectramr.infrastructure.checkpoint_ops import runner_io
 from spectramr.infrastructure.checkpointing import codecs
 from spectramr.infrastructure.checkpointing.quantized_load import apply_checkpoint_quantization
 from spectramr.infrastructure.inference.base_inference_strategy import BaseInferenceStrategy
-from spectramr.pipelines import infer
+from spectramr.pipelines import infer_model
 
 from ._compress_support import net, settings, state_of, write_state
 
@@ -63,5 +63,5 @@ def test_cli_prune_then_ptq_writes_a_child_whose_load_fakequantizes(tmp_path, mo
 
 
 def test_both_infer_load_paths_call_the_quantization_owner():
-    for fn in (BaseInferenceStrategy.load_checkpoint, infer.run_inference_pipeline):
+    for fn in (BaseInferenceStrategy.load_checkpoint, infer_model.load_checked):
         assert "apply_checkpoint_quantization" in inspect.getsource(fn)

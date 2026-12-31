@@ -195,6 +195,12 @@ def build_container(
 
     validate_config_at_startup(config)
 
+    # data/ may not import infrastructure/; its frozen weights load through this port.
+    from spectramr.core.frozen_weights_port import bind_frozen_loader
+    from spectramr.infrastructure.checkpointing.frozen import load_frozen
+
+    bind_frozen_loader(load_frozen)
+
     # ...then run the witnesses this path was missing. Deliberately NOT blocking:
     # ConfigHealthChecker has never gated a training run, and promoting its
     # findings to a hard raise here would take arms offline as a side effect of
@@ -321,15 +327,7 @@ def build_container(
 
     # ========== PHASE 4: Additional Services Registration ==========
 
-    # NB: ``IManifestService``, ``IErrorHandlingService``,
-    # ``IModelManagementService``, ``IModelCompilationService`` and
-    # ``IProfilingService`` used to be registered here as "available
-    # but optional". Audit 15 F2 found that nothing in the training
-    # path actually resolves them — they were CLAUDE.md pitfall #9
-    # surface (advertised contract, no consumer). They have been
-    # removed. If a real consumer appears, register the service back
-    # **and** call ``container.resolve(IService)`` in that consumer so
-    # the wiring is testable end-to-end.
+    # A service is registered only with a consumer that resolves it (audit 15 F2).
 
     # ========== End PHASE 4 Services ==========
 
@@ -360,7 +358,11 @@ def build_container(
     # the audit built losses itself, duplicating the director's "Creating
     # Loss:" messages) is no longer needed.
     from spectramr.infrastructure.loss_audit import verify_startup_losses
+    from spectramr.infrastructure.training.strategies.loss_folding import inline_losses_for
+    from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
 
-    verify_startup_losses(config.losses)
+    strategy_cls = TrainingStrategyFactory().get_strategy_class(config)
+    inline = inline_losses_for(strategy_cls, config) or frozenset()
+    verify_startup_losses(config.losses, inline)
 
     return container

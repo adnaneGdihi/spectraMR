@@ -25,12 +25,17 @@ declaring a subset never leaves out a parameter that a skipped category would ha
 A module class may declare ``weight_decay_category`` naming one of the categories; it
 claims the parameters registered directly on that module, not those of its children.
 
+A parameter for which decay changes the meaning and not the size, such as the logarithm of a
+weight, is left out of decay in every run: its class lists the leaf name in
+``never_weight_decay``, and :func:`exempt_from_weight_decay` applies it without the knob.
+
 Weights with two or more dimensions keep their decay. The record of what moved is set
 on the model as ``weight_decay_exclusion_record`` and stamped into run provenance.
 """
 
 from __future__ import annotations
 
+from collections.abc import Container, Iterable
 from typing import Any, get_args
 
 from torch import nn
@@ -103,6 +108,51 @@ def classify_parameters(
     return found
 
 
+def _split_groups(
+    params: Any, taken: Container[int], default_weight_decay: float
+) -> tuple[list[dict[str, Any]], list[nn.Parameter]]:
+    """``(groups, moved)``: each group of *params* that decays, split into the parameters it keeps
+    and a ``weight_decay=0`` sibling of those whose ``id`` is in *taken*; the others stay whole."""
+    groups = list(params)
+    if groups and not isinstance(groups[0], dict):
+        groups = [{"params": groups}]
+    out: list[dict[str, Any]] = []
+    moved: list[nn.Parameter] = []
+    for group in groups:
+        members = list(group["params"])
+        leaving = [p for p in members if id(p) in taken]
+        if not leaving or float(group.get("weight_decay", default_weight_decay)) == 0.0:
+            out.append({**group, "params": members})
+            continue
+        if rest := [p for p in members if id(p) not in taken]:
+            out.append({**group, "params": rest})
+        out.append({**group, "params": leaving, "weight_decay": 0.0})
+        moved += leaving
+    return out, moved
+
+
+def exempt_from_weight_decay(params: Any, model: nn.Module, default_weight_decay: float) -> Any:
+    """*params* with every parameter named in a module's ``never_weight_decay`` at decay 0.
+
+    *params* comes back unchanged when the model names none, so such a run builds the optimizer
+    groups it built before. The names of those moved are in the record under ``never_decayed``.
+    """
+    exempt = {
+        id(param)
+        for module in model.modules()
+        for leaf, param in module.named_parameters(recurse=False)
+        if leaf in getattr(type(module), "never_weight_decay", ())
+    }
+    if not exempt:
+        return params
+    out, moved = _split_groups(params, exempt, default_weight_decay)
+    if moved:
+        ids, inner = {id(p) for p in moved}, unwrap_model(model)
+        names = [name for name, param in inner.named_parameters() if id(param) in ids]
+        inner.weight_decay_exclusion_record = {"never_decayed": names}  # ty: ignore[invalid-assignment]
+    return out
+
+
 def apply_weight_decay_exclusion(
     params: Any,
     model: nn.Module,
@@ -117,9 +167,6 @@ def apply_weight_decay_exclusion(
     unchanged. Raises when the categories match no trainable parameter, since the knob
     would then do nothing.
     """
-    groups = list(params)
-    if groups and not isinstance(groups[0], dict):
-        groups = [{"params": groups}]
     category_of = classify_parameters(model, categories)
     if not category_of:
         raise ValueError(
@@ -130,28 +177,22 @@ def apply_weight_decay_exclusion(
     labels = [c for c in categories if c != "norm"]
     if "norm" in categories:
         labels += ["norm_layer", "one_dim"]
-    moved = dict.fromkeys(labels, 0)
-    matched = dict.fromkeys(labels, 0)
-    out: list[dict[str, Any]] = []
-    for group in groups:
-        members = list(group["params"])
-        decayed = [p for p in members if id(p) not in category_of]
-        excluded = [p for p in members if id(p) in category_of]
-        for p in excluded:
-            matched[category_of[id(p)]] += p.numel()
-        if not excluded or float(group.get("weight_decay", default_weight_decay)) == 0.0:
-            out.append({**group, "params": members})
-            continue
-        for p in excluded:
-            moved[category_of[id(p)]] += p.numel()
-        if decayed:
-            out.append({**group, "params": decayed})
-        out.append({**group, "params": excluded, "weight_decay": 0.0})
+    out, moved = _split_groups(params, category_of, default_weight_decay)
 
-    unwrap_model(model).weight_decay_exclusion_record = {
+    def numel(members: Iterable[nn.Parameter]) -> dict[str, int]:
+        counts = dict.fromkeys(labels, 0)
+        for p in members:
+            if id(p) in category_of:
+                counts[category_of[id(p)]] += p.numel()
+        return counts
+
+    inner = unwrap_model(model)
+    earlier = getattr(inner, "weight_decay_exclusion_record", None) or {}
+    inner.weight_decay_exclusion_record = {  # ty: ignore[invalid-assignment]
+        **{k: v for k, v in earlier.items() if k == "never_decayed"},
         "categories": list(categories),
-        "matched_numel": matched,
-        "moved_to_zero_decay_numel": moved,
+        "matched_numel": numel(p for group in out for p in group["params"]),
+        "moved_to_zero_decay_numel": numel(moved),
         "n_groups": len(out),
     }
     return out
@@ -162,4 +203,5 @@ __all__ = [
     "WEIGHT_DECAY_EXCLUSION_PROVENANCE_KEY",
     "apply_weight_decay_exclusion",
     "classify_parameters",
+    "exempt_from_weight_decay",
 ]

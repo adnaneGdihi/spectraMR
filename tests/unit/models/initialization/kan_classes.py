@@ -149,6 +149,7 @@ KAN_COMPOSITES = frozenset(
         "experimental.mk_recon.KANResidualBlock",
         "gans.kan_gan.KANDiscriminator",
         "gans.kan_gan.KANGenerator",
+        "generators.kan_growth_law.KanGrowthLaw",
         "gans.stylegan_kan.StyleGANKANDiscriminator",
         "gans.stylegan_kan.StyleGANKANGenerator",
         "gans.stylegan_kan.StyleKANGAN",

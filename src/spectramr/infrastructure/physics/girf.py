@@ -85,11 +85,6 @@ class GIRFKernel(nn.Module):
     def forward(self, waveform: torch.Tensor) -> torch.Tensor:
         return apply_girf(waveform, self.kernel)
 
-    def delta_distance(self) -> torch.Tensor:
-        delta = torch.zeros_like(self.kernel)
-        delta[:, 0, self.kernel.shape[-1] // 2] = 1.0
-        return (self.kernel - delta).pow(2).mean()
-
 
 __all__ = [
     "GAMMA_RAD_PER_S_PER_T",

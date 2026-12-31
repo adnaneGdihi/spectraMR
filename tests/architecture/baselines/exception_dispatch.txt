@@ -9,5 +9,4 @@ src/spectramr/models/diffusion/ddim_sampler.py::DDIMSampler.sample::model  # 3 r
 src/spectramr/models/diffusion/mrf_diph/mrf_diph_sampler.py::MRFDiPhSampler.sample::model  # 3 retries
 src/spectramr/models/generators/chi_square_diffusion_generator.py::ChiSquareDiffusionGenerator.forward::denoising_model  # 1 retries
 src/spectramr/models/generators/counterfactual_healthy_generator.py::CounterfactualHealthyGenerator._decode_healthy::base  # 1 retries
-src/spectramr/models/generators/score_based_diffusion_generator.py::ScoreBasedDiffusionGenerator._model_forward::denoising_model  # 1 retries
 src/spectramr/models/specialized/fusion_2d_sr_bundle.py::MultiSlice2DSRGenerator._run_base_generator::forward  # 1 retries

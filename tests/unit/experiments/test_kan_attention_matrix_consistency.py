@@ -63,16 +63,16 @@ REFERENCE_ARM = MATRIX_DIR.parent / "attention_shootout" / "experiment_11_attent
 
 def _reference_budget() -> int:
     """The shootout reference's budget in samples: iterations x batch size."""
-    training = TrainingSettings.from_yaml(str(REFERENCE_ARM)).training
-    return training.max_iterations * training.batch_size
+    config = TrainingSettings.from_yaml(str(REFERENCE_ARM))
+    return config.training.max_iterations * config.data.loader.batch_size
 
 
 def _iteration_budget_offenders(configs: dict[str, dict[str, Any]], budget: int) -> list[str]:
     """Arms whose samples differ from ``budget``; batch 1 runs twice the iterations of batch 2."""
     return [
-        f"{name}: {cfg['training']['max_iterations']} x {cfg['training']['batch_size']} != {budget}"
+        f"{name}: {cfg['training']['max_iterations']} x {cfg['data']['loader']['batch_size']} != {budget}"
         for name, cfg in configs.items()
-        if cfg["training"]["max_iterations"] * cfg["training"]["batch_size"] != budget
+        if cfg["training"]["max_iterations"] * cfg["data"]["loader"]["batch_size"] != budget
     ]
 
 
@@ -194,7 +194,7 @@ class TestPinnedAcrossArms:
         """Planted violation: one arm off the reference budget is named."""
         name, cfg = next(iter(matrix_configs.items()))
         planted = {name: {**cfg, "training": {**cfg["training"], "max_iterations": 30000}}}
-        batch = cfg["training"]["batch_size"]
+        batch = cfg["data"]["loader"]["batch_size"]
         assert _iteration_budget_offenders(planted, _reference_budget()) == [
             f"{name}: 30000 x {batch} != {_reference_budget()}"
         ]

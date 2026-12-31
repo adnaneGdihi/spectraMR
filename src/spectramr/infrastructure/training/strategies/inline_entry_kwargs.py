@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from spectramr.domain.exceptions import ConfigurationError
-from spectramr.infrastructure.training.strategies.loss_folding import declared_inline_losses
+from spectramr.infrastructure.training.strategies.loss_folding import inline_losses_for
 from spectramr.models.losses.weights import canonical_loss_name
 
 
@@ -20,13 +20,13 @@ def declared_routed_loss_kwargs(cls: type) -> frozenset[str]:
 
 
 def reject_kwargs_ignored_by_inline_strategy(
-    strategy_cls: type, name: str, kwargs: Mapping[str, Any]
+    strategy_cls: type, name: str, kwargs: Mapping[str, Any], settings: Any = None
 ) -> None:
     """Raise when ``kwargs`` of entry ``name`` would be dropped by ``strategy_cls``'s inline term."""
     if not kwargs:
         return
     canonical = canonical_loss_name(name)
-    if canonical not in (declared_inline_losses(strategy_cls) or frozenset()):
+    if canonical not in (inline_losses_for(strategy_cls, settings) or frozenset()):
         return
     if canonical in declared_routed_loss_kwargs(strategy_cls):
         return

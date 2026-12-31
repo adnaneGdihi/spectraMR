@@ -19,12 +19,19 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.ticker import MaxNLocator
 
+from spectramr.infrastructure.reporting.legend import arm_palette, sparse_ticks
 from spectramr.infrastructure.reporting.metadata import (
     RunMetadata,
     stamp_figure,
 )
-from spectramr.infrastructure.reporting.style import colour_for, save_plot, use_default_style
+from spectramr.infrastructure.reporting.palette import INK
+from spectramr.infrastructure.reporting.style import (
+    column_width,
+    save_plot,
+    use_default_style,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,19 +46,21 @@ def _violins(ax, df: pd.DataFrame) -> None:
     if not any(len(d) for d in data):
         ax.set_axis_off()
         return
+    palette = arm_palette(methods)
     parts = ax.violinplot(
         data,
-        showmeans=True,
         showmedians=True,
+        showextrema=False,
     )
     for body, m in zip(parts["bodies"], methods):
-        body.set_facecolor(colour_for(m))
-        body.set_alpha(0.6)
+        body.set_facecolor(palette[m])
+        body.set_alpha(0.45)
+    parts["cmedians"].set(color=INK, linewidth=1.2)
     ax.set_xticks(range(1, len(methods) + 1))
     ax.set_xticklabels(methods)
-    ax.set_ylabel("Per-pixel error")
+    ax.set_ylabel("error per pixel")
     ax.set_yscale("log")
-    ax.grid(True, alpha=0.3, axis="y")
+    sparse_ticks(ax, axes="y")
 
 
 def _heatmaps(axes, slices: dict[str, np.ndarray]) -> None:
@@ -65,7 +74,7 @@ def _heatmaps(axes, slices: dict[str, np.ndarray]) -> None:
         ax.set_title(method)
         ax.set_xticks([])
         ax.set_yticks([])
-        plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04).locator = MaxNLocator(4)
 
 
 def make(
@@ -99,12 +108,12 @@ def make(
     use_default_style()
     has_slices = bool(slices)
     if has_slices:
-        fig, axes = plt.subplots(1, 3, figsize=(8.5, 3.0))
+        fig, axes = plt.subplots(1, 3, figsize=(column_width("double"), 2.1))
         _heatmaps(axes[:2], slices or {})
         _violins(axes[2], df)
-        axes[2].set_title("Per-pixel distribution")
+        axes[2].set_title("Error per pixel")
     else:
-        fig, ax = plt.subplots(figsize=(4.5, 3.0))
+        fig, ax = plt.subplots(figsize=(column_width("single"), 2.2))
         _violins(ax, df)
         ax.set_title("Riemannian vs. Euclidean qMap error")
 

@@ -9,15 +9,19 @@ same set.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
+
+from spectramr.core.segmentation import SCORE_KEY
 
 __all__ = [
     "ValidationMetricSet",
     "cohort_metric_refusal",
     "emitted_validation_keys",
     "scoring_compute_names",
+    "training_metric_names",
     "validation_metric_set",
 ]
 
@@ -41,6 +45,17 @@ def scoring_compute_names(declared: Any) -> list[str] | None:
     if isinstance(declared, dict):
         return [str(k) for k, on in declared.items() if on]
     return [str(n) for n in declared]
+
+
+def training_metric_names(names: Iterable[str]) -> list[str]:
+    """Those of ``names`` a training step can score.
+
+    It holds a prediction and a target; a metric that needs a ``MetricContext`` field (mask, coil
+    maps, measured k-space) reads NaN there and is scored at validation only.
+    """
+    from spectramr.core.metrics.registry import MetricsRegistry
+
+    return [name for name in names if not MetricsRegistry.needs(name)]
 
 
 def cohort_metric_refusal(config: Any) -> str | None:
@@ -87,9 +102,7 @@ def validation_metric_set(config: Any, strategy_cls: type) -> ValidationMetricSe
         return ValidationMetricSet((), emitted, "validation.scoring.compute")
     # The unbound resolver only keeps a warn-once flag on its receiver; it raises on a
     # missing metrics block rather than inventing a default set.
-    names = MetricsMixin._extract_metrics_from_config(
-        SimpleNamespace(), config.metrics
-    )
+    names = MetricsMixin._extract_metrics_from_config(SimpleNamespace(), config.metrics)
     return ValidationMetricSet(tuple(names), emitted, "metrics")
 
 
@@ -118,4 +131,8 @@ def emitted_validation_keys(config: Any, strategy_cls: type) -> frozenset[str]:
         kept = [n for n in names if _RUNG_SUFFIX.search(n)]
         names = [*rungs, *(f"{n}_mean" for n in bare), *kept] if levels else []
         names += sorted(chosen.emitted)
+    validation = getattr(config, "validation", None)
+    scoring = getattr(validation, "scoring", None)
+    if getattr(scoring, "downstream_segmentation", None) is not None:
+        names.append(f"val_{SCORE_KEY}")
     return frozenset(names) | chosen.emitted | universal_validation_keys(strategy_cls)

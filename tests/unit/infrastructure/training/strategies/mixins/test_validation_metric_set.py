@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from spectramr.config.schemas.metrics import MetricsConfigSchema
 from spectramr.infrastructure.training.strategies.mixins.validation_metric_set import (
     scoring_compute_names,
+    training_metric_names,
     validation_metric_set,
 )
 from spectramr.models.capabilities import StrategyCapabilities
@@ -80,3 +81,22 @@ def test_a_declared_rung_suffixed_key_is_not_expanded_again() -> None:
     assert not [k for k in keys if "_2x_2x" in k or "_2x_8x" in k or "_2x_mean" in k]
     assert {"val_ensemble_std_2x", "val_ensemble_std_8x", "val_ensemble_std_mean"} <= keys
     assert {"val_psnr_2x", "val_psnr_8x", "val_psnr_mean"} <= keys
+
+
+def test_a_training_step_scores_no_metric_of_a_context_and_the_csv_has_no_column_for_it() -> None:
+    from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
+    from spectramr.pipelines.training.loop.csv_columns import _csv_metric_names
+
+    names = ["psnr", "eta_null", "ssim", "csoe"]
+    assert training_metric_names(names) == ["psnr", "ssim"]
+    # Takes a context but needs none of its fields: finite from prediction and target alone.
+    assert training_metric_names(["band_cross_power_low"]) == ["band_cross_power_low"]
+
+    class _Host(MetricsMixin):
+        device = "cpu"
+
+    host = _Host()
+    host.config = SimpleNamespace(metrics=MetricsConfigSchema(compute=names))
+    assert sorted(host.training_metrics_computer.get_metric_names()) == ["psnr", "ssim"]
+    assert _csv_metric_names(host.config.metrics.model_dump()) == {"psnr", "ssim"}
+    assert validation_metric_set(_config(None, names), _Plain).registry == tuple(names)

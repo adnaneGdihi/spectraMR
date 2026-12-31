@@ -7,8 +7,9 @@ from spectramr.infrastructure.validation.witness import WitnessSubject
 from spectramr.infrastructure.validation.witness.checks import compute_budget_checks as mod
 
 
-def _cfg(batch: int, patch, masks: int = 1) -> dict:
+def _cfg(batch: int, patch, masks: int = 1, budget: float | None = 16.0) -> dict:
     return {
+        "optimization": {"memory": {"peak_budget_gb": budget}},
         "training": {"strategy_class": "ssdu", "ssdu": {"num_masks": masks}},
         "data": {"loader": {"batch_size": batch}, "sampling": {"patch_size": patch}},
         "model": {"in_channels": 2},
@@ -26,7 +27,7 @@ def test_a_small_step_fits() -> None:
 
 def test_plant_an_input_alone_over_16_gb_is_refused() -> None:
     verdict = _run(_cfg(64, [2048, 2048, 8]))
-    assert not verdict.passed and "16 GB" in verdict.message
+    assert not verdict.passed and "peak_budget_gb=16" in verdict.message
 
 
 def test_plant_k_fold_graphs_push_a_fitting_step_over_the_budget() -> None:
@@ -39,11 +40,17 @@ def test_auto_patch_is_reported_as_not_evaluated_not_as_fitting() -> None:
     assert verdict.passed and "not evaluated" in verdict.message
 
 
+def test_no_configured_budget_refuses_nothing() -> None:
+    verdict = _run(_cfg(64, [2048, 2048, 8], budget=None))
+    assert verdict.passed and "unset" in verdict.message
+
+
 def test_the_witness_is_reachable_from_a_cold_import_and_refuses_through_the_gate() -> None:
     code = (
         "import spectramr.infrastructure.validation.witness as w;"
         "from spectramr.infrastructure.validation.witness import Tier, WitnessSubject, run_witnesses;"
-        "cfg={'training': {'strategy_class': 'ssdu', 'ssdu': {'num_masks': 1}},"
+        "cfg={'optimization': {'memory': {'peak_budget_gb': 16.0}},"
+        "'training': {'strategy_class': 'ssdu', 'ssdu': {'num_masks': 1}},"
         "'data': {'loader': {'batch_size': 64}, 'sampling': {'patch_size': [2048, 2048, 8]}},"
         "'model': {'in_channels': 2}};"
         "s=WitnessSubject.for_ci(None, cfg);"

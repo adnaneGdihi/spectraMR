@@ -2,7 +2,7 @@
  "certification": {
   "allocation": {
    "argmax_level": 2,
-   "max_level_share": 0.6118309163962833,
+   "max_level_share": 0.5604481822643488,
    "ok": false,
    "per_level": [
     {
@@ -12,9 +12,9 @@
      "t": 1
     },
     {
-     "bins_removed": 352,
-     "energy_fraction": 0.3433908909707837,
-     "share": 0.6118309163962833,
+     "bins_removed": 288,
+     "energy_fraction": 0.2780689860390704,
+     "share": 0.5604481822643488,
      "t": 2
     },
     {
@@ -25,8 +25,8 @@
     },
     {
      "bins_removed": 128,
-     "energy_fraction": 0.12650200315275945,
-     "share": 0.22539280612863863,
+     "energy_fraction": 0.12645114879350028,
+     "share": 0.2548623544683921,
      "t": 4
     },
     {
@@ -37,14 +37,14 @@
     },
     {
      "bins_removed": 64,
-     "energy_fraction": 0.05940954730735429,
-     "share": 0.10585195684424699,
+     "energy_fraction": 0.059685692351155,
+     "share": 0.12029654317757656,
      "t": 6
     },
     {
      "bins_removed": 32,
      "energy_fraction": 0.03194884837540125,
-     "share": 0.05692432063083109,
+     "share": 0.06439292008968259,
      "t": 7
     }
    ],
@@ -58,28 +58,16 @@
   "leak_free": false,
   "leaks": [
    {
-    "consecutive_bins": 96,
-    "leak_fraction": 0.375,
-    "reintroduced_bins": 96,
+    "consecutive_bins": 32,
+    "leak_fraction": 0.125,
+    "reintroduced_bins": 32,
     "t": 2
    },
    {
     "consecutive_bins": 0,
-    "leak_fraction": 0.375,
-    "reintroduced_bins": 96,
+    "leak_fraction": 0.125,
+    "reintroduced_bins": 32,
     "t": 3
-   },
-   {
-    "consecutive_bins": 0,
-    "leak_fraction": 0.25,
-    "reintroduced_bins": 32,
-    "t": 4
-   },
-   {
-    "consecutive_bins": 0,
-    "leak_fraction": 0.25,
-    "reintroduced_bins": 32,
-    "t": 5
    },
    {
     "consecutive_bins": 32,
@@ -108,9 +96,9 @@
    "t": 1
   },
   {
-   "bins_removed": 352,
-   "energy_fraction": 0.3433908909707837,
-   "share": 0.6118309163962833,
+   "bins_removed": 288,
+   "energy_fraction": 0.2780689860390704,
+   "share": 0.5604481822643488,
    "t": 2
   },
   {
@@ -121,8 +109,8 @@
   },
   {
    "bins_removed": 128,
-   "energy_fraction": 0.12650200315275945,
-   "share": 0.22539280612863863,
+   "energy_fraction": 0.12645114879350028,
+   "share": 0.2548623544683921,
    "t": 4
   },
   {
@@ -133,14 +121,14 @@
   },
   {
    "bins_removed": 64,
-   "energy_fraction": 0.05940954730735429,
-   "share": 0.10585195684424699,
+   "energy_fraction": 0.059685692351155,
+   "share": 0.12029654317757656,
    "t": 6
   },
   {
    "bins_removed": 32,
    "energy_fraction": 0.03194884837540125,
-   "share": 0.05692432063083109,
+   "share": 0.06439292008968259,
    "t": 7
   }
  ],
@@ -202,28 +190,16 @@
  ],
  "leaks": [
   {
-   "consecutive_bins": 96,
-   "leak_fraction": 0.375,
-   "reintroduced_bins": 96,
+   "consecutive_bins": 32,
+   "leak_fraction": 0.125,
+   "reintroduced_bins": 32,
    "t": 2
   },
   {
    "consecutive_bins": 0,
-   "leak_fraction": 0.375,
-   "reintroduced_bins": 96,
+   "leak_fraction": 0.125,
+   "reintroduced_bins": 32,
    "t": 3
-  },
-  {
-   "consecutive_bins": 0,
-   "leak_fraction": 0.25,
-   "reintroduced_bins": 32,
-   "t": 4
-  },
-  {
-   "consecutive_bins": 0,
-   "leak_fraction": 0.25,
-   "reintroduced_bins": 32,
-   "t": 5
   },
   {
    "consecutive_bins": 32,

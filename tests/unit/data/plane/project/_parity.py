@@ -64,6 +64,12 @@ def build(tio, entries: dict):
     return tio.Subject(out)
 
 
+def recorded(want, entries: dict, key: str) -> dict:
+    """``entries`` with ``key``, which the owner passes through, as its tape holds it. A tensor drawn
+    from the global generator equals the recorded one only in the recorded order of tests."""
+    return {**entries, key: ("scalar", want[key].data)}
+
+
 def history(out) -> list:
     return [(n, dict(args)) for n, args in out.applied_transforms]
 

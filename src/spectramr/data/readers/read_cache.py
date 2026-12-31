@@ -50,7 +50,8 @@ ITEM_POLICIES = ("belady", "lru")
 @dataclass(frozen=True)
 class ReaderCachePolicy:
     """What the readers of one run cache: ``strategy`` (``auto``: not set) and the per-process
-    budget in MiB, plus the item tier, device item tier and read-ahead (``None``: not declared)."""
+    budget in MiB, plus the item tier, device item tier, read-ahead and header budget (``None``: not
+    declared)."""
 
     strategy: str
     ram_budget_mb: int
@@ -58,6 +59,7 @@ class ReaderCachePolicy:
     item_policy: str | None = None
     device_item_budget_mb: int | None = None
     readahead_batches: int | None = None
+    header_budget_mb: int | None = None
 
     @property
     def enabled(self) -> bool:
@@ -65,8 +67,8 @@ class ReaderCachePolicy:
 
     @property
     def explicit(self) -> bool:
-        """Whether a process must set a budget (``ram``, ``none`` as 0, or an item-tier knob)."""
-        return self.strategy != "auto" or self.items_declared
+        """Whether a process must set a budget (``ram``, ``none`` as 0, or a declared knob)."""
+        return self.strategy != "auto" or self.items_declared or self.header_budget_mb is not None
 
     @property
     def items_declared(self) -> bool:
@@ -94,6 +96,11 @@ def resolve_reader_cache(caching: Any) -> ReaderCachePolicy:
             "data.caching item tier",
             ("reader_cache_configure_items", "reader_cache_configure_device_items",
              "reader_cache_configure_readahead"),
+        )
+    if "header_budget_mb" in declared:
+        items["header_budget_mb"] = int(caching.header_budget_mb)
+        native_extension.extension_for(
+            "data.caching.header_budget_mb", ("reader_cache_configure_memo",)
         )
     strategy = caching.strategy
     if "strategy" not in declared:
@@ -125,6 +132,9 @@ def configure_reader_cache(policy: ReaderCachePolicy, *, bound_mb: int | None = 
     native = native_extension.spectramr_io
     if policy.items_declared:
         _configure_items(native_extension.extension_for("the reader cache"), policy)
+    if policy.header_budget_mb is not None:
+        extension = native_extension.extension_for("the reader cache")
+        extension.reader_cache_configure_memo(policy.header_budget_mb * _MIB)
     if policy.strategy == "auto":
         return
     if not policy.enabled:
@@ -175,6 +185,8 @@ def apply_reader_cache(
     stamp = _block_stamp(policy, num_workers, persistent_workers, plane, bound_mb)
     if policy.items_declared:
         stamp["item_tier"] = {k: getattr(policy, k) for k in _ITEM_KNOBS}
+    if policy.header_budget_mb is not None:
+        stamp["header_budget_mb"] = policy.header_budget_mb
     return stamp
 
 

@@ -2,8 +2,9 @@
 
 ``adapters.pre_loss_target`` is applied to ``target_batch`` only, so the adapter builder
 refuses the chain on a declaring class. The scan follows ``self`` methods and functions of
-the same module from ``_compute_losses_impl``; a helper imported from elsewhere is not seen.
-A loss that also reads ``target_batch`` is taken to prefer it.
+the same module from ``_compute_losses_impl`` and, separately, from each step hook
+and engine part (there also following helpers passed by reference); a helper imported from elsewhere is
+not seen. A root that also reads ``target_batch`` is taken to prefer it.
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ import ast
 from pathlib import Path
 
 import pytest
+
+from spectramr.infrastructure.training.strategies.loss_folding import STEP_HOOKS, STEP_PARTS
 
 from ._fitness_lib import _helper_closure, parse_file, qualified_functions, src_files
 
@@ -60,15 +63,23 @@ def scan(tree: ast.Module) -> tuple[set[str], set[str]]:
     for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
         if _declares(cls):
             declaring.add(cls.name)
-        root = f"{cls.name}._compute_losses_impl"
-        reached = _helper_closure(functions, [root], frozenset())
-        nodes = [node for name in reached for node in ast.walk(functions[name])]
-        prefers_prepared = any(
-            isinstance(n, ast.Name) and n.id == "target_batch" and isinstance(n.ctx, ast.Load)
-            for n in nodes
-        )
-        if not prefers_prepared and any(map(_is_raw_read, nodes)):
-            readers.add(cls.name)
+        for hook, references in (
+            ("_compute_losses_impl", False),
+            *((name, True) for name in (*STEP_HOOKS[1:], *STEP_PARTS)),
+        ):
+            reached = _helper_closure(
+                functions, [f"{cls.name}.{hook}"], frozenset(), references=references
+            )
+            nodes = [node for name in reached for node in ast.walk(functions[name])]
+            # A term reads the prepared target as ``ctx.step.target_batch``.
+            prefers_prepared = any(
+                isinstance(n, ast.Attribute if references else ast.Name)
+                and _name(n) == "target_batch"
+                and isinstance(n.ctx, ast.Load)
+                for n in nodes
+            )
+            if not prefers_prepared and any(map(_is_raw_read, nodes)):
+                readers.add(cls.name)
     return readers, declaring
 
 
@@ -100,6 +111,40 @@ _LOSS = "class S:\n    def _compute_losses_impl(self, input_batch, target_batch,
 )
 def test_a_planted_raw_read_is_caught(source: str) -> None:
     assert scan(ast.parse(source)) == ({"S"}, set())
+
+
+_TERMS = "class S:\n    def _plan_step(self, step):\n        "
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        _TERMS + 'return (T("a", lambda x: step.batch["target"]),)\n',
+        _TERMS + 'return (T("a", self._y),)\n    def _y(self, batch):\n        return batch["target"]\n',
+        _LOSS
+        + 'return target_batch\n    def _plan_step(self, step):\n'
+        + '        return (T("a", lambda x: step.batch["target"]),)\n',
+        "class S:\n    def _step_engine(self, terms):\n        return E(P(self._x), terms)\n"
+        '    def _x(self, batch):\n        return batch["target"]\n',
+        'class S:\n    def _step_inputs(self, step):\n        batch = b(step)\n        return batch["target"]\n',
+    ],
+    ids=["term-lambda", "term-reference", "hidden-by-the-step", "engine", "engine-part"],
+)
+def test_a_planted_raw_read_behind_a_term_is_caught(source: str) -> None:
+    assert scan(ast.parse(source)) == ({"S"}, set())
+
+
+def test_a_planted_raw_read_in_the_step_plan_is_caught() -> None:
+    source = (
+        "class S:\n    def _plan_step(self, step):\n"
+        '        return step, (T("a", lambda x: step.batch["target"]),)\n'
+    )
+    assert scan(ast.parse(source)) == ({"S"}, set())
+
+
+def test_a_term_reading_the_prepared_target_is_not_flagged() -> None:
+    source = _TERMS + 'return (T("a", lambda x: step.target_batch),)\n'
+    assert scan(ast.parse(source)) == (set(), set())
 
 
 @pytest.mark.parametrize(

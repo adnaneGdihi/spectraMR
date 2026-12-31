@@ -79,6 +79,19 @@ _CONTRAST_TYPE_TO_INT: dict[str, int] = {
 }
 
 
+def bloch_layer_metadata(acquisition_params: dict[str, Any]) -> dict[str, Any]:
+    """``acquisition_params`` with a named ``contrast_type`` as the Bloch layer's integer code."""
+    meta = dict(acquisition_params)
+    ct = meta.get("contrast_type")
+    if isinstance(ct, str):
+        if ct not in _CONTRAST_TYPE_TO_INT:
+            raise ValueError(
+                f"Unknown contrast_type {ct!r}; expected one of {list(_CONTRAST_TYPE_TO_INT)}."
+            )
+        meta["contrast_type"] = _CONTRAST_TYPE_TO_INT[ct]
+    return meta
+
+
 class _DoubleConv(nn.Module):
     """Conv → GroupNorm → SiLU twice; standard UNet primitive."""
 
@@ -236,15 +249,7 @@ class BlochParameterBottleneckGenerator(nn.Module):
 
         params = self.predict_parameters(x)
         self.last_tissue_params = params
-        meta = dict(acquisition_params)
-        ct = meta.get("contrast_type")
-        if isinstance(ct, str):
-            if ct not in _CONTRAST_TYPE_TO_INT:
-                raise ValueError(
-                    f"Unknown contrast_type {ct!r}; expected one of {list(_CONTRAST_TYPE_TO_INT)}."
-                )
-            meta["contrast_type"] = _CONTRAST_TYPE_TO_INT[ct]
-
+        meta = bloch_layer_metadata(acquisition_params)
         signal = self.bloch(tissue_params=params, metadata=meta)
         self.last_acquisition_params = meta
         return signal

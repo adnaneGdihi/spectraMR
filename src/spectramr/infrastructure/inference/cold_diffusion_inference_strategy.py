@@ -168,7 +168,7 @@ class ColdDiffusionInferenceStrategy(BaseInferenceStrategy):
             return getattr(process, "phase_encode_axis", None)
         return dim
 
-    def _acquired_support(self, measured_lines: torch.Tensor, shape: tuple[int, int]) -> torch.Tensor:
+    def acquired_support(self, measured_lines: torch.Tensor, shape: tuple[int, int]) -> torch.Tensor:
         """The support ``sample()`` budgets over: the lines, or ``[B, H * W]`` bins for a grid family.
 
         Training reads the bins off the target (``acquired_bins_of``); a partial phase FOV
@@ -378,7 +378,7 @@ class ColdDiffusionInferenceStrategy(BaseInferenceStrategy):
             mask = mask.to(self.device)
         if measured_lines is not None:
             self._check_measured_lines(measured_lines, input_tensor)
-            measured_lines = self._acquired_support(
+            measured_lines = self.acquired_support(
                 measured_lines.to(self.device), tuple(input_tensor.shape[-2:])
             )
         model_type = (self.config.get("model") or {}).get("model_type")

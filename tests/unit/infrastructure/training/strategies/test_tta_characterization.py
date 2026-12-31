@@ -26,10 +26,11 @@ from spectramr.infrastructure.training.strategies.spectra_tta_strategy import (
 )
 from spectramr.infrastructure.training.strategies.ulf_lowpass_operator import UlfLowpassOperator
 from spectramr.infrastructure.training.strategies.ulf_redegrad_tta_strategy import (
-    compute_redegrad_tta_train_loss,
     redegrad_tta_render,
 )
 from spectramr.models.losses.kspace_consistency_tta_loss import KspaceConsistencyTTALoss
+from tests.unit.infrastructure.training.strategies._inline_step import inline_step, inline_strategy
+from tests.utils.weight_table_stub import declare
 
 _DI = "spectramr.infrastructure.di.di_container.resolve_service"
 _LOSS_BUILDER = "spectramr.infrastructure.training.builders.loss_builder.LossBuilder"
@@ -71,7 +72,8 @@ def _spectra(gen: nn.Module) -> SpectraTestTimeAdaptationStrategy:
     cfg.model.input_type = "image"
     cfg.adapters = None
     with patch(_DI, return_value=MagicMock()):
-        return SpectraTestTimeAdaptationStrategy(env=_Env(gen, cfg))
+        strat = SpectraTestTimeAdaptationStrategy(env=_Env(gen, cfg))
+    return declare(strat, kspace_consistency_tta=1.0)
 
 
 def _ttt(steps: int = 3):
@@ -179,7 +181,9 @@ def test_ttt_trains_squared_l2_of_the_masked_fftnc_residual() -> None:
     losses = strat._compute_losses_impl(x, tgt, 0, batch=batch)
     pred = env.generator(x)
     want = torch.norm((fftnc(pred, dims=(-2, -1)) - meas) * mask) ** 2
-    torch.testing.assert_close(losses["dc_loss"], want)
+    # ``dc_loss`` is the registered per-entry mean; the objective stays the summed energy.
+    entries = 2 * mask.expand_as(meas).sum()
+    torch.testing.assert_close(losses["dc_loss"], want / entries)
     torch.testing.assert_close(losses["g_total_loss"], strat.consistency_weight * want)
 
 
@@ -237,10 +241,11 @@ def test_ulf_trains_supervised_l1_and_adapts_with_the_redegradation_mse() -> Non
         "target": torch.rand(2, 1, 8, 8),
         "field_strength_target": torch.tensor([1.5, 3.0]),
     }
-    out = compute_redegrad_tta_train_loss(model, batch)
+    strat = inline_strategy(ulf_mod.UlfReDegradationTTAStrategy, model, {"l1": 1.0})
+    out = inline_step(strat, batch)
     torch.testing.assert_close(out["loss_l1"], F.l1_loss(model(batch["input"]), batch["target"]))
     # The adaptation proxy is the MSE of the re-degraded prediction against the source (no target).
-    assert "mse_loss(op.apply(pred, contrast_id), source)" in inspect.getsource(ulf_mod)
+    assert 'shared_loss("l2")(op.apply(pred, contrast_id), source)' in inspect.getsource(ulf_mod)
 
 
 def test_ulf_runs_every_budgeted_step_with_no_early_stop_and_restores_the_weights() -> None:

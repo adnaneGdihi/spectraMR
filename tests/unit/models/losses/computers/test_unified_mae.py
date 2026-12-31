@@ -115,3 +115,20 @@ def test_a_declared_term_missing_from_the_builder_output_raises() -> None:
     settings = _settings([{"name": "l2", "weight": 1.0}, {"name": "ssim", "weight": 0.5}])
     with pytest.raises(ConfigurationError, match="ssim"):
         UnifiedMAELossComputer(config=settings).compute(pred, target, losses_dict={})
+
+
+def test_a_mask_scores_the_masked_pixels_only() -> None:
+    """Visible patches get neither loss nor gradient, through l2 or a built term (He et al. 2022)."""
+    pred, target = _pair()
+    pred = pred.detach().requires_grad_()
+    mask = torch.zeros_like(target)
+    mask[..., :1] = 1.0
+    settings = _settings([{"name": "l2", "weight": 1.0}, {"name": "ssim", "weight": 1.0}])
+    out = UnifiedMAELossComputer(config=settings).compute(
+        pred, target, mask=mask, losses_dict={"ssim": F.smooth_l1_loss}
+    )
+    out.total.backward()
+    assert float(out.metrics["reconstruction"]) == pytest.approx(
+        float(F.mse_loss(pred[..., :1], target[..., :1]))
+    )
+    assert pred.grad[..., 1:].abs().sum() == 0 and pred.grad[..., :1].abs().sum() > 0  # ty: ignore[not-subscriptable]

@@ -179,3 +179,17 @@ class TestMetricsConfig:
         schema = MetricsConfig()
         assert schema.compute_psnr is True
         assert schema.compute_ssim is True
+
+
+def test_r1_enabled_with_zero_interval_is_refused():
+    with pytest.raises(ValidationError, match="r1_interval >= 1"):
+        GANLossesConfig(enable_r1=True, r1_interval=0)
+    assert GANLossesConfig(enable_r1=False, r1_interval=0).r1_interval == 0
+
+
+@pytest.mark.parametrize("name", ["physics_informed", "parallel_imaging_kspace", "biophysical_flow"])
+def test_a_bare_lambda_the_computer_never_computes_is_not_managed(name):
+    cfg = LossConfigSchema.model_validate(
+        {"reconstruction": {f"enable_{name}": True, f"lambda_{name}": 0.5, "enable_l1": True}}
+    )
+    assert cfg.reconstruction_managed_losses() == {"l1"}

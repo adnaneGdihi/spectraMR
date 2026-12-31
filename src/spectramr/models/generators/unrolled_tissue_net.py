@@ -19,6 +19,7 @@ them in the loss, not here.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import partial
 from typing import Any, ClassVar
 
 import torch
@@ -26,8 +27,11 @@ import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
 from spectramr.infrastructure.physics.tse_forward import tse_signal
+from spectramr.models.blocks.double_conv import gn_double_conv
 from spectramr.models.generators.contrast_token_encoder import ContrastTokenEncoder
 from spectramr.models.registry import register_model
+
+_ACT = partial(nn.LeakyReLU, 0.2)
 
 __all__ = ["UnrolledTissueNet"]
 
@@ -35,26 +39,15 @@ _N_CONTRASTS = 3
 _PROTOCOL_KEYS = ("family", "tr", "te", "ti", "esp", "etl", "refocus_deg")
 
 
-def _block(c_in: int, c_out: int) -> nn.Sequential:
-    return nn.Sequential(
-        nn.Conv2d(c_in, c_out, 3, padding=1),
-        nn.GroupNorm(min(8, c_out), c_out),
-        nn.LeakyReLU(0.2),
-        nn.Conv2d(c_out, c_out, 3, padding=1),
-        nn.GroupNorm(min(8, c_out), c_out),
-        nn.LeakyReLU(0.2),
-    )
-
-
 class _PriorNet(nn.Module):
     """Two-level U-Net mapping (state, residuals, availability, step) to an update."""
 
     def __init__(self, c_in: int, base: int) -> None:
         super().__init__()
-        self.enc = _block(c_in, base)
-        self.mid = _block(base, 2 * base)
+        self.enc = gn_double_conv(c_in, base, _ACT)
+        self.mid = gn_double_conv(base, 2 * base, _ACT)
         self.up = nn.ConvTranspose2d(2 * base, base, 2, stride=2)
-        self.dec = _block(2 * base, base)
+        self.dec = gn_double_conv(2 * base, base, _ACT)
         self.head = nn.Conv2d(base, _N_CONTRASTS, 1)
         nn.init.zeros_(self.head.weight)  # start as the identity: no update before training
         nn.init.zeros_(self.head.bias)
@@ -70,7 +63,7 @@ class _ConvInit(nn.Sequential):
 
     def __init__(self, base_channels: int) -> None:
         super().__init__(
-            _block(2 * _N_CONTRASTS, base_channels), nn.Conv2d(base_channels, _N_CONTRASTS, 1)
+            gn_double_conv(2 * _N_CONTRASTS, base_channels, _ACT), nn.Conv2d(base_channels, _N_CONTRASTS, 1)
         )
 
     def forward(self, x: torch.Tensor, available: torch.Tensor) -> torch.Tensor:

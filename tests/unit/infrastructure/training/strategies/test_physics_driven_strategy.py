@@ -9,6 +9,7 @@ from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.physics_driven_strategy import (
     PhysicsDrivenTrainingStrategy,
 )
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 
 
 @pytest.fixture
@@ -57,6 +58,7 @@ def mock_env():
     env.config.training.max_iterations = 0
     env.config.model.model_type = "physics_driven"
     env.config.model.target_domain = "image"
+    env.config.model.conditioning = None  # the schema default; a MagicMock reads as declared
     env.model_type = "physics_driven"
 
     return env
@@ -199,7 +201,9 @@ def _bloch_ran(strategy, mock_env) -> tuple[bool, float]:
         patch(
             "spectramr.infrastructure.training.strategies.reconstruction."
             "ReconstructionTrainingStrategy._compute_losses_impl",
-            return_value={"g_total_loss": torch.zeros((), requires_grad=True)},
+            shared_step_stub(
+                lambda self, **kw: {"g_total_loss": torch.zeros((), requires_grad=True)}
+            ),
         ),
         patch.object(
             type(strategy), "_build_bloch_loss", return_value=lambda *a: torch.tensor(0.5)
@@ -301,10 +305,26 @@ def test_a_pinn_step_runs_and_stacks_the_declared_weight_once(mock_env):
 
 def test_validation_offers_the_paired_target_like_training(strategy, mock_env):
     """B2-5: validation gives a target-consuming generator the same ``target=`` kwarg."""
+
+    class _Paired(torch.nn.Module):
+        def forward(self, moving, target=None, **kwargs):
+            return moving
+
+    class _Absorbs(torch.nn.Module):
+        def forward(self, x, **kwargs):
+            return x
+
     hr = torch.randn(2, 1, 8, 8)
     kwargs: dict = {}
+    mock_env.generator = _Paired()
     strategy._offer_forward_kwargs(torch.randn(2, 1, 8, 8), kwargs, {"hr": hr})
     assert kwargs["target"] is hr
+
+    # A forward that only absorbs it never reads it, and a whole-slice target blocks windowing.
+    kwargs = {}
+    mock_env.generator = _Absorbs()
+    strategy._offer_forward_kwargs(torch.randn(2, 1, 8, 8), kwargs, {"hr": hr})
+    assert kwargs == {}
 
 
 def test_a_generator_rejecting_b0_map_raises_instead_of_dropping_it(strategy, mock_env):
@@ -339,6 +359,7 @@ def test_validation_step_delivers_the_prepared_target_to_a_target_consuming_gene
     mock_env.config.validation.output_transform = None
     mock_env.config.validation.loader.chunk_size = None
     mock_env.config.validation.scoring.coil_manifold_projection = None
+    mock_env.config.validation.scoring.coil_support_metrics = False
     mock_env.config.validation.scoring.test_time_optimization = None  # else a MagicMock objective
     strategy._validation_computer = MagicMock(compute=lambda *a, **k: {"psnr": torch.tensor(1.0)})
     mock_env.config.training.tall_sr = None
@@ -394,3 +415,19 @@ def test_bloch_entry_kwargs_reach_the_built_loss() -> None:
     assert _bloch_built_with().dt == 1e-3
     with pytest.raises(Exception, match="bogus"):
         _bloch_built_with(bogus=1)
+
+
+def test_training_applies_the_conditioning_and_post_model_chain(strategy, mock_env):
+    """Validation applies both, so a training step without them fits another network."""
+    lr_image = torch.randn(2, 1, 64, 64)
+    raw = mock_env.generator.return_value
+    with (
+        patch.object(strategy, "_apply_input_conditioning", side_effect=lambda x, ctx: x + 1),
+        patch(
+            "spectramr.infrastructure.training.strategies.reconstruction.apply_post_model",
+            side_effect=lambda chains, out, ctx: 2 * out,
+        ),
+    ):
+        out, _ = strategy._generate_predictions(lr_image, {}, {"use_dc": False})
+    assert torch.equal(mock_env.generator.call_args[0][0], lr_image + 1)
+    assert torch.equal(out, 2 * raw)

@@ -199,7 +199,6 @@ logging:
 training:
   strategy_class: spectramr.infrastructure.training.strategies.diffusion.DiffusionTrainingStrategy
   epochs: 50
-  batch_size: 2
   max_iterations: 70000
   task: diffusion
   device: cuda

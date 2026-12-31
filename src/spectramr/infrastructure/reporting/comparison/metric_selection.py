@@ -16,11 +16,10 @@ from collections.abc import Sequence
 
 import pandas as pd
 
+from ..metric_names import LEADING
 from .arms import Arms
 
 PHASES: tuple[str, ...] = ("val", "train", "test")
-#: Shown first, in this order, when present; the rest follow alphabetically.
-LEADING: tuple[str, ...] = ("psnr", "ssim", "nmse", "hfen", "lpips")
 
 
 def _is_reference(name: str) -> bool:

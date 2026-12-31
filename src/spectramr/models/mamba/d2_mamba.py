@@ -442,31 +442,7 @@ class D2Mamba(nn.Module):
         return output
 
 
-def create_d2_mamba(
-    in_channels: int = 2,
-    base_dim: int = 64,
-    d_state: int = 16,
-) -> D2Mamba:
-    """Factory function for D2-Mamba.
-
-    Args:
-        in_channels: Input channels
-        base_dim: Base feature dimension
-        d_state: SSM state dimension
-
-    Returns:
-        Configured D2-Mamba model
-    """
-    return D2Mamba(
-        in_channels=in_channels,
-        base_dim=base_dim,
-        depths=(2, 2, 4, 2),
-        d_state=d_state,
-    )
-
-
 __all__ = [
     "D2Mamba",
     "D2MambaBlock",
-    "create_d2_mamba",
 ]

@@ -699,7 +699,7 @@ def test_the_twin_snapshot_is_emitted_unconditionally() -> None:
     import inspect
     import textwrap
 
-    src = textwrap.dedent(inspect.getsource(ConcreteVirtualFiducialStrategy._compute_losses_impl))
+    src = textwrap.dedent(inspect.getsource(ConcreteVirtualFiducialStrategy._step_inputs))
     fn = ast.parse(src).body[0]
     assert isinstance(fn, ast.FunctionDef)
 
@@ -1187,7 +1187,9 @@ def test_compute_losses_impl_reports_every_term_including_the_marker(tmp_path, m
     from types import SimpleNamespace
 
     from spectramr.infrastructure.training.gradient_conflict import GradientConflict
+    from spectramr.infrastructure.training.loop_state import LoopState
     from spectramr.infrastructure.training.strategies import simulator_builder
+    from tests.utils.weight_table_stub import weight_table
 
     monkeypatch.setattr(simulator_builder, "loss_inverts_kspace_target", lambda config: False)
     gen = nn.Module()
@@ -1211,6 +1213,8 @@ def test_compute_losses_impl_reports_every_term_including_the_marker(tmp_path, m
             ((pred - clean).abs() ** 2) * marker_mask
         ).mean(),
         _lambda_marker=0.5,
+        loop_state=LoopState(),
+        _loss_weight_table=weight_table({}),
     )
     target = (torch.rand(1, 1, 8, 8) + 0.5).to(torch.complex64)
     rec = GradientConflict(tmp_path, 1)
@@ -1242,3 +1246,38 @@ def test_vf_setup_builds_marker_corruption_from_its_list_entry(monkeypatch) -> N
     )
     s._setup_strategy_specific_components()
     assert (s.loss_marker.lambda_l1, s.loss_marker.lambda_consistency) == (3.0, 0.4)
+
+
+def test_forward_model_keeps_each_coil_paired_with_itself() -> None:
+    """An identity generator returns the coils it was given, whatever their number."""
+    strat = _bare_vfs(torch.nn.Identity())
+    strat.simulator = SimpleNamespace(last_undersampling_mask=None)  # ty: ignore[invalid-assignment]
+    coils = torch.randn(2, 4, 8, 8, dtype=torch.complex64)
+    out = strat._forward_model(coils, coils)
+    assert torch.equal(out, coils)
+
+
+def test_a_failing_metric_raises_instead_of_leaving_val_psnr_alone() -> None:
+    strat = _vfs_with_phase_metrics()
+
+    def fail(*_a, **_k):
+        raise RuntimeError("metric broke")
+
+    strat.validation_metrics_computer = SimpleNamespace(compute=fail)
+    target = torch.complex(torch.randn(2, 1, 32, 32), torch.randn(2, 1, 32, 32))
+    with torch.no_grad(), pytest.raises(RuntimeError, match="metric broke"):
+        strat._score_at_current_twin(target, None, cache_visuals=False)
+
+
+def test_a_failed_field_score_raises_instead_of_dropping_the_metric() -> None:
+    """A swallowed error removed ``val_field_*`` from the report with no visible trace."""
+    s = _bare_vfs(SimpleNamespace(last_shift_estimate="not a tensor", last_field_estimate="no"))
+    s.simulator = SimpleNamespace(  # ty: ignore[invalid-assignment]
+        last_pe_shift_field=torch.zeros(1, 1, 8, 8), last_b0_field=torch.zeros(1, 1, 8, 8)
+    )
+    with pytest.raises(AttributeError):
+        s._score_field()
+    s.simulator.last_pe_shift_field = None  # ty: ignore[invalid-assignment]
+    with pytest.raises(AttributeError):
+        s._score_field(real_reference=True)
+    assert s._score_field(real_reference=False) == {}  # nothing to grade is not a failure

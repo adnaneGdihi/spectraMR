@@ -351,3 +351,11 @@ def test_validation_scores_the_loss_pass(monkeypatch: pytest.MonkeyPatch) -> Non
         want = strategy._score_at_current_twin(target)
     assert out["val_psnr"] == pytest.approx(want["val_psnr"], abs=1e-4)
     assert strategy._last_visual_pred is not None
+
+
+def test_the_marker_terms_and_noise_variance_are_the_strategys_own() -> None:
+    strategy, _ = _admm_with_spy(0)
+
+    names = [term.name for term in strategy._own_terms()]
+
+    assert names == ["loss_prior", "loss_marker", "noise_var"]

@@ -10,11 +10,11 @@ curriculum rule's base weight from) does not silently double-count them.
 
 from __future__ import annotations
 
+import types
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
-import types
-
 import torch
 
 from spectramr.infrastructure.training.loop_state import LoopState
@@ -183,6 +183,9 @@ class TestCoilMapsReachTheLosses:
         """Source-level, because constructing the strategy needs a built model."""
         import inspect
 
+        from spectramr.infrastructure.training.strategies.engine.reconstruction_parts import (
+            ReconstructionLossInputs,
+        )
         from spectramr.infrastructure.training.strategies.reconstruction import (
             ReconstructionTrainingStrategy,
         )
@@ -192,8 +195,9 @@ class TestCoilMapsReachTheLosses:
             "the strategy no longer threads the coil maps into the loss computer, so "
             "a term like coil_subspace_residual is invoked as (pred, target) and raises"
         )
-        step = inspect.getsource(ReconstructionTrainingStrategy._compute_losses_impl)
-        assert "self._loss_inputs(" in step and "**loss_context" in step, (
+        engine = inspect.getsource(ReconstructionTrainingStrategy._step_engine)
+        adapter = inspect.getsource(ReconstructionLossInputs.adapt)
+        assert "split=self._loss_inputs" in engine and "**loss_context" in adapter, (
             "the threaded kwargs no longer reach compute()"
         )
 
@@ -411,7 +415,7 @@ class TestArmFValidationReadsTheCoilManifold:
         reps = [rep() for _ in range(4)]
         reference = (reps[2] + reps[3]) / 2
         subject = tio.Subject(input=image(reps[0]), target=image(reference),
-                              kspace=image(reference), input_alt=image(reps[1]))
+                              kspace=image(reference), input_alt=image(reps[1]), heldout_a=image(reps[3]))
         return ESPIRiTSensitivityTransform(acs_size=24, keys=["input"])(subject)
 
     def test_every_declared_metric_fires_with_its_closed_form(self) -> None:
@@ -738,9 +742,38 @@ class TestNoDiffusionTimestepsOnTheGenericForward:
             GenerativeRefinerStrategy,
             UlfDpsStrategy,
         ):
-            for hook in ("_compute_losses_impl", "_validation_forward"):
-                owner = getattr(cls, hook).__qualname__.split(".")[0]
-                assert owner == cls.__name__, f"{cls.__name__}.{hook} is inherited"
+            owner = cls._validation_forward.__qualname__.split(".")[0]
+            assert owner == cls.__name__, f"{cls.__name__}._validation_forward is inherited"
+            self._check_own_draw(cls)
+
+    @staticmethod
+    def _check_own_draw(cls: type) -> None:
+        """The net is told the ``t`` its input was noised at, and ``t`` is a fresh draw."""
+        from spectramr.infrastructure.training.step_io import TrainingStepInput
+        from spectramr.infrastructure.training.strategies.eps_matching import (
+            make_alphas_cumprod,
+            q_sample,
+        )
+        from tests.unit.infrastructure.training.strategies._inline_step import inline_strategy
+
+        acp = make_alphas_cumprod(1000)
+        host = inline_strategy(
+            cls,
+            None,
+            _alphas_cumprod=lambda device, dtype: acp,
+            _db_residual=False,
+            _fgd_guidance_prob=0.0,
+        )
+        x0 = torch.rand(8, 1, 4, 4)
+        batch = {"input": x0, "target": x0, "field_strength_target": torch.full((8,), 7.0)}
+        step = TrainingStepInput(input_batch=batch, target_batch=x0, epoch=0, iteration=0)
+        torch.manual_seed(0)
+        first, second = host._step_inputs(step), host._step_inputs(step)
+        t = first.forward_kwargs["timesteps"]
+        assert t.shape == (8,) and t.unique().numel() > 1, cls.__name__
+        assert not torch.equal(t, second.forward_kwargs["timesteps"]), cls.__name__
+        noise = first.batch_context.get("noise", first.batch_context["target"])
+        torch.testing.assert_close(first.model_input, q_sample(x0, t, noise, acp))
 
 
 def test_the_step_lives_on_a_baseless_mixin_so_composition_adds_no_depth() -> None:
@@ -869,6 +902,21 @@ class TestTheLossComputerComponentsReachTheCsv:
 
         class _Declares(_ReplacesTheStep):
             forwards_loss_components = True
+
+        class _AddsTerms(ReconstructionTrainingStrategy):
+            def _plan_step(self, step):
+                return step, ()
+
+        class _InheritsTerms(_AddsTerms):
+            pass
+
+        for cls in (_AddsTerms, _InheritsTerms, _ReplacesTheStep):
+            assert not cls.runs_plain_step()
+            assert cls.forwards_loss_components is False
+            assert object.__new__(cls)._validation_loss(None, None, None, {}, None) is NotImplemented
+        assert _KeepsTheStep.runs_plain_step()
+        assert object.__new__(_KeepsTheStep).applies_declared_post_model()
+        assert not object.__new__(_AddsTerms).applies_declared_post_model()
 
         assert _KeepsTheStep.forwards_loss_components is True
         assert _ReplacesTheStep.forwards_loss_components is False
@@ -1082,6 +1130,26 @@ def test_a_generator_that_reads_the_acquisition_gets_the_batch_context() -> None
     assert strategy._forward_reads_batch_context() is False
 
 
+def test_a_forward_that_names_the_measurement_gets_the_batch_context() -> None:
+    """``varnet`` runs its DC inside the cascade, so it has no ``dc_layer``; its validation
+    context held no k-space or mask and every DC step was skipped."""
+    from spectramr.models.generators.unrolled_reconstruction_generator import (
+        VariationalNetworkGenerator,
+    )
+
+    class _OpenForward(torch.nn.Module):
+        def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+            return x
+
+    strategy = object.__new__(ReconstructionTrainingStrategy)
+    strategy.dc_layer = None
+    varnet = VariationalNetworkGenerator(in_channels=2, out_channels=2, num_stages=1)
+    strategy.env = SimpleNamespace(generator=varnet)  # ty: ignore[invalid-assignment]
+    assert strategy._forward_reads_batch_context() is True
+    strategy.env = SimpleNamespace(generator=_OpenForward())  # ty: ignore[invalid-assignment]
+    assert strategy._forward_reads_batch_context() is False
+
+
 @pytest.mark.parametrize(("solver", "graded_on"), [(False, "raw"), (True, "transformed")])
 def test_only_a_solver_changes_the_validation_objective(solver: bool, graded_on: str) -> None:
     """A generator without ``reads_acquisition`` scores the raw pair, as before."""
@@ -1149,3 +1217,40 @@ def test_a_solver_never_takes_the_kspace_bridge() -> None:
     strategy.env = SimpleNamespace(generator=_Solver())
     strategy._kspace_bridge = True
     assert strategy._needs_kspace_adjoint({}) is False
+
+
+class TestTheLesionMaskReachesTheLoss:
+    """``lesion_mask`` travels batch -> TrainingBatch -> loss inputs, in training and validation."""
+
+    def test_training_and_validation_hand_the_batch_mask_to_the_losses(self) -> None:
+        import torch
+
+        from spectramr.data.batch_types import BatchAdapter
+
+        helper = TestTheCoNEXLossMaskReachesTheLoss
+        collated, _ = helper._batch()
+        mask = torch.zeros(2, 1, 16, 32)
+        mask[0, :, 4:8, 4:8] = 1.0
+        batch = BatchAdapter.from_dict({**collated, "lesion_mask": mask})
+        strategy = helper()._strategy(helper._spy_loss())
+
+        context = strategy._prepare_batch_context(batch.input, batch.target, batch=batch)
+        _, loss_context = strategy._loss_inputs(batch.input, batch.target, context)
+        assert torch.equal(loss_context["lesion_mask"], mask)
+        assert "available" not in loss_context
+
+        marker = {"lesion_mask": False}
+        real = BatchAdapter.from_dict({**collated, "available": marker})
+        context = strategy._prepare_batch_context(real.input, real.target, batch=real)
+        assert strategy._loss_inputs(real.input, real.target, context)[1]["available"] == marker
+
+        seen: list = []
+
+        def compute(**kwargs):
+            seen.append(kwargs.get("lesion_mask"))
+            return SimpleNamespace(total=torch.zeros(()))
+
+        strategy.loss_computer = SimpleNamespace(compute=compute)
+        strategy.loop_state = types.SimpleNamespace(iteration=1, epoch=0)
+        strategy._validation_loss(batch.input, batch.target, batch.input * 0.5, {}, batch)
+        assert len(seen) == 1 and torch.equal(seen[0], mask)

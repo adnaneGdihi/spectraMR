@@ -27,11 +27,13 @@ from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.edm_training_strategy import (
     EDMTrainingStrategy,
 )
+from tests.utils.weight_table_stub import declared
 
 
 def _bare(recorder: dict) -> EDMTrainingStrategy:
     s = object.__new__(EDMTrainingStrategy)
     s.loop_state = LoopState()
+    s.config = SimpleNamespace(losses=declared(score_matching=1.0))
     s.device = torch.device("cpu")
     s._sigma_data = 0.5
     s._resolve_legacy_batch = lambda input_batch, kwargs: input_batch  # type: ignore[method-assign]
@@ -109,8 +111,8 @@ def test_edm_still_returns_its_loss() -> None:
 
     losses = s._compute_losses_impl(input_batch={"target": clean}, target_batch=clean, epoch=0)
 
-    assert "loss_total" in losses and "loss_edm" in losses
-    assert torch.isfinite(losses["loss_total"])
+    assert "g_total_loss" in losses and "loss_edm" in losses
+    assert torch.isfinite(losses["g_total_loss"])
 
 
 def test_it_declares_its_own_loss_ownership() -> None:
@@ -129,14 +131,7 @@ def test_it_declares_its_own_loss_ownership() -> None:
 
 
 def _image_cfg(weight: float) -> SimpleNamespace:
-    entry = SimpleNamespace(name="l1", weight=weight, enabled=True, role="target")
-    return SimpleNamespace(
-        losses=SimpleNamespace(
-            image_losses=[entry],
-            # past warm-up: l1 is warm-up gated by default and the fold obeys the gate
-            reconstruction=SimpleNamespace(warmup_iterations=0, warmup_losses=None),
-        )
-    )
+    return SimpleNamespace(losses=declared(l1=weight, score_matching=1.0))
 
 
 class _RecordingLoss:
@@ -158,7 +153,7 @@ def test_edm_declared_image_loss_is_folded_onto_the_denoised_estimate() -> None:
     s_off = _bare({})
     s_off.config = _image_cfg(weight)
     loss_off = s_off._compute_losses_impl(input_batch={"target": clean}, target_batch=clean)[
-        "loss_total"
+        "g_total_loss"
     ]
 
     torch.manual_seed(0)
@@ -172,7 +167,7 @@ def test_edm_declared_image_loss_is_folded_onto_the_denoised_estimate() -> None:
     ((pred, target),) = l1.calls
     assert torch.equal(target, clean), "the declared term compares the denoised estimate to clean"
     expected = weight * (pred - clean).abs().mean()
-    assert torch.allclose(out["loss_total"] - loss_off, expected)
+    assert torch.allclose(out["g_total_loss"] - loss_off, expected)
 
 
 def test_edm_fold_ignores_terms_not_declared_as_image_losses() -> None:
@@ -233,7 +228,7 @@ def test_validation_runs_the_denoiser_training_trains_with_its_preconditioning()
     # The same generator drives a near-zero training loss: validation and training share one denoiser.
     s._edm_schedule = SimpleNamespace(sample_sigma=lambda b, device: torch.full((b,), 0.7))
     loss = s._compute_losses_impl(input_batch={"target": clean}, target_batch=clean, epoch=0)
-    assert float(loss["loss_total"]) < 1e-6
+    assert float(loss["g_total_loss"]) < 1e-6
 
 
 def test_validation_noise_is_seeded_per_batch_and_leaves_the_training_stream_alone() -> None:
@@ -246,3 +241,28 @@ def test_validation_noise_is_seeded_per_batch_and_leaves_the_training_stream_alo
     assert torch.equal(torch.get_rng_state(), before)
     torch.manual_seed(4)
     assert torch.equal(a, s._generate_validation_prediction(clean, clean, t, None, {"batch_idx": 2}))
+
+
+def test_the_edm_arm_network_reads_its_noise_level_and_a_blind_one_is_refused() -> None:
+    """The arm's UNet had no ``time_dim``: it dropped ``c_noise`` and fitted every sigma alike."""
+    from pathlib import Path
+
+    import yaml
+
+    from spectramr.models._v6_1_registrations import GenericDiffusion
+
+    root = Path(__file__).resolve().parents[5]
+    arm = root / "experiments/inprogress/diffusion/exp_edm_baseline.yaml"
+    backbone = yaml.safe_load(arm.read_text())["model"]["model_kwargs"]["backbone"]
+    backbone["params"]["base_channels"] = 8
+    net = GenericDiffusion(backbone=backbone).eval()
+    x = torch.randn(1, 1, 32, 32)
+    with torch.no_grad():
+        low, high = (net(x, torch.tensor([c])) for c in (-1.5, 1.0))
+    assert (low - high).abs().mean() > 1e-4
+
+    del backbone["params"]["time_dim"]
+    s = _bare({})
+    s.env.generator = GenericDiffusion(backbone=backbone)  # ty: ignore[invalid-assignment]
+    with pytest.raises(ValueError, match="time_dim"):
+        s._compute_losses_impl(target_batch=x)

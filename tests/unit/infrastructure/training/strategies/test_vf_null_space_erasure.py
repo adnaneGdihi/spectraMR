@@ -11,9 +11,11 @@ from pydantic import ValidationError
 
 from spectramr.config.schemas.training.null_space_erasure import NullSpaceErasureConfig
 from spectramr.infrastructure.physics.null_space_erasure import NullSpaceMarkerEraser
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies import simulator_builder
 from spectramr.infrastructure.training.strategies import virtual_fiducial_strategy as vfs
 from spectramr.infrastructure.training.strategies.vf_null_space import NullSpaceErasureHook
+from tests.utils.weight_table_stub import weight_table
 
 _H = 16
 
@@ -118,6 +120,8 @@ def test_validation_runs_one_pass_for_losses_and_scores(monkeypatch) -> None:
     s._lambda_marker = 0.0
     s._live_or_static_weight = lambda name, static: static
     s._score_field = lambda **k: {}
+    s.loop_state = LoopState()
+    s._loss_weight_table = weight_table({})
     target = torch.rand(1, 1, _H, _H, dtype=torch.complex64) + 1.0
 
     out = s._validation_step_body(target, target)
@@ -125,8 +129,7 @@ def test_validation_runs_one_pass_for_losses_and_scores(monkeypatch) -> None:
     assert (len(draws), len(forwards)) == (1, 1)
     ((pred, clean),) = scored
     mse = torch.nn.functional.mse_loss(pred.abs(), clean.abs())
-    span = clean.abs().max() - clean.abs().min() + 1e-8
-    assert out["val_psnr"] == pytest.approx(float(10 * torch.log10(span**2 / (mse + 1e-10))))
+    assert out["val_psnr"] == pytest.approx(float(-10 * torch.log10(mse)), abs=1e-4)
 
 
 def test_a_loss_that_draws_the_twin_again_runs_after_the_scores(monkeypatch) -> None:

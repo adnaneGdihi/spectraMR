@@ -140,6 +140,8 @@ class TestHFENPerSlice:
         assert torch.isnan(zero_batch)
         target[0] = 0.0
         assert float(HFENMetric()(pred, target)) == pytest.approx(0.5, rel=1e-5)
+        target[0] = 1e-10 * torch.rand_like(target[0])  # residue in air, not edges
+        assert float(HFENMetric()(pred, target)) == pytest.approx(0.5, rel=1e-5)
 
     def test_depth_last_volume_is_scored_per_depth_slice(self):
         target = self._slices().permute(1, 2, 3, 0).unsqueeze(0)  # [1, 1, H, W, D=2]

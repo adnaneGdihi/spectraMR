@@ -31,3 +31,15 @@ def test_unfinished_uses_run_summary_for_running_arms(tmp_path):
     assert "missing" in _unfinished("running", tmp_path)
     (tmp_path / "run_summary.json").write_text(json.dumps({"success": True}))
     assert _unfinished("running", tmp_path) is None
+
+
+def test_summary_reports_finished():
+    from spectramr.infrastructure.orchestration.campaign_inference_checks import (
+        summary_reports_finished,
+    )
+
+    assert summary_reports_finished({"success": True})
+    assert not summary_reports_finished({"success": True, "wall_clock_yield": True})
+    assert not summary_reports_finished({"success": "yes"})
+    assert not summary_reports_finished(None)
+    assert not summary_reports_finished([])

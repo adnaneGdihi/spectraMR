@@ -15,6 +15,7 @@ import torch
 from spectramr.infrastructure.training.strategies.inverse_bloch_phase_strategy import (
     InverseBlochPhaseStrategy,
 )
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 
 
 def test_phase_residual_smoothness_zero_for_constant_field() -> None:
@@ -56,7 +57,7 @@ def test_docstrings_disclaim_inverse_bloch_forward_model() -> None:
 # --- D10: the phase-smoothness prior must not be silently skipped -----------
 
 
-def _shell(monkeypatch, lam):
+def _shell(monkeypatch, lam, total_key="loss_total"):
     """Strategy shell with the parent loss stubbed, to isolate the guard."""
     import spectramr.infrastructure.training.strategies.inverse_bloch_phase_strategy as m
 
@@ -66,8 +67,7 @@ def _shell(monkeypatch, lam):
     monkeypatch.setattr(
         m.OneShotMultiParameterStrategy,
         "_compute_losses_impl",
-        lambda self, **kw: {"loss_total": torch.tensor(1.0)},
-        raising=False,
+        shared_step_stub(lambda self, **kw: {total_key: torch.tensor(1.0)}),
     )
     monkeypatch.setattr(
         m.InverseBlochPhaseStrategy,
@@ -105,3 +105,12 @@ def test_present_residual_still_adds_the_term(monkeypatch) -> None:
     batch = {"phase_residual": torch.zeros(1, 1, 4, 4)}
     out = s._compute_losses_impl(input_batch=batch)
     assert "loss_phase_smooth" in out
+
+
+@pytest.mark.parametrize("total_key", ["loss_total", "g_total_loss"])
+def test_the_prior_reaches_the_total_of_either_route(monkeypatch, total_key) -> None:
+    s = _shell(monkeypatch, 0.5, total_key)
+    ramp = torch.arange(4.0).view(1, 1, 1, 4).expand(1, 1, 4, 4)
+    out = s._compute_losses_impl(input_batch={"phase_residual": ramp})
+    assert out["loss_phase_smooth"] > 0
+    assert torch.equal(out[total_key], 1.0 + out["loss_phase_smooth"])

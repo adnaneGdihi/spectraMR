@@ -61,3 +61,28 @@ def test_the_audit_report_carries_the_plane_verdict(monkeypatch) -> None:
     report = audit_one._audit_report("arm.yaml", object())
     assert not report.passed
     assert report.errors[0].check_name == "plane_preflight"
+
+
+def test_the_real_side_of_a_mixed_arm_is_checked_too(monkeypatch) -> None:
+    from spectramr.config.schemas.data import DataConfigSchema
+
+    real = {"dataset_type": "m4raw", "loader": {"batch_size": 1}, "domain": {"target_channels": 8}}
+    data = DataConfigSchema(
+        dataset_type="scanner_twin",
+        loader={"batch_size": 1},
+        domain={"output": "kspace", "target_channels": 8},
+        mixed={"real_share": 0.5, "real": real},
+    )
+
+    class _Run(SimpleNamespace):
+        def model_copy(self, update):
+            return _Run(**{**vars(self), **update})
+
+    seen = []
+    monkeypatch.setattr(
+        DataPipelineDirector,
+        "preflight_plane",
+        lambda self, *a, **k: seen.append(self._config.data.dataset_type),
+    )
+    assert plane_preflight_result(_Run(data=data)).passed
+    assert seen == ["scanner_twin", "m4raw"]

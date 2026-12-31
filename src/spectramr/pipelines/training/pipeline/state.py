@@ -37,6 +37,7 @@ class PipelineRun:
     _parameter_free: Any = dataclasses.field(init=False)
     _resume_record: Any = dataclasses.field(init=False)
     resumed_early_stopping: Any = dataclasses.field(init=False)
+    resumed_condition_state: Any = dataclasses.field(init=False)
     start_iteration: Any = dataclasses.field(init=False)
     _per_case_sink: Any = dataclasses.field(init=False)
     _report_recorder: Any = dataclasses.field(init=False)

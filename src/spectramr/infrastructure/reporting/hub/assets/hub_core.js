@@ -1,4 +1,4 @@
-/* Hub core: shared state, filter bar, lazy data loading, tables.
+/* Hub core: shared state, filter bar, lazy data loading, absent sections.
    Data: window.XINDEX {runs, tests, directions, palette}; per-run files call XLOAD. */
 (function () {
   "use strict";
@@ -32,6 +32,7 @@
     return Object.keys(IX.directions)[0];
   }
   X.pickDefault = pickDefault;
+  X.PREFERRED = ["sense_psnr", "psnr", "sense_ssim", "ssim"];
 
   /* ---------- helpers ---------- */
   X.el = function (tag, attrs, html) {
@@ -57,10 +58,49 @@
     var p = X.dark() ? IX.palette.dark : IX.palette.light;
     return i < p.length ? p[i] : IX.palette.overflow;
   };
-  X.better = function (metric) { return IX.directions[metric] || null; };
+  X.better = function (metric) { return X.spec(metric).direction || null; };
+  X.spec = function (m) { return (IX.metrics || {})[m] || { label: m, unit: null }; };
+  X.name = function (m) { var s = X.spec(m); return s.label + (s.unit ? " (" + s.unit + ")" : ""); };
   X.label = function (m) {
     var d = X.better(m);
-    return m + (d === "higher" ? " ↑" : d === "lower" ? " ↓" : "");
+    return X.name(m) + (d === "higher" ? " ↑" : d === "lower" ? " ↓" : "");
+  };
+  X.metricOpts = function (ms) { return ms.map(function (m) { return [m, X.label(m)]; }); };
+  X.ckpt = function (t) {
+    var at = t.weights_iteration, w = t.weights || "checkpoint";
+    return at == null ? w : /^step_0*\d+$/.test(w) ? "step " + at : w + ", step " + at;
+  };
+  X.signed = function (v) { return v == null ? "" : (v > 0 ? "+" : v < 0 ? "−" : "") + X.fmt(Math.abs(+v.toPrecision(3))); };
+  // A metric's zero-filled counterpart: the same name first, then without the coil-combination prefix.
+  X.zf = function (row, m) {
+    var v = row["zf_" + m]; return v != null ? v : /^sense_/.test(m) && row["zf_" + m.slice(6)] != null ? row["zf_" + m.slice(6)] : null;
+  };
+  // On its own campaign page an arm drops the words every arm shares; the full name is the tooltip.
+  X.short = function (r) {
+    var m = (IX.campaigns || {})[r.campaign], s = PG.kind === "home" || !m || !m.short ? null : m.short[r.id];
+    return s ? s + r.label.slice(r.name.length) : r.label;
+  };
+  X.tiles = function (id, items) {
+    document.getElementById(id).innerHTML = items.filter(function (t) { return t && t[1] != null && t[1] !== ""; }).map(function (t) {
+      return "<div><dt>" + X.esc(t[0]) + "</dt><dd class='" + (t[3] || "") + "'>" + X.esc(t[1]) + "</dd>" + (t[2] ? "<dd class='sub'>" + X.esc(t[2]) + "</dd>" : "") + "</div>";
+    }).join("");
+  };
+
+  /* A section with nothing to show leaves the page and the nav, and is listed once at the end. */
+  var absent = {};
+  X.absent = function (id, why) {
+    var sec = document.getElementById(id);
+    if (!sec) return !why;
+    var li = document.querySelector(".toc a[href='#" + id + "']");
+    sec.hidden = !!why;
+    if (li) li.parentNode.hidden = !!why;
+    if (why) absent[id] = "<b>" + X.esc(sec.querySelector("h2").textContent) + ".</b> " + why; else delete absent[id];
+    var box = document.getElementById("x-absent"), ids = Object.keys(absent);
+    if (!box) { box = X.el("details", { id: "x-absent", class: "x-notes" }); document.querySelector("main").appendChild(box); }
+    box.hidden = !ids.length;
+    box.innerHTML = "<summary>" + ids.length + (ids.length === 1 ? " section has" : " sections have") + " no data here</summary><ul>" +
+      ids.map(function (i) { return "<li>" + absent[i] + "</li>"; }).join("") + "</ul>";
+    return !why;
   };
   X.layout = function (extra) {
     var base = {
@@ -68,6 +108,8 @@
       font: { family: getComputedStyle(document.body).fontFamily, color: X.tok("ink-2"), size: 12 },
       margin: { l: 60, r: 20, t: 30, b: 50 }, hovermode: "closest",
       legend: { orientation: "h", y: -0.2 },
+      modebar: { bgcolor: "rgba(0,0,0,0)", color: X.tok("rule-strong"), activecolor: X.tok("ink") },
+      hoverlabel: { bgcolor: X.tok("surface"), bordercolor: X.tok("rule-strong"), font: { color: X.tok("ink"), size: 12 } },
       xaxis: { gridcolor: X.tok("rule"), linecolor: X.tok("rule-strong"), zerolinecolor: X.tok("rule-strong"), automargin: true },
       yaxis: { gridcolor: X.tok("rule"), linecolor: X.tok("rule-strong"), zerolinecolor: X.tok("rule-strong"), automargin: true },
     };
@@ -80,7 +122,8 @@
     var node = document.getElementById(id);
     if (!traces.length) { Plotly.purge(node); node.innerHTML = "<p class='empty'>Nothing to plot for this selection.</p>"; return; }
     if (!node.classList.contains("js-plotly-plot")) node.innerHTML = "";
-    Plotly.react(node, traces, X.layout(layout), { responsive: true, displaylogo: false });
+    Plotly.react(node, traces, X.layout(layout), { responsive: true, displaylogo: false,
+      modeBarButtonsToRemove: ["select2d", "lasso2d", "autoScale2d", "zoomIn2d", "zoomOut2d"] });
   };
   X.select = function (opts, value, attrs) {
     return "<select " + (attrs || "") + ">" + opts.map(function (o) {
@@ -108,6 +151,11 @@
   /* ---------- filtering ---------- */
   X.campaigns = Array.from(new Set(IX.runs.map(function (r) { return r.campaign; }))).sort();
   X.campaignColour = {};
+  // Fixed per campaign, current ones first, so a filter never repaints the campaigns it keeps.
+  X.colourOrder = X.campaigns.slice().sort(function (a, b) {
+    var k = function (c) { return IX.runs.find(function (r) { return r.campaign === c; }).kind === "current" ? 0 : 1; };
+    return k(a) - k(b) || (a < b ? -1 : 1);
+  });
   X.visibleRun = function (r) {
     if (PG.run) return r.id === PG.run;
     if (PG.campaign) return r.campaign === PG.campaign;
@@ -130,7 +178,7 @@
   var seen = {};
   IX.runs.forEach(function (r) { var k = r.campaign + "/" + r.name; seen[k] = (seen[k] || 0) + 1; });
   IX.runs.forEach(function (r) { r.label = r.name + (seen[r.campaign + "/" + r.name] > 1 && r.started ? " (" + r.started.slice(5, 16).replace("T", " ") + ")" : ""); });
-  X.testLabel = function (t) { var r = X.runs[t.run]; return r.label + (X.state.variant === t.variant ? "" : " in " + t.variant); };
+  X.testLabel = function (t) { var r = X.runs[t.run]; return X.short(r) + (X.state.variant === t.variant ? "" : " in " + t.variant); };
   // Plotly merges equal category labels into one bar, so charts plot on unique keys and show labels.
   X.cats = function (rows) {
     var n = {}, out = rows.map(function (r) { n[r.name] = (n[r.name] || 0) + 1; return r.name; });
@@ -153,8 +201,7 @@
   var subs = [];
   X.on = function (fn) { subs.push(fn); };
   X.emit = function (why) {
-    var shown = Array.from(new Set(X.runsShown().map(function (r) { return r.campaign; }))).sort();
-    shown.forEach(function (c, i) { X.campaignColour[c] = X.colour(i); });
+    X.colourOrder.forEach(function (c, i) { X.campaignColour[c] = X.colour(PG.campaign ? 0 : i); });
     subs.forEach(function (fn) { try { fn(why); } catch (e) { X.fail(e); } });
   };
 
@@ -195,44 +242,6 @@
     var c = document.getElementById("x-f-count");
     if (c) c.textContent = X.runsShown().length + " runs, " + X.testsShown().length + " test rows";
   });
-
-  /* ---------- sortable table ---------- */
-  // cols: [{key, label, num, fmt(row)->html, dir}]; rows: objects; opts.pick(row)->run id
-  X.table = function (id, cols, rows, opts) {
-    var node = document.getElementById(id), st = (node._sort = node._sort || { key: opts.sortKey, asc: opts.asc });
-    var sorted = rows.slice().sort(function (a, b) {
-      var x = a[st.key], y = b[st.key];
-      if (x == null) return 1; if (y == null) return -1;
-      return (x > y ? 1 : x < y ? -1 : 0) * (st.asc ? 1 : -1);
-    });
-    var best = {};
-    cols.forEach(function (c) {
-      if (!c.dir) return;
-      var vals = rows.map(function (r) { return r[c.key]; }).filter(function (v) { return v != null; });
-      if (vals.length) best[c.key] = c.dir === "higher" ? Math.max.apply(null, vals) : Math.min.apply(null, vals);
-    });
-    var head = (opts.pick ? "<th></th>" : "") + cols.map(function (c) {
-      var arrow = st.key === c.key ? (st.asc ? " ▲" : " ▼") : "";
-      return "<th scope='col' data-k='" + c.key + "' class='x-sort" + (c.num ? " num" : "") + "'>" + X.esc(c.label) + arrow + "</th>";
-    }).join("");
-    var body = sorted.slice(0, opts.max || 500).map(function (r) {
-      var pick = opts.pick ? "<td><input type='checkbox' data-pick='" + X.esc(opts.pick(r)) + "'" + (X.state.picked.indexOf(opts.pick(r)) >= 0 ? " checked" : "") + " title='Overlay in training curves'></td>" : "";
-      return "<tr" + (r._flag ? " class='x-flag'" : "") + ">" + pick + cols.map(function (c) {
-        var v = r[c.key], cls = (c.num ? "num" : "") + (best[c.key] != null && v === best[c.key] ? " best" : "");
-        return "<td class='" + cls + "'>" + (c.fmt ? c.fmt(r) : X.esc(X.fmt(v))) + "</td>";
-      }).join("") + "</tr>";
-    }).join("");
-    node.innerHTML = rows.length
-      ? "<table class='tbl'><thead><tr>" + head + "</tr></thead><tbody>" + body + "</tbody></table>"
-      : "<p class='empty'>No rows for this selection.</p>";
-    node.querySelectorAll(".x-sort").forEach(function (th) {
-      th.onclick = function () {
-        var k = th.dataset.k; st.asc = st.key === k ? !st.asc : !(cols.find(function (c) { return c.key === k; }).dir === "higher");
-        st.key = k; X.table(id, cols, rows, opts);
-      };
-    });
-    node.querySelectorAll("[data-pick]").forEach(function (cb) { cb.onchange = function () { X.togglePick(cb.dataset.pick, cb.checked); }; });
-  };
 
   document.addEventListener("DOMContentLoaded", function () {
     filterBar();

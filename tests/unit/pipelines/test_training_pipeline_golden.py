@@ -185,7 +185,7 @@ def _poison_deferred(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         StepExecutor,
         "_guard_loss",
-        lambda self, loss, *, name, global_step: ensure_backward_ready(
+        lambda self, loss, *, name, global_step, **_: ensure_backward_ready(
             loss, name=name, global_step=global_step
         ),
     )

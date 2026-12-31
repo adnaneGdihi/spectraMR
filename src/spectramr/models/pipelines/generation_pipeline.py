@@ -57,6 +57,7 @@ from spectramr.config.schemas.enums import GeneratorTypes
 # is anchored at ``^``, so that would turn the gate green while leaving the
 # dependency in place -- the detector-blindness shape non-negotiable 15 exists
 # to prevent (#1183).
+from spectramr.models.construction.construct import construct_generator
 from spectramr.models.interfaces.device_movement import SupportsDeviceMovement
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.representations.slat import (
@@ -164,7 +165,6 @@ class TrellisPipeline(GenerationPipeline):
 
         """
         super().__init__(device_policy=device_policy, cpu_policy=cpu_policy)
-        self.factory = get_model_factory()
         self.generator_type = generator_type
         self.generator: IGenerator | None = None
         self.logger = logging.getLogger(__name__)
@@ -175,7 +175,7 @@ class TrellisPipeline(GenerationPipeline):
         """Ensure generator is loaded."""
         if self.generator is None:
             try:
-                generator = self.factory.create_generator(
+                generator = construct_generator(
                     self.generator_type,
                     in_channels=in_channels,
                     out_channels=out_channels,
@@ -357,7 +357,6 @@ class XDiffusionPipeline(GenerationPipeline):
 
         """
         super().__init__(device_policy=device_policy, cpu_policy=cpu_policy)
-        self.factory = get_model_factory()
         self.generator_type = generator_type
         self.generator: IGenerator | None = None
         self.logger = logging.getLogger(__name__)
@@ -368,7 +367,7 @@ class XDiffusionPipeline(GenerationPipeline):
         """Ensure generator is loaded."""
         if self.generator is None:
             try:
-                generator = self.factory.create_generator(
+                generator = construct_generator(
                     self.generator_type,
                     in_channels=in_channels,
                     out_channels=out_channels,
@@ -623,11 +622,3 @@ def create_3d_generation_pipeline(
     if pipeline_type == "hybrid":
         return Hybrid3DPipeline(device_policy=device_policy, cpu_policy=cpu_policy)
     raise ValueError(f"Unknown pipeline type: {pipeline_type}")
-
-
-# Factory function for getting model factory (for testing)
-def get_model_factory():
-    """Get model factory instance."""
-    from spectramr.models.factories.model_factory import get_model_factory
-
-    return get_model_factory()

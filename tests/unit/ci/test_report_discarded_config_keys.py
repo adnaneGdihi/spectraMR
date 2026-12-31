@@ -7,10 +7,10 @@ the same as a config that loaded and was clean, because both paths returned
 ``[]``. The roll-up then printed ``scanned N`` over both populations together.
 
 That is not hypothetical, and it is not confined to the corpus. Run against
-``src/spectramr/config/presets`` -- three YAMLs that ship *inside the package* --
+a directory of three presets that shipped inside the package
 the pre-fix tool printed:
 
-    scanned 3 config(s) under src/spectramr/config/presets
+    scanned 3 config(s) under <presets>
     0 declaration(s) SILENTLY DISCARDED across 0 key(s), in 0 arm(s)
       (none)
 
@@ -61,18 +61,18 @@ def _write(tmp_path: Path, name: str, text: str) -> Path:
 
 
 def _reference_plus_phantom_key(tmp_path: Path, name: str = "dirty.yaml") -> Path:
-    """The reference template with one key no schema field backs.
+    """The reference template with one dead key.
 
     Built by a YAML round-trip rather than a string splice: splicing after the
     first ``checkpoint:`` match lands at whatever indentation that line happens
     to have, which produced a file that did not parse -- i.e. a fixture that
     exercised the did-not-load path while claiming to exercise the dirty one.
-    `checkpoint` is `extra="ignore"`, so the key is dropped rather than refused.
+    `save_best` is one of its `DEAD_KEYS`, so it is dropped rather than refused.
     """
     import yaml
 
     doc = yaml.safe_load(_REFERENCE.read_text(encoding="utf-8"))
-    doc.setdefault("checkpoint", {})["no_such_key_at_all"] = 1
+    doc.setdefault("checkpoint", {})["save_best"] = 1
     return _write(tmp_path, name, yaml.safe_dump(doc, sort_keys=False))
 
 
@@ -100,12 +100,12 @@ class TestTheThreeStatesAreDistinguishable:
         assert isinstance(result, list)
 
     def test_a_discarded_key_is_reported_with_its_block(self, census, tmp_path) -> None:
-        """A key `CheckpointConfigSchema` does not declare is dropped: the block is
+        """A key of `CheckpointConfigSchema.DEAD_KEYS` is dropped: the block is
         `extra="ignore"`, so the declaration never reaches the run."""
         arm = _reference_plus_phantom_key(tmp_path)
         result = census.discarded_keys(arm)
         assert result is not None, "fixture must still load; only the key is bogus"
-        assert ("checkpoint", "no_such_key_at_all") in result
+        assert ("checkpoint", "save_best") in result
 
 
 class TestTheRollUpNamesTheUnreadFiles:

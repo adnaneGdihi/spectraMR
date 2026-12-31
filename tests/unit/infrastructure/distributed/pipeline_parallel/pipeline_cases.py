@@ -33,7 +33,7 @@ MAX_NORM = 0.05
 class _DC(nn.Module):
     def __init__(self) -> None:
         super().__init__()
-        self.lam = nn.Parameter(torch.tensor([0.7]))  # FSDP2 refuses 0-d parameters
+        self.lam = nn.Parameter(torch.tensor(0.7))  # 0-d: an FSDP2 stage holds it as [1]
 
     def forward(self, est, kspace, mask):
         image = torch.complex(est[:, 0], est[:, 1]).unsqueeze(1)
@@ -119,9 +119,9 @@ def _nc_pdnet():
 
 def _nc_pdnet_batch(g, size):
     from spectramr.infrastructure.physics.nufft_ops import NUFFTForwardModel
-    from spectramr.infrastructure.physics.trajectory_dispatch import get_trajectory
+    from spectramr_io.masks import trajectory
 
-    traj, dcf = get_trajectory("spiral", im_size=(16, 16))
+    traj, dcf = trajectory("spiral", (16, 16))
     truth = torch.randn(size, 1, 16, 16, generator=g, dtype=torch.complex64)
     samples = NUFFTForwardModel(im_size=(16, 16)).forward_project(truth, traj)
     kwargs = {"measured_kspace": samples, "trajectory": traj, "dcf": dcf}

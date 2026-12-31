@@ -26,18 +26,19 @@ from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.listed_loss_build import build_listed_losses
 from spectramr.infrastructure.training.strategies.loss_folding import scheduled_overrides
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
-from spectramr.models.losses.bloch_synth_losses import (
-    BlochSourceConsistencyLoss,
-    DispersionPriorLoss,
-)
+from spectramr.models.losses.registry import create_loss
+
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
+from .engine.terms import Term, graded_loss
 
 _SEGMENTER_BACKENDS = ("none", "label_dice")
 
@@ -64,7 +65,7 @@ class _IntensitySoftSegmenter(nn.Module):
         return -((x - self.centres) ** 2) / self.temp
 
 
-class BlochSynthesisStrategy(ReconstructionTrainingStrategy):
+class BlochSynthesisStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Relaxometry inversion + dispersion transport + SPGR resynthesis (idea 2.1)."""
 
     reads_raw_batch_target = True
@@ -127,8 +128,8 @@ class BlochSynthesisStrategy(ReconstructionTrainingStrategy):
                 "bloch_synth: the paired fidelity term needs losses.image_losses to declare "
                 "{name: l1, weight: ...}; it is no longer hard-coded to 1.0."
             )
-        self._source_loss = BlochSourceConsistencyLoss(weight=1.0)
-        self._dispersion_prior = DispersionPriorLoss(weight=1.0, lo=lo, hi=hi)
+        self._source_loss = create_loss("bloch_source_consistency", weight=1.0)
+        self._dispersion_prior = create_loss("dispersion_prior", weight=1.0, lo=lo, hi=hi)
         # require_segmenter follows availability: if we have one, demand it (no silent
         # no-op); if the arm turned seg off (weight 0), it is never called.
         self._seg_loss = self._build_seg_loss()
@@ -153,82 +154,78 @@ class BlochSynthesisStrategy(ReconstructionTrainingStrategy):
     def _scheduled(self) -> dict[str, float]:
         return scheduled_overrides(self)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):
-            raise ValueError(
-                "BlochSynthesisStrategy requires a mapping batch (dict/TrainingBatch) "
-                f"from the mrixfields multi_contrast dataset; got {type(batch)!r}."
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """Paired L1, source consistency and dispersion prior, the optional segmentation term."""
+        sched = self._scheduled()
+        own: list[LossTerm] = [
+            Term("loss_paired", graded_loss("l1"), "l1"),
+            Term(
+                "loss_bloch_source_consistency",
+                self._source_consistency,
+                sched.get("bloch_source_consistency", self._source_consistency_weight),
+            ),
+            Term(
+                "loss_dispersion_prior",
+                lambda ctx: self._dispersion_prior(ctx.prediction.intermediates[1]),
+                sched.get("dispersion_prior", self._dispersion_prior_weight),
+            ),
+        ]
+        weight = self._segmentation_weight(sched)
+        if weight > 0:
+            own.append(
+                Term(
+                    "loss_seg_consistency",
+                    lambda ctx: self._seg_loss(
+                        ctx.graded.pred, ctx.target, context={"segmenter": self._segmenter}
+                    ),
+                    weight,
+                )
             )
-        x = batch["input"]  # [B, C_src, H, W] multi-contrast source stack
-        y = batch["target"]  # [B, 1, H, W] target (7T)
-        b_s = batch["field_strength"]
+        own.append(Term("dispersion_beta_mean", self._record_beta, None))
+        return tuple(own)
+
+    def _segmentation_weight(self, sched: dict[str, float]) -> float:
+        """losses.segmentation_dice and training.bloch_synth must agree when both declare it."""
+        if self._weight_table.get("segmentation_dice") is not None:
+            return self._live_or_static_weight("segmentation_dice", self._seg_consistency_weight)
+        return sched.get(
+            "seg_consistency", sched.get("segmentation_dice", self._seg_consistency_weight)
+        )
+
+    def _source_consistency(self, ctx: StepContext) -> torch.Tensor:
+        """The source render against the first (T1w) channel: SPGR renders one contrast."""
+        return self._source_loss(ctx.prediction.intermediates[0], ctx.prepared.model_input[:, 0:1])
+
+    def _record_beta(self, ctx: StepContext) -> torch.Tensor:
+        self.last_dispersion_beta = ctx.prediction.intermediates[1].detach().mean()
+        return self.last_dispersion_beta
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
         b_t = batch.get("field_strength_target")
         if b_t is None:
             raise ValueError(
                 "BlochSynthesisStrategy needs 'field_strength_target' (set "
                 "data.expose_field_strength_target on the mrixfields dataset)."
             )
-        gen = self.env.generator
+        return PreparedInputs(
+            batch["input"],  # [B, C_src, H, W] multi-contrast source stack
+            batch_context={
+                "target": batch["target"],
+                "field_strength": batch["field_strength"],
+                "field_strength_target": b_t,
+            },
+        )
 
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        gen: Any = self.env.generator
+        x, context = prepared.model_input, prepared.batch_context
         params = gen.predict_parameters(x)  # (rho, T1_ref, T2, beta), grad-carrying
-        beta = params[3]
-        y_det = gen.render(params, b_t)
+        y_det = gen.render(params, context["field_strength_target"])
         resid = gen.opaque_residual(y_det, x)
         y_hat = (y_det + self._residual_weight * resid).clamp(0.0, 1.0)
-        y_src = gen.render(params, b_s)  # source-consistency (deterministic)
-
-        # Source acquisition proxy: first source contrast channel (SPGR renders one
-        # contrast). Documented reduction — the multi-contrast stack disambiguates the
-        # inversion; the resynthesis is graded against the T1w channel.
-        y_src_ref = x[:, 0:1]
-
-        loss_paired = F.l1_loss(y_hat, y)
-        loss_src = self._source_loss(y_src, y_src_ref)
-        loss_disp = self._dispersion_prior(beta)
-
-        sched = self._scheduled()
-        w_src = sched.get("bloch_source_consistency", self._source_consistency_weight)
-        w_disp = sched.get("dispersion_prior", self._dispersion_prior_weight)
-        # losses.segmentation_dice and training.bloch_synth must agree when both declare it.
-        if self._weight_table.get("segmentation_dice") is not None:
-            w_seg = self._live_or_static_weight("segmentation_dice", self._seg_consistency_weight)
-        else:
-            w_seg = sched.get(
-                "seg_consistency",
-                sched.get("segmentation_dice", self._seg_consistency_weight),
-            )
-
-        total = self._live_loss_weight("l1") * loss_paired + w_src * loss_src + w_disp * loss_disp
-        out: dict[str, torch.Tensor] = {
-            "loss_total": total,
-            "loss_paired": loss_paired.detach(),
-            "loss_bloch_source_consistency": loss_src.detach(),
-            "loss_dispersion_prior": loss_disp.detach(),
-        }
-        if w_seg > 0:
-            loss_seg = self._seg_loss(y_hat, y, context={"segmenter": self._segmenter})
-            total = total + w_seg * loss_seg
-            out["loss_total"] = total
-            out["loss_seg_consistency"] = loss_seg.detach()
-
-        # Fold declarative image losses (lpips/hfen/ms_ssim); inline l1 is skipped.
-        aux = self._apply_builder_image_losses(y_hat, y, out)
-        if aux is not None:
-            out["loss_total"] = out["loss_total"] + aux
-
-        with torch.no_grad():
-            self.last_dispersion_beta = beta.detach().mean()
-            out["dispersion_beta_mean"] = self.last_dispersion_beta
-        self._last_prediction = y_hat
-        self._last_target = y
-        return out
+        y_src = gen.render(params, context["field_strength"])
+        return Prediction(y_hat, intermediates=[y_src, params[3]])
 
     def validation_step(
         self,

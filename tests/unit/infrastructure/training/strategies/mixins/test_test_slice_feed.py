@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import nibabel as nib
 import pytest
 import torch
 
 from spectramr.infrastructure.training.strategies.mixins.test_slice_feed import (
+    _write_volumes,
     feed_test_slice_writer,
 )
 from spectramr.infrastructure.training.utils.metric_views import MetricViews
@@ -51,3 +55,9 @@ def test_the_input_goes_through_the_same_transform_as_the_prediction() -> None:
 
 def test_an_input_the_transform_cannot_place_is_left_out() -> None:
     assert _feed(torch.rand(1, 1, 4, 4))["input_view"] is None
+
+
+def test_a_folded_prediction_is_written_as_one_volume(tmp_path):
+    model = SimpleNamespace(primitives=lambda shape: {})
+    _write_volumes(tmp_path, model, torch.zeros(5, 1, 4, 3), 2)
+    assert nib.load(tmp_path / "case0002.nii.gz").shape == (4, 3, 5)

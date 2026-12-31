@@ -39,6 +39,7 @@ from spectramr.infrastructure.training.strategies.cross_contrast_kspace_diffusio
 from spectramr.infrastructure.training.strategies.diffusion import (
     DiffusionTrainingStrategy,
 )
+from tests.utils.weight_table_stub import declared
 
 
 class _RecordingGen:
@@ -61,7 +62,8 @@ def _identity_gen() -> _RecordingGen:
 def _make_strategy(gen: _RecordingGen) -> CrossContrastKspaceDiffusionStrategy:
     s = CrossContrastKspaceDiffusionStrategy.__new__(CrossContrastKspaceDiffusionStrategy)
     s.loop_state = LoopState()
-    s.env = types.SimpleNamespace(generator=gen)
+    s.config = types.SimpleNamespace(losses=declared(bridge_destination=1.0, bridge_residual=0.5))
+    s.env, s.device = types.SimpleNamespace(generator=gen), torch.device("cpu")
     return s
 
 
@@ -76,7 +78,7 @@ def _spy_on_parent(monkeypatch) -> list:
 
     def _spy(self, *args, **kwargs):
         calls.append((args, kwargs))
-        return {"loss_total": torch.zeros(())}
+        return {"g_total_loss": torch.zeros(())}
 
     monkeypatch.setattr(DiffusionTrainingStrategy, "_compute_losses_impl", _spy, raising=True)
     return calls
@@ -157,9 +159,9 @@ class TestPairedBatchStillTrains:
 
         assert parent_calls == []
         assert len(gen.calls) == 1
-        assert set(out) == {"loss_destination", "loss_residual", "loss_total"}
+        assert set(out) == {"loss_destination", "loss_residual", "g_total_loss"}
         assert all(torch.isfinite(v).all() for v in out.values())
-        assert torch.allclose(out["loss_total"], out["loss_destination"] + out["loss_residual"])
+        assert torch.allclose(out["g_total_loss"], out["loss_destination"] + 0.5 * out["loss_residual"])
 
     def test_contrast_idx_emits_per_contrast_diagnostics(self):
         # ``iteration`` defaults to 0, so the log-interval gate is open and the
@@ -419,7 +421,7 @@ class TestGeneratorDispatchIsIntrospectedNotSwallowed:
         # Reached, with two positional args and no kwarg -- the introspected
         # branch, not a TypeError that something caught.
         assert len(seen) == 1
-        assert torch.isfinite(out["loss_total"])
+        assert torch.isfinite(out["g_total_loss"])
 
     def test_a_generator_with_the_parameter_receives_it_even_when_the_batch_omits_it(
         self,
@@ -455,14 +457,7 @@ def test_it_declares_its_own_loss_ownership() -> None:
 
 
 def _image_cfg(weight: float) -> types.SimpleNamespace:
-    entry = types.SimpleNamespace(name="l1", weight=weight, enabled=True, role="target")
-    return types.SimpleNamespace(
-        losses=types.SimpleNamespace(
-            image_losses=[entry],
-            # past warm-up: l1 is warm-up gated by default and the fold obeys the gate
-            reconstruction=types.SimpleNamespace(warmup_iterations=0, warmup_losses=None),
-        )
-    )
+    return types.SimpleNamespace(losses=declared(l1=weight, bridge_destination=1.0, bridge_residual=0.5))
 
 
 class _RecordingLoss:
@@ -484,7 +479,7 @@ def test_declared_image_loss_folds_onto_the_destination_image_endpoint() -> None
     torch.manual_seed(7)
     off = _make_strategy(_identity_gen())
     off.env.losses = {}
-    loss_off = off._compute_losses_impl(input_batch=batch)["loss_total"]
+    loss_off = off._compute_losses_impl(input_batch=batch)["g_total_loss"]
 
     torch.manual_seed(7)
     on = _make_strategy(_identity_gen())
@@ -496,7 +491,7 @@ def test_declared_image_loss_folds_onto_the_destination_image_endpoint() -> None
     assert "loss_l1" in out
     ((pred, target),) = l1.calls
     assert torch.allclose(target, ifft2c(batch["kspace_target"]).abs())
-    assert torch.allclose(out["loss_total"] - loss_off, weight * (pred - target).abs().mean())
+    assert torch.allclose(out["g_total_loss"] - loss_off, weight * (pred - target).abs().mean())
     assert pred.shape == target.shape
 
 
@@ -529,7 +524,7 @@ def test_image_domain_bridges_rss_magnitudes_and_folds_l1_unbridged() -> None:
     assert args[0].shape == (2, 1, 8, 8) and not torch.is_complex(args[0])
     ((_pred, target),) = l1.calls
     assert torch.equal(target, batch["target"][..., 0])
-    assert "loss_l1" in out and torch.isfinite(out["loss_total"])
+    assert "loss_l1" in out and torch.isfinite(out["g_total_loss"])
 
 
 def test_image_domain_source_is_the_loader_combined_image(declared) -> None:

@@ -135,8 +135,7 @@ def test_melt_drops_all_nan_metric_columns(tmp_path):
 
     melted = _melt_metrics_csv(csv, "train", "r", "m")
     metrics = set(melted["metric"].unique())
-    assert "g_total_loss" in metrics
-    assert "val_loss" not in metrics
+    assert metrics == {"loss"}
 
 
 def test_the_rerun_test_pass_is_read_in_preference_and_named(tmp_path):

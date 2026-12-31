@@ -13,11 +13,10 @@ from typing import Any
 from torch import Tensor
 
 from spectramr.infrastructure.reporting.ensemble_reducer import variance_map_per_scan
-from spectramr.infrastructure.reporting.test_split.slice_writer import _UNSAFE, _cell
+from spectramr.infrastructure.reporting.test_split.slice_writer import case_stems
 from spectramr.infrastructure.training.validation_rows import batch_identifiers
 
 VARIANCE_SUBDIR = "variance_maps"
-_ID_KEYS = ("subject_id", "contrast", "file_id", "slice_index")
 
 
 class VarianceMapWriter:
@@ -33,9 +32,8 @@ class VarianceMapWriter:
         """``members`` is ``[N, B, ...]`` in the domain the metrics grade."""
         n = members.shape[1]
         ids = batch_identifiers(batch_data, n) if batch_data is not None else {}
-        for k in range(n):
-            stem = "_".join(v for v in (_cell(ids.get(key), k, n) for key in _ID_KEYS) if v)
-            name = f"{_UNSAFE.sub('-', stem) or 'batch'}_{rung}_b{batch_index}_{k}"
+        for k, stem in enumerate(case_stems(ids, n, "batch")):
+            name = f"{stem}_{rung}_b{batch_index}_{k}"
             self.paths.append(variance_map_per_scan(members[:, k], name, self.out_dir))
 
 

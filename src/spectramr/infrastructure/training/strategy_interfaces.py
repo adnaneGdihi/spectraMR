@@ -18,38 +18,6 @@ from spectramr.infrastructure.training.nonfinite_monitor import (
 )
 
 
-class ILossComputer(ABC):
-    """Interface for computing losses in training strategies."""
-
-    @abstractmethod
-    def compute_loss(
-        self,
-        lr_reals: torch.Tensor,
-        hr_reals: torch.Tensor,
-        hr_fakes: torch.Tensor,
-        discriminator_outputs: dict[str, torch.Tensor] | None = None,
-        **kwargs,
-    ) -> dict[str, torch.Tensor]:
-        """Compute loss for a training step.
-
-        Args:
-            lr_reals: Low-resolution real images
-            hr_reals: High-resolution real images
-            hr_fakes: High-resolution fake images
-            discriminator_outputs: Optional discriminator outputs
-            **kwargs: Additional arguments for specific loss types
-
-        Returns:
-            Dictionary of loss components
-
-        """
-        raise NotImplementedError(
-            "The `compute_loss` method must be implemented by subclasses of "
-            "ILossComputer. This method is responsible for calculating the "
-            "total loss for a given training step.",
-        )
-
-
 class IStepPolicy(ABC):
     """Who owns the backward pass, the optimizer step, and their bookkeeping.
 

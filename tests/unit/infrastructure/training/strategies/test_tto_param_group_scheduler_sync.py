@@ -101,3 +101,15 @@ def test_shared_scheduler_object_not_double_appended() -> None:
 def test_no_schedulers_is_noop() -> None:
     _sync({}, 1e-3)  # must not raise
     _sync(None, 1e-3)  # must not raise
+
+
+def test_a_group_added_to_one_optimizer_leaves_the_other_scheduler_alone() -> None:
+    """CycleGAN adds a group to ``opt_g`` and then one to ``opt_d``, each with its scheduler."""
+    opts = {name: _model_opt()[1] for name in ("opt_g", "opt_d")}
+    scheds = {n: CosineAnnealingWarmRestarts(o, T_0=5) for n, o in opts.items()}
+    for opt in opts.values():
+        opt.add_param_group({"params": [torch.nn.Parameter(torch.zeros(1))]})
+        _sync(scheds, 1e-4)
+    for sched in scheds.values():
+        assert len(sched.base_lrs) == 2
+        sched.step()

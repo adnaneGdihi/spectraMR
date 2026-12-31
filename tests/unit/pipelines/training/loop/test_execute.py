@@ -17,6 +17,9 @@ def _stub_setup(monkeypatch, order: list[str]) -> None:
         "check_validation_gate",
         "build_data_iter",
         "build_loop_services",
+        "build_condition_controller",
+        "note_probe_epoch",
+        "drive_condition_controller",
     ):
         monkeypatch.setattr(execute, name, lambda ctx: None)
 

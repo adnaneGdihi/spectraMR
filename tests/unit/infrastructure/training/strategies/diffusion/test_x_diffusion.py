@@ -21,7 +21,7 @@ _CONDITIONING = (
     "_setup_cross_modal_conditioning",
     "_resolve_condition_forward_kwarg",
 )
-_OBJECTIVE = ("_compute_losses_impl", "_validation_generator_forward")
+_OBJECTIVE = ("_validation_generator_forward",)
 
 
 def test_the_class_is_owned_by_its_own_module() -> None:
@@ -48,6 +48,5 @@ def test_static_helpers_stay_callable_on_the_class_and_the_instance() -> None:
 
 
 def test_getsource_of_a_bound_member_is_the_real_body() -> None:
-    src = inspect.getsource(XDiffusionTrainingStrategy._compute_losses_impl)
-    assert "def _compute_losses_impl(" in src
-    assert "def _validation_generator_forward(" in inspect.getsource(x_diffusion_objective)
+    src = inspect.getsource(XDiffusionTrainingStrategy._validation_generator_forward)
+    assert "def _validation_generator_forward(" in src

@@ -1,9 +1,9 @@
 """The registries a child node's ``type`` resolves through, behind one small protocol.
 
 A slot (``models/child_slots.py``) names its registry by key. ``model`` is the model
-registry: a generator is built by the model factory, a discriminator by its own primitive,
-so a child goes through the same constructor route a top-level model does. ``forward_process``
-is the cold-diffusion forward processes, each with a pydantic params model.
+registry, built by ``models/construction``, so a child goes through the same constructor route
+a top-level model does. ``forward_process`` is the cold-diffusion forward processes, each with
+a pydantic params model.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ class ChildRegistry(Protocol):
 
 
 class _ModelRegistry:
-    """``model``: the registered models, built as the model factory builds a top-level one."""
+    """``model``: the registered models, built as a top-level one is."""
 
     name = "model"
 
@@ -56,16 +56,16 @@ class _ModelRegistry:
         return str(MODEL_REGISTRY[type_]["role"])
 
     def schema(self, type_: str) -> ConstructorSchema:
-        self.names()
         return model_constructor_schema(type_)
 
     def build(self, type_: str, kwargs: Mapping[str, Any], *, role: str) -> Any:
-        from spectramr.models.factories.model_factory import get_model_factory
+        from spectramr.models.construction.construct import (
+            construct_discriminator,
+            construct_generator,
+        )
 
-        factory = get_model_factory()
-        if role == "discriminator":
-            return factory.create_discriminator(type_, **kwargs)
-        return factory.create_generator(type_, **kwargs)
+        construct = construct_discriminator if role == "discriminator" else construct_generator
+        return construct(type_, **kwargs)
 
 
 class _ForwardProcessRegistry:

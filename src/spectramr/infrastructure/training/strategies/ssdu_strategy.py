@@ -22,6 +22,8 @@ from spectramr.infrastructure.physics.coil_noise_fit import sigma_from_kspace_ba
 from spectramr.infrastructure.physics.coil_noise_model import injection_coil_factor
 from spectramr.infrastructure.physics.multicoil_ei_operator import interleaved_to_complex
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.infrastructure.training.strategies.earlier_scan import EarlierScanMixin
 from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
@@ -40,7 +42,9 @@ from spectramr.infrastructure.training.strategies.ssdu_objective import (
     check_loss_pairing,
     split_options,
     split_record,
-    ssdu_objective,
+    ssdu_losses,
+    ssdu_reconstruct,
+    ssdu_split,
 )
 from spectramr.infrastructure.training.strategies.ssdu_validation import (
     ssdu_validation_forward,
@@ -48,12 +52,16 @@ from spectramr.infrastructure.training.strategies.ssdu_validation import (
     ssdu_zero_filled_metrics,
 )
 
+from .engine import LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import ValueTerm
+
 logger = logging.getLogger(__name__)
 
 __all__ = ["SSDUReconstructionStrategy", "inject_noisier_kspace", "split_acquired_mask"]
 
 
-class SSDUReconstructionStrategy(ReconstructionTrainingStrategy):
+class SSDUReconstructionStrategy(InlineObjectiveMixin, EarlierScanMixin, ReconstructionTrainingStrategy):
     """Reference-free reconstruction via SSDU k-space self-supervision."""
 
     capabilities = replace(
@@ -113,12 +121,12 @@ class SSDUReconstructionStrategy(ReconstructionTrainingStrategy):
         self.n_coils = int(cfg.n_coils)
         self.alpha = float(cfg.alpha)
         self.score_structural_zeros = bool(cfg.score_structural_zeros)
+        self._accept_earlier_scan(cfg.earlier_scan)
 
         # 'robust_ssdu' advertises the Noisier2Noise correction: refuse it with the correction off.
         from spectramr.infrastructure.training.strategy_factory import declared_strategy_key
 
-        training_mode = declared_strategy_key(self.config)
-        if training_mode == "robust_ssdu" and not self.noisier2noise:
+        if declared_strategy_key(self.config) == "robust_ssdu" and not self.noisier2noise:
             raise ValueError(
                 "strategy 'robust_ssdu' requires "
                 "ssdu.noisier2noise_correction=true; use 'ssdu' for vanilla SSDU."
@@ -219,17 +227,32 @@ class SSDUReconstructionStrategy(ReconstructionTrainingStrategy):
             return sigma.view(-1, *([1] * (y.dim() - 1)))
         return torch.as_tensor(float(self.noise_std), dtype=y.real.dtype, device=y.device)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch_context = self._prepare_batch_context(input_batch, target_batch, **kwargs)
-        return self._ssdu_objective(
-            batch_context, target_batch, self._rng, kwargs.get("batch"), declare_input=True
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """Every built ``*ssdu*`` loss at its live weight, which is also what its column logs."""
+
+        def term(name: str, loss: Any) -> LossTerm:
+            return ValueTerm(
+                name,
+                lambda ctx: loss(
+                    ctx.graded.pred,
+                    ctx.graded.target,
+                    ctx.prepared.batch_context["ssdu_split"].loss_context,
+                ),
+            )
+
+        return tuple(term(name, loss) for name, loss in ssdu_losses(self).items())
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        context = self._training_context(step.input_batch, step.target_batch, **step.extras)
+        split = ssdu_split(self, context, self._rng, step.extras.get("batch"))
+        return PreparedInputs(
+            split.source,
+            batch_context={"target": step.target_batch, "context": context, "ssdu_split": split},
         )
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        context, split = prepared.batch_context["context"], prepared.batch_context["ssdu_split"]
+        return Prediction(ssdu_reconstruct(self, context, split, declare_input=True))
 
     def _validation_loss(
         self,
@@ -241,29 +264,6 @@ class SSDUReconstructionStrategy(ReconstructionTrainingStrategy):
     ) -> torch.Tensor:
         """The training objective on the validation measurement, a held-out split of Omega."""
         return ssdu_validation_loss(self, target_batch, batch_context, batch_data)
-
-    def _ssdu_objective(
-        self,
-        batch_context: dict[str, Any],
-        target_batch: torch.Tensor,
-        generator: torch.Generator | None,
-        batch: Any,
-        *,
-        declare_input: bool = False,
-        split_generators: Any = None,
-        noise_generators: Any = None,
-    ) -> dict[str, torch.Tensor]:
-        """Split, (corrupt,) reconstruct and score: the one owner of the SSDU loss."""
-        return ssdu_objective(
-            self,
-            batch_context,
-            target_batch,
-            generator,
-            batch,
-            declare_input=declare_input,
-            split_generators=split_generators,
-            noise_generators=noise_generators,
-        )
 
     def validation_step(
         self,

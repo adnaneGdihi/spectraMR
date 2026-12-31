@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -11,7 +11,13 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from spectramr.data.readers.records import READ_ATTR_KEYS, ArrayHeader, RawRecord, ReadAttrs
+from spectramr.data.readers.records import (
+    READ_ATTR_KEYS,
+    ArrayHeader,
+    Place,
+    RawRecord,
+    ReadAttrs,
+)
 from spectramr.data.readers.selector import (
     FLOAT_DTYPES,
     MODES,
@@ -24,6 +30,7 @@ from spectramr.data.readers.selector import (
 ReadFn = Callable[[Path, "Selector", "Tensor | None"], "RawRecord"]
 SniffFn = Callable[[Path], bool]
 HeadersFn = Callable[[Path], "tuple[ArrayHeader, ...]"]
+PlacesFn = Callable[[Path], "Mapping[str | None, Place | None]"]
 
 
 @dataclass(frozen=True)
@@ -38,6 +45,8 @@ class ReaderSpec:
     headers: HeadersFn | None = None
     takes_float_dtype: bool = False
     takes_mode: bool = False
+    #: Shape and affine of each volume of a file, for a format that says where its voxels lie.
+    places: PlacesFn | None = None
 
 
 _READERS: dict[str, ReaderSpec] = {}
@@ -55,11 +64,13 @@ def register_reader(
     headers: HeadersFn | None = None,
     takes_float_dtype: bool = False,
     takes_mode: bool = False,
+    places: PlacesFn | None = None,
 ) -> Callable[[ReadFn], ReadFn]:
     """Register ``fn`` under ``name`` for the lower-case ``extensions`` and an optional sniffer.
 
     ``claims`` is a content test that wins over the extension (ISMRMRD inside ``.h5``).
-    ``headers`` lists every array the file stores without decoding voxels.
+    ``headers`` lists every array the file stores without decoding voxels, and ``places`` says where
+    its volumes lie.
     """
 
     def decorate(fn: ReadFn) -> ReadFn:
@@ -78,6 +89,7 @@ def register_reader(
             headers,
             takes_float_dtype=takes_float_dtype,
             takes_mode=takes_mode,
+            places=places,
         )
         _READERS[name] = spec
         _BY_EXTENSION.update(dict.fromkeys(extensions, name))
@@ -121,6 +133,16 @@ def resolve_reader(path: str | Path) -> ReaderSpec:
             f"registered readers: {registered_readers()}"
         )
     return _READERS[name]
+
+
+def places_reader(path: str | Path) -> PlacesFn | None:
+    """The ``places`` of the format of ``path``, None for one without. By extension, else by content."""
+    p = Path(path)
+    name = None if p.is_dir() else _BY_EXTENSION.get(_extension(p))
+    if name is not None:
+        return _READERS[name].places
+    placed = (s for s in _READERS.values() if s.places is not None)
+    return next((s.places for s in placed if s.sniff is not None and s.sniff(p)), None)
 
 
 def read(

@@ -1,11 +1,9 @@
 """SPGR / spin-echo signal models — small differentiable Bloch decoders.
 
-Plan: TODO/integration_plan_ulf_cheap_fast_mri.md §3 (bloch_bottleneck) /
-       §4 (cycle_bloch_digital_twin).
+Plan: TODO/integration_plan_ulf_cheap_fast_mri.md §3 (bloch_bottleneck).
 
 Provides closed-form magnitude expressions for the two pulse families
-used by the v6.3 ``bloch_bottleneck`` and
-``cycle_bloch_digital_twin`` strategies:
+used by the v6.3 ``bloch_bottleneck`` strategy:
 
 - :func:`spgr_signal` — SPGR steady state ``M0 (1−E1) sin α / (1 − E1 cos α)``
   with ``E1 = exp(-TR/T1)`` and an optional ``T2*`` modulation

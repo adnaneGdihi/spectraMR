@@ -100,6 +100,10 @@ class TightFrameLearner(nn.Module):
         self.analysis = nn.Conv2d(
             in_channels, num_atoms, kernel_size, padding=self._pad, bias=False
         )
+        # Unit lag-0 gain, tr(W^T W) = 1: Conv2d's default init amplifies the image by
+        # num_atoms / 3, far from the Parseval frame the penalty targets.
+        with torch.no_grad():
+            self.analysis.weight.div_(self.analysis.weight.norm())
 
     def atoms(self) -> torch.Tensor:
         """The atom matrix ``W`` of shape ``[num_atoms, in_channels*k*k]``."""

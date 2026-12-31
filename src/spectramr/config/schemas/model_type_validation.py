@@ -19,7 +19,7 @@ def validate_model_type(value: str, *, source: str | None = None) -> str:
     accepted without importing any model module. The manifest equals the in-tree registry key
     set -- a unit test fails when it does not -- so the answer is the one a full population would
     give, without the ~7 s of imports. The registry is populated later by whoever reads it
-    (``ModelFactory``, the audit, ``build_container``).
+    (``construct_generator``, the audit, ``build_container``).
 
     **Slow path** (the name is not in the manifest, or a plugin could import before the in-tree
     walk): populate and check ``MODEL_REGISTRY``. The walk must precede such a plugin so that a

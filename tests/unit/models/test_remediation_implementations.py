@@ -2,7 +2,6 @@ import torch
 import torch.nn as nn
 
 from spectramr.infrastructure.physics.dynamics.neural_ode import NeuralODEDynamics
-from spectramr.infrastructure.physics.rectified_flow import RectifiedFlow
 from spectramr.models.diffusion.cold_diffusion import ColdDiffusion
 from spectramr.models.generators.kspace_cold_diffusion_generator import PureKSpaceUNet
 from spectramr.models.generators.nesvor import NeSVoR
@@ -10,24 +9,6 @@ from spectramr.models.vae.wavelet_kan_vae import WaveletKANVAE
 
 
 class TestRemediationImplementations:
-    def test_rectified_flow(self):
-        """Exp 48: Verify Rectified Flow Physics."""
-        rf = RectifiedFlow()
-        x0 = torch.randn(2, 64)
-        x1 = torch.randn(2, 64)
-
-        # Test 1: Velocity Target
-        # v = x1 - x0
-        v_target = rf.get_velocity_target(x0, x1)
-        assert torch.allclose(v_target, x1 - x0), "Velocity target computation failed"
-
-        # Test 2: Euler Step
-        # x_next = x + v * dt
-        dt = 0.1
-        v_pred = torch.ones_like(x0)
-        x_next = rf.step_euler(x0, v_pred, dt)
-        assert torch.allclose(x_next, x0 + v_pred * dt), "Euler integration step failed"
-
     def test_neural_ode(self):
         """Exp 52: Verify Neural ODE Solver."""
 

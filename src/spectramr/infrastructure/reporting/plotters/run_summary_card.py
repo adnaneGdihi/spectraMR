@@ -6,92 +6,117 @@ validation metrics *at the selected checkpoint* (:mod:`..views`). The
 ``final_metrics.json`` ``best`` block is only the fallback for a run with no
 validation log: it holds each metric's own optimum, taken at different
 checkpoints, so it describes no single model.
-Rendered as two matplotlib tables so the card obeys the house style and
-lands in the same PDF/PNG pipeline as every other figure.
+Several arms share the card as value columns, each at its own checkpoint.
 """
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import pandas as pd
 
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.metric_names import (
+    annotate_frame,
+    parse_metric_name,
+    quality_metrics,
+)
+from spectramr.infrastructure.reporting.palette import MUTED, RULE
 from spectramr.infrastructure.reporting.style import (
     column_width,
     pretty_label,
     save_figure,
     use_default_style,
 )
+from spectramr.infrastructure.reporting.views import snapshot
 
-# split="run" facts use the computational-profile formats; everything else
-# falls back to general-purpose float formatting.
+logger = logging.getLogger(__name__)
+
+# Facts in display order with their formats; the label already names the unit.
 _FACT_FORMATS = {
-    "params_m": "{:.2f} M",
-    "iterations_per_sec": "{:.2f} it/s",
-    "duration_min": "{:.1f} min",
+    "params_m": "{:.2f}",
+    "iterations_per_sec": "{:.2f}",
+    "duration_min": "{:.1f}",
     "effective_batch": "{:.0f}",
+    "final_loss": "{:.4g}",
     "early_stopping_best_iteration": "{:.0f}",
 }
 
+#: A card is a glance, not the run summary table: rows and arms beyond these are left out.
+MAX_METRIC_ROWS = 10
+MAX_ARMS = 4
+_ROW_INCHES = 0.17
 
-def _fmt(metric: str, value: float) -> str:
-    return _FACT_FORMATS.get(metric, "{:.4g}").format(value)
-
-
-def _rows_for(df: pd.DataFrame, split: str) -> list[tuple[str, str]]:
-    sub = df[df["split"] == split].dropna(subset=["value"])
-    # keep last occurrence per metric (multi-run frames: last run wins)
-    sub = sub.groupby("metric", sort=True)["value"].last()
-    return [(pretty_label(str(m)), _fmt(str(m), float(v))) for m, v in sub.items()]
+Rows = list[tuple[str, list[str]]]
 
 
-#: Rows shown on the metrics side; a card is a glance, not the run summary table.
-MAX_METRIC_ROWS = 12
-_PRIORITY = ("psnr", "ssim", "zf_psnr", "zf_ssim", "nmse", "hfen", "lpips", "loss")
+def _table(frame: pd.DataFrame, names: list[str], arms: list[str]) -> Rows:
+    """``(label, value per arm)`` for each metric of ``names``; an arm without it shows a dash."""
+    last = frame.dropna(subset=["value"]).groupby(["metric", "method"])["value"].last()
+    return [
+        (
+            pretty_label(parse_metric_name(name).base),
+            [
+                _FACT_FORMATS.get(name, "{:.4g}").format(last[name, arm])
+                if (name, arm) in last.index
+                else "\u2013"
+                for arm in arms
+            ],
+        )
+        for name in names
+    ]
 
 
-def _checkpoint_rows(df: pd.DataFrame, view: str = "selected") -> tuple[str, list[tuple[str, str]]]:
-    """Headline metrics at the selected pass, highest-priority first."""
-    from spectramr.infrastructure.reporting.metric_names import annotate_frame
-    from spectramr.infrastructure.reporting.views import snapshot
+def _fact_rows(df: pd.DataFrame, arms: list[str]) -> Rows:
+    facts = df[df["split"].isin(["run", "final"])]
+    present = set(facts["metric"])
+    return _table(facts, [f for f in _FACT_FORMATS if f in present], arms)
 
+
+def _metric_columns(frame: pd.DataFrame) -> list[str]:
+    """Leading quality metrics, each followed by its zero-filled score when logged."""
+    head = frame[frame["headline"].astype(bool)]
+    by_base = dict(zip(head["base_metric"], head["metric"], strict=True))
+    picked: list[str] = []
+    for base in quality_metrics(by_base, MAX_METRIC_ROWS):
+        picked += [by_base[b] for b in (base, f"zf_{base}") if b in by_base]
+    return picked[:MAX_METRIC_ROWS]
+
+
+def _checkpoint_rows(df: pd.DataFrame, view: str, arms: list[str]) -> tuple[str, Rows]:
+    """Quality metrics of each arm at its own ``view`` pass, and that pass's step."""
     if "base_metric" not in df.columns:
         df = annotate_frame(df)
     snap = snapshot(df, view)
-    if not snap.empty:
-        snap = snap[snap["headline"].astype(bool)]
-    if snap.empty:
-        return "Best metrics (per metric)", _rows_for(df, "best")[:MAX_METRIC_ROWS]
-    step = int(snap["step"].iloc[0])
-    snap = snap.assign(_rank=snap["base_metric"].map(
-        lambda b: _PRIORITY.index(b) if b in _PRIORITY else len(_PRIORITY)))
-    snap = snap.sort_values(["_rank", "metric"]).head(MAX_METRIC_ROWS)
-    rows = [(pretty_label(str(m)), _fmt(str(m), float(v)))
-            for m, v in zip(snap["metric"], snap["value"], strict=True)]
-    return f"Validation at {view} step {step}", rows
+    if snap.empty or not (names := _metric_columns(snap)):
+        best = df[df["split"] == "best"]
+        return "Best value of each metric (any step)", _table(best, _metric_columns(best), arms)
+    steps = snap.groupby("method")["step"].last()
+    row = ("step", [f"{int(steps[a])}" if a in steps.index else "\u2013" for a in arms])
+    return f"Validation, {view} checkpoint", [row, *_table(snap, names, arms)]
 
 
-def _render_table(ax, title: str, rows: list[tuple[str, str]]) -> None:
+def _draw_table(ax, title: str, rows: Rows, arms: list[str], span: int) -> None:
+    """Label left, one right-aligned value column per arm, a hairline under each row."""
     ax.set_axis_off()
-    ax.set_title(title, loc="left")
-    if not rows:
-        ax.text(0.0, 0.5, "no data", fontsize=6, color="#888888")
-        return
-    table = ax.table(
-        cellText=[[k, v] for k, v in rows],
-        colWidths=[0.62, 0.38],
-        loc="upper left",
-        edges="horizontal",
-    )
-    table.auto_set_font_size(False)
-    table.set_fontsize(6)
-    table.scale(1.0, 1.1)
-    for (_r, c), cell in table.get_celld().items():
-        cell.set_linewidth(0.3)
-        if c == 1:
-            cell.get_text().set_ha("right")
+    ax.set_xlim(0, 1)
+    ax.set_title(title, fontweight="bold")
+    head = 1 if len(arms) > 1 else 0
+    ax.set_ylim(span, 0)
+    left = 0.42 if head else 0.7
+    edges = [left + (1 - left) * (i + 1) / len(arms) for i in range(len(arms))]
+    small = plt.rcParams["xtick.labelsize"]
+    if head:
+        for x, arm in zip(edges, arms, strict=True):
+            ax.text(x, 0.5, arm.replace("_", " "), ha="right", va="center", fontsize=small,
+                    color=MUTED)
+    for i, (label, values) in enumerate(rows, start=head):
+        ax.text(0, i + 0.5, label, va="center", fontsize=small)
+        for x, value in zip(edges, values, strict=True):
+            ax.text(x, i + 0.5, value, ha="right", va="center", fontsize=small)
+        ax.axhline(i + 1, color=RULE, lw=0.5)
 
 
 def make(
@@ -108,23 +133,39 @@ def make(
     out_path = Path(out_path)
     if df.empty or "metric" not in df.columns or "split" not in df.columns:
         return None
-    run_rows = _rows_for(df, "run")
-    final_rows = _rows_for(df, "final")
-    metric_title, metric_rows = _checkpoint_rows(df, view)
-    if not (run_rows or metric_rows or final_rows):
+    methods = [str(m) for m in pd.unique(df["method"])] if "method" in df.columns else ["run"]
+    df = df.assign(method=df["method"].astype(str) if "method" in df.columns else "run")
+    arms = methods[:MAX_ARMS]
+    if len(methods) > MAX_ARMS:
+        logger.info("run_summary_card: showing %d of %d arms", MAX_ARMS, len(methods))
+    metric_title, metric_rows = _checkpoint_rows(df, view, arms)
+    tables = [
+        (title, rows)
+        for title, rows in (("Run", _fact_rows(df, arms)), (metric_title, metric_rows))
+        if rows
+    ]
+    if not tables:
         return None
 
     use_default_style()
-    n_rows = max(len(run_rows) + len(final_rows), len(metric_rows), 3)
-    fig, axes = plt.subplots(1, 2, figsize=(column_width("onehalf"), 0.6 + 0.17 * n_rows))
-    _render_table(axes[0], "Run profile", run_rows + final_rows)
-    _render_table(axes[1], metric_title, metric_rows)
-    method = str(df["method"].iloc[0]) if "method" in df.columns and len(df) else ""
-    if method:
-        fig.suptitle(method, x=0.02, ha="left")
-    # matplotlib tables do not report their extent to tight_layout, which then
-    # warns; the height above is sized from the row count instead.
-    fig.subplots_adjust(left=0.02, right=0.98, top=0.82, bottom=0.02, wspace=0.12)
+    # several arms need the full width for their value columns, so the tables stack
+    stacked = len(arms) > 1
+    heads = 1 if stacked else 0
+    counts = [len(rows) + heads for _, rows in tables]
+    scale = plt.rcParams["font.size"] / 7.0
+    n_rows = sum(counts) + 1.6 * len(counts) if stacked else max(counts) + 1.6
+    fig, axes = plt.subplots(
+        len(tables) if stacked else 1,
+        1 if stacked else len(tables),
+        figsize=(column_width("double" if stacked else "onehalf"), n_rows * _ROW_INCHES * scale + 0.3),
+        squeeze=False,
+        layout="constrained",
+        gridspec_kw={"height_ratios": counts} if stacked else {"wspace": 0.12},
+    )
+    for ax, (title, rows), count in zip(axes.ravel(), tables, counts, strict=True):
+        _draw_table(ax, title, rows, arms, count if stacked else max(counts))
+    if not stacked:
+        fig.suptitle(arms[0], x=0.01, ha="left")
     if metadata is not None:
         stamp_figure(fig, metadata)
     written = save_figure(fig, out_path.parent, out_path.stem, formats=formats, dpi=dpi)

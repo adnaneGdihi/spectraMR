@@ -3,12 +3,18 @@
 import argparse
 from pathlib import Path
 
+from spectramr.cli.adaptation_flags import (
+    ADAPTATION_FLAGS,
+    adaptation_from_args,
+    add_adaptation_flags,
+)
 from spectramr.cli.adapter_bank_flags import (
+    ADAPTER_BANK_FLAGS,
     adapter_bank_from_args,
     add_adapter_bank_flags,
-    refuse_adapter_bank,
 )
 from spectramr.cli.commands.infer_regrade import _infer_calibrate_residual, _infer_test_split
+from spectramr.cli.flag_refusal import refuse_flags
 from spectramr.cli.inference_dispatch import (
     add_calibrate_residual_flag,
     add_inference_override_flag,
@@ -18,14 +24,17 @@ from spectramr.cli.inference_dispatch import (
 )
 from spectramr.cli.inference_dispatch_reverse import add_reverse_override_flags
 
+#: What a re-grade of an arm's own test or validation pass does not read.
+_OF_A_FORWARD = (*ADAPTATION_FLAGS, *ADAPTER_BANK_FLAGS, "chain")
+
 
 def infer(args: argparse.Namespace) -> int:
     """Run inference via the SSOT inference pipeline (delegates to main.py)."""
     if getattr(args, "calibrate_residual", False):
-        refuse_adapter_bank(args, "--calibrate-residual")
+        refuse_flags(args, "--calibrate-residual", _OF_A_FORWARD)
         return _infer_calibrate_residual(args)
     if getattr(args, "test_split", False):
-        refuse_adapter_bank(args, "--test-split")
+        refuse_flags(args, "--test-split", _OF_A_FORWARD)
         return _infer_test_split(args)
     if getattr(args, "override", None):
         raise SystemExit(
@@ -34,10 +43,44 @@ def infer(args: argparse.Namespace) -> int:
     if getattr(args, "with_validation", False):
         raise SystemExit("infer: --with-validation applies to a --test-split re-grade only.")
     args.output = getattr(args, "output", None)
+    if getattr(args, "chain", None) is not None:
+        return _infer_chain(args)
+    args.adaptation_config = adaptation_from_args(args)
     args.adapter_bank_config = adapter_bank_from_args(args)
     from spectramr.main import infer_command
 
     infer_command(args)
+    return 0
+
+
+def _infer_chain(args: argparse.Namespace) -> int:
+    """``--chain``: the settings, checkpoints and adaptations are the chain file's."""
+    refuse_flags(
+        args,
+        "--chain",
+        (
+            *ADAPTATION_FLAGS, *ADAPTER_BANK_FLAGS, "config", "from_yaml", "pe_gap_rule",
+            "legacy_checkpoint_timesteps", "reverse_mode", "reverse_observed_input",
+        ),
+    )  # fmt: skip
+    from spectramr.main import begin_inference_run
+    from spectramr.pipelines import run_inference_pipeline
+    from spectramr.pipelines.infer_chain import begin_chain_run
+
+    settings, device, chain = begin_chain_run(
+        args.chain, args.device, begin_inference_run, pipeline="infer"
+    )
+    first = chain.first.declared
+    run_inference_pipeline(
+        config_path=first.config,
+        checkpoint_path=first.checkpoint,
+        input_path=args.input,
+        output_path=args.output,
+        device=str(device),
+        from_yaml=first.from_yaml,
+        settings=settings,
+        chain=chain,
+    )
     return 0
 
 
@@ -57,14 +100,19 @@ def attach_subparsers(subparsers: argparse._SubParsersAction) -> None:
     infer_parser = subparsers.add_parser(
         "infer", help="Run inference using a trained model (run_inference_pipeline)"
     )
-    infer_parser.add_argument(
-        "--checkpoint", "-ckpt", required=True, type=Path, help="Model checkpoint"
+    source = infer_parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--checkpoint", "-ckpt", type=Path, help="Model checkpoint")
+    source.add_argument(
+        "--chain",
+        type=Path,
+        default=None,
+        help="YAML of an ordered chain of trained stages, the output of one the input of the next",
     )
     infer_parser.add_argument(
         "--input",
         "-i",
         type=Path,
-        help="Input image or directory (omit only with --test-split)",
+        help="Input image, session file or directory (omit only with --test-split)",
     )
     infer_parser.add_argument("--output", "-o", type=Path, help="Output directory")
     infer_parser.add_argument(
@@ -108,4 +156,5 @@ def attach_subparsers(subparsers: argparse._SubParsersAction) -> None:
     add_calibrate_residual_flag(infer_parser, "--checkpoint")
     add_with_validation_flag(infer_parser)
     add_adapter_bank_flags(infer_parser)
+    add_adaptation_flags(infer_parser)
     infer_parser.set_defaults(func=infer)

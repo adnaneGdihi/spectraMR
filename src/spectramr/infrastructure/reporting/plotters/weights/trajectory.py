@@ -15,6 +15,7 @@ from matplotlib.lines import Line2D
 
 from spectramr.infrastructure.reporting.legend import arm_palette, shared_legend
 from spectramr.infrastructure.reporting.metadata import RunMetadata
+from spectramr.infrastructure.reporting.palette import DENSITY, INK, MUTED, REFERENCE
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
 from spectramr.infrastructure.reporting.plotters.distributions.embedding import pca_2d
 from spectramr.infrastructure.reporting.style import column_width, use_default_style
@@ -76,7 +77,7 @@ def make(
         ax.plot(
             pts[:, 0],
             pts[:, 1],
-            color=colours[arm] if len(arms) > 1 else "#999999",
+            color=colours[arm] if len(arms) > 1 else REFERENCE,
             lw=0.8,
             zorder=1,
         )
@@ -89,7 +90,7 @@ def make(
                 pts[periodic, 1],
                 s=14,
                 c=[steps[i] for i in periodic],
-                cmap="viridis",
+                cmap=DENSITY,
                 zorder=2,
             )
         for i, s in enumerate(steps):
@@ -110,7 +111,7 @@ def make(
     ax.set_yticks([])
     if mappable is not None:
         fig.colorbar(mappable, ax=ax, shrink=0.8).set_label("training step")
-    handles = [Line2D([], [], marker="*", ls="", color="#555555", markeredgecolor="black", ms=7)]
+    handles = [Line2D([], [], marker="*", ls="", color=MUTED, markeredgecolor=INK, ms=7)]
     if len(arms) > 1:
         _frame.swatch_legend(fig, arms, colours)
     else:

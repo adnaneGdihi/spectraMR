@@ -464,7 +464,7 @@ def _declared_computer(monkeypatch, image_losses, gan=None, reconstruction=None)
         lambda name, **kw: stub if name == "perceptual" else real_create(name, **kw),
     )
     losses = {
-        "output_domain": "image",
+        "policy": {"output_domain": "image"},
         "image_losses": image_losses,
         "reconstruction": {"warmup_iterations": 0, **(reconstruction or {})},
     }

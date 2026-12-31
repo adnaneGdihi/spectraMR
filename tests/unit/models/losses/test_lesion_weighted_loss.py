@@ -220,3 +220,23 @@ def test_multichannel_zero_boost_equals_the_plain_mean() -> None:
     unmasked = LesionWeightedLoss(base="l1", require_mask=False)(pred, target)
     torch.testing.assert_close(masked, unmasked)
     torch.testing.assert_close(masked, (pred - target).abs().mean())
+
+
+def test_named_lesion_mask_is_read_not_swallowed() -> None:
+    """A mask passed by name weighs the loss; before, ``**kwargs`` accepted and ignored it."""
+    pred = torch.zeros(1, 1, 4, 4)
+    target = torch.ones(1, 1, 4, 4)
+    target[..., :2, :2] = 3.0
+    mask = torch.zeros(1, 1, 4, 4)
+    mask[..., :2, :2] = 1.0
+    loss = LesionWeightedLoss(require_mask=False)
+    named = loss(pred, target, lesion_mask=mask)
+    torch.testing.assert_close(named, loss(pred, target, context={"lesion_mask": mask}))
+    assert named > loss(pred, target)
+
+
+def test_mask_given_twice_raises() -> None:
+    pred = torch.zeros(1, 1, 4, 4)
+    mask = torch.ones(1, 1, 4, 4)
+    with pytest.raises(ValueError, match="both"):
+        LesionWeightedLoss()(pred, pred, context={"lesion_mask": mask}, lesion_mask=mask)

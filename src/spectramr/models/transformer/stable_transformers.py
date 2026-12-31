@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.models.blocks.swin_windows import window_partition_padded
 from spectramr.models.registry import register_model
 
 
@@ -742,7 +743,7 @@ class StableSwinTransformerBlock(nn.Module):
             shifted_x = x
 
         # Partition windows
-        x_windows, x_padding_info = window_partition(
+        x_windows, x_padding_info = window_partition_padded(
             shifted_x,
             self.window_size,
         )  # nW*B, window_size, window_size, C
@@ -831,24 +832,6 @@ class WindowAttention(nn.Module):
         x = self.proj_drop(x)
 
         return x
-
-
-def window_partition(x, window_size):
-    """Partition into non-overlapping windows with padding info."""
-    B, H, W, C = x.shape
-    # Pad H/W if needed for divisibility
-    pad_h = (window_size - H % window_size) % window_size
-    pad_w = (window_size - W % window_size) % window_size
-
-    # Store original dimensions for reverse operation
-    padding_info = {"original_H": H, "original_W": W, "pad_h": pad_h, "pad_w": pad_w}
-
-    if pad_h > 0 or pad_w > 0:
-        x = torch.nn.functional.pad(x, (0, 0, 0, pad_w, 0, pad_h))
-        _, H, W, _ = x.shape
-    x = x.view(B, H // window_size, window_size, W // window_size, window_size, C)
-    windows = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(-1, window_size, window_size, C)
-    return windows, padding_info
 
 
 def window_reverse(windows, window_size, H, W, padding_info=None):

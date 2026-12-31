@@ -13,6 +13,11 @@ from spectramr.pipelines.training.loop.checkpoint import (
     save_final_checkpoint,
     save_periodic_checkpoint,
 )
+from spectramr.pipelines.training.loop.condition_controller import (
+    build_condition_controller,
+    drive_condition_controller,
+    note_probe_epoch,
+)
 from spectramr.pipelines.training.loop.context import LoopContext, StepOutcome
 from spectramr.pipelines.training.loop.cpu_profile import finish_cpu_profile, start_cpu_profile
 from spectramr.pipelines.training.loop.csv_file import init_metrics_csv
@@ -63,6 +68,7 @@ def _execute_training_loop(
     early_stopping_state=None,
     exit_stack=None,
     resumed_from=None,
+    condition_state=None,
 ):
     """Iteration-based training loop.
 
@@ -71,6 +77,8 @@ def _execute_training_loop(
         early_stopping_state: ``ResumeResult.early_stopping`` of the
             resumed checkpoint, or ``None``; restored into the early-stopping
             service so selection continues rather than restarting (#2304).
+        condition_state: ``ResumeResult.condition_controller`` of the resumed
+            checkpoint, or ``None``.
         exit_stack: ``ExitStack`` owned by the caller; the CSV sink and the
             async checkpoint writer register their ``close`` there so both are
             closed even when an exception unwinds the loop (the loop body has no
@@ -93,6 +101,7 @@ def _execute_training_loop(
         early_stopping_state=early_stopping_state,
         resumed_from=resumed_from,
         exit_stack=exit_stack,
+        condition_state=condition_state,
     )
     start_cpu_profile(ctx)
     resolve_loop_budget(ctx)
@@ -101,6 +110,7 @@ def _execute_training_loop(
     init_metrics_csv(ctx)
     prepare_loaders(ctx)
     check_validation_gate(ctx)
+    build_condition_controller(ctx)
     build_data_iter(ctx)
     build_loop_services(ctx)
     # Likewise seed ``iteration`` so the post-loop return can report how many
@@ -138,10 +148,13 @@ def _execute_training_loop(
             _validation_ran = False
             if pipeline.data_loaders.get("val") and time_for_eval and not wall_clock_yield:
                 _validation_ran = True
+                note_probe_epoch(ctx)
                 with cpu_meter.phase("validation"):
                     run_validation_event(ctx, iteration)
                 # Before the loss-schedule and best saves, which log a failed save and train on.
                 settle_on_every_rank()
+                # First: the loss schedule may write a checkpoint, which must hold this decision.
+                drive_condition_controller(ctx)
                 drive_loss_schedule_after_validation(ctx, iteration)
                 if update_early_stopping(ctx, iteration) is StepOutcome.STOP:
                     break

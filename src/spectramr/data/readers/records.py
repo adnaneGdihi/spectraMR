@@ -9,6 +9,9 @@ from typing import Any, TypedDict
 import numpy as np
 from torch import Tensor
 
+#: ``(x, y, z[, channels])`` of a volume as the loader serves it, and its affine to RAS mm.
+Place = tuple[tuple[int, ...], np.ndarray]
+
 
 class ReadAttrs(TypedDict, total=False):
     """The array-reader keys in ``RawRecord.attrs``; the library readers stay inside them.
@@ -35,6 +38,8 @@ class ReadAttrs(TypedDict, total=False):
     dim_info: tuple[int | None, int | None, int | None]
     slice_code: int
     slice_duration: float
+    slice_start: int
+    slice_end: int
     tr: float | None
     qform_code: int
     sform_code: int

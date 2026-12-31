@@ -14,6 +14,7 @@ import inspect
 import types
 
 import torch
+from tests.utils.weight_table_stub import weight_table
 
 
 def test_mri_slam_narrow_except_and_no_self_compare_target() -> None:
@@ -63,26 +64,19 @@ def test_virtual_fiducial_docstring_no_false_fixed_noise_claim() -> None:
     assert "does NOT fix the simulator noise" not in wrapper
 
 
-def test_meta_learning_inner_loss_is_deterministic_preferred_key() -> None:
-    """``_inner_loss`` must prefer a stable key (``l1``) over insertion order."""
+def test_meta_learning_inner_loss_is_the_declared_objective() -> None:
+    """The adaptation runs on every declared loss at its weight, not on one picked by name."""
+    from spectramr.infrastructure.training.loop_state import LoopState
     from spectramr.infrastructure.training.strategies.meta_learning_strategy import (
         MetaLearningTrainingStrategy,
     )
 
-    picked = {}
-
-    def _mk(name):
-        def _fn(pred, target):
-            picked["name"] = name
-            return torch.tensor(0.0)
-
-        return _fn
-
     s = object.__new__(MetaLearningTrainingStrategy)
-    # Insertion order puts "zzz" first; the fix must still pick "l1".
-    s.env = types.SimpleNamespace(losses={"zzz": _mk("zzz"), "l1": _mk("l1")})
-    s._inner_loss(torch.zeros(1), torch.zeros(1))
-    assert picked["name"] == "l1"
+    losses = {"l1": lambda p, t: torch.tensor(2.0), "l2": lambda p, t: torch.tensor(3.0)}
+    s.env, s.config = types.SimpleNamespace(losses=losses), None
+    s.loop_state, s.device = LoopState(), torch.device("cpu")
+    s._loss_weight_table = weight_table({"l1": 1.0, "l2": 0.5})
+    assert float(s._inner_loss()(torch.zeros(1), torch.zeros(1))) == 3.5
 
 
 def test_disentangled_val_image_errors_logged_not_swallowed() -> None:
@@ -133,7 +127,7 @@ def test_pretraining_uses_resolve_legacy_batch_and_reraises_val() -> None:
         MAEPretrainingStrategy,
     )
 
-    compute_src = inspect.getsource(MAEPretrainingStrategy._compute_losses_impl)
+    compute_src = inspect.getsource(MAEPretrainingStrategy._step_inputs)
     assert "_resolve_legacy_batch" not in compute_src  # dead dict leg removed; target_batch is the input
     val_src = inspect.getsource(MAEPretrainingStrategy.validation_step)
     # The validation-metrics failure now re-raises instead of swallowing.

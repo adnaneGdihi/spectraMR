@@ -87,3 +87,46 @@ def test_timestep_embedding_bit_identical_to_pre_shared_ladder(dim):
     want = torch.cat([torch.sin(args), torch.cos(args)], dim=-1)
     got = ConsistencyUNet.get_timestep_embedding(None, t, dim)
     assert torch.equal(got[:, : 2 * half], want)
+
+
+def test_the_model_is_the_identity_at_the_lowest_noise_level() -> None:
+    """f(x, sigma_min) = x is what ties consistency training to the data."""
+    x = torch.randn(2, 2, 16, 16)
+    with torch.no_grad():
+        assert torch.allclose(_model()(x, torch.zeros(2)), x, atol=1e-6)
+
+
+def test_the_objective_pair_is_two_adjacent_levels_of_one_noise_draw() -> None:
+    model = _model(discretization_steps=4, num_timesteps=5)
+    seen = []
+
+    def network(x, t, condition=None):
+        seen.append((x, t))
+        return model(x, t, condition)
+
+    real = model.forward
+    model.forward = lambda x, t=None, condition=None: (seen.append((x, t)), real(x, t, condition))[1]  # ty: ignore[invalid-assignment]
+    pair = model.objective_pair(network, torch.zeros(8, 2, 16, 16))  # ty: ignore[invalid-argument-type]
+    x_hi, t_hi = seen[0]
+    x_lo, t_lo = seen[-1]
+    assert torch.allclose(t_hi - t_lo, torch.full((8,), 0.25))
+    ratio = (model.t_to_sigma(t_hi) / model.t_to_sigma(t_lo)).view(8, 1, 1, 1)
+    assert torch.allclose(x_hi, x_lo * ratio, rtol=1e-3)
+    assert pair.prediction.requires_grad
+    assert not pair.target.requires_grad
+
+
+def test_the_condition_reaches_the_sample_and_must_match_the_width() -> None:
+    torch.manual_seed(0)
+    model = ConsistencyModelGenerator(
+        in_channels=3, out_channels=2, features=[8, 16], time_embedding_dim=16
+    ).eval()
+    noise = torch.randn(1, 2, 16, 16)
+    with torch.no_grad():
+        samples = []
+        for y in (torch.zeros(1, 1, 16, 16), torch.ones(1, 1, 16, 16)):
+            torch.manual_seed(1)
+            samples.append(model.multistep_inference(noise, steps=2, condition=y))
+    assert (samples[0] - samples[1]).abs().max() > 1e-3
+    with pytest.raises(ValueError, match="condition channels"):
+        model(noise, torch.ones(1))

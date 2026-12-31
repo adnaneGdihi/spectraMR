@@ -7,7 +7,7 @@ from B-3.8/B-1.9; its encoder reads each source's field) produces a per-source 7
 loss combines per-source FIDELITY to the shared target with a CONSENSUS (Fréchet-mean)
 regulariser pulling the per-source predictions together::
 
-    L = (1/N) sum_b ||G(x_b) - x_7||_1  +  lambda * mean_{b<b'} ||G(x_b) - G(x_{b'})||_1
+    L = lambda_l1 * (1/N) sum_b ||G(x_b) - x_7||_1  +  lambda * mean_{b<b'} ||G(x_b) - G(x_{b'})||_1
 
 The K=N per-source predictors are correlated (rho<1) variance-sigma^2 estimators; their
 consensus has variance ``sigma^2 (rho + (1-rho)/N) < sigma^2`` — a strict reduction
@@ -28,8 +28,13 @@ from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.elementary import shared_loss
+
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
+from .engine.terms import Term
 from .reconstruction import ReconstructionTrainingStrategy
 
 
@@ -60,45 +65,7 @@ def _source_fields(source_fields: Any, sources: torch.Tensor) -> torch.Tensor:
     return b_s.reshape(sources.shape[0], sources.shape[1])
 
 
-def compute_confluence_losses(
-    model: Any,
-    batch: dict[str, Any],
-    *,
-    lambda_consensus: float = 1.0,
-    contrast_conditioning: bool = True,
-) -> dict[str, torch.Tensor]:
-    """Per-source 7T fidelity + Fréchet-mean consensus over the travelling-volunteer tuple."""
-    sources = batch["sources"]  # [B, N, 1, H, W]
-    target = batch["target"]  # [B, 1, H, W]
-    b_s = _source_fields(batch.get("source_field_strengths"), sources)
-    b_t = batch["field_strength_target"].reshape(-1).float()
-    cid = batch.get("contrast_id") if contrast_conditioning else None
-    preds = _render_each_source(model, sources, b_s, b_t, cid)  # N x [B,1,H,W]
-    n = len(preds)
-
-    loss_fidelity = sum(F.l1_loss(p, target) for p in preds) / n
-    # Consensus: mean pairwise L1 between the per-source predictions (the Frechet-mean pull).
-    pair_terms = [F.l1_loss(preds[i], preds[j]) for i in range(n) for j in range(i + 1, n)]
-    loss_consensus = (
-        torch.stack(pair_terms).mean()
-        if pair_terms
-        else torch.zeros((), device=target.device, dtype=target.dtype)
-    )
-    total = loss_fidelity + lambda_consensus * loss_consensus
-    # The inference deliverable is the variance-reduced CONSENSUS MEAN over the N source
-    # predictions; sharpen THAT (not any single source render) against the shared target.
-    consensus = torch.stack(preds, dim=0).mean(dim=0)
-    return {
-        "loss_total": total,
-        "loss_fidelity": loss_fidelity,
-        "loss_consensus": loss_consensus,
-        # Grad-carrying pair for the loss-SSOT seam (popped in _compute_losses_impl).
-        "prediction": consensus,
-        "target_image": target,
-    }
-
-
-class ConfluenceStrategy(ReconstructionTrainingStrategy):
+class ConfluenceStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Multi-source Fréchet-mean consensus cross-field synthesis (B-1.1)."""
 
     reads_raw_batch_target = True
@@ -110,7 +77,7 @@ class ConfluenceStrategy(ReconstructionTrainingStrategy):
         emitted_metrics=frozenset({"val_intersource_std"}),
     )
 
-    #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
+    #: The step engine folds the other declared image entries.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
@@ -124,42 +91,62 @@ class ConfluenceStrategy(ReconstructionTrainingStrategy):
         )
         self._cf_contrast = bool(getattr(cfg, "contrast_conditioning", True)) if cfg else True
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "ConfluenceStrategy requires a mapping batch (dict/TrainingBatch) from the "
-                f"mrixfields dataset; got {type(batch)!r}."
-            )
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            Term("loss_fidelity", self._fidelity_loss, "l1"),
+            Term(
+                "loss_consensus",
+                self._consensus_loss,
+                self._cf_lambda_consensus,
+            ),
+        )
+
+    @staticmethod
+    def _fidelity_loss(ctx: StepContext) -> torch.Tensor:
+        """Mean L1 of every per-source render against the shared target."""
+        preds = ctx.prediction.intermediates
+        assert preds is not None
+        return sum(shared_loss("l1")(p, ctx.target) for p in preds) / len(preds)
+
+    @staticmethod
+    def _consensus_loss(ctx: StepContext) -> torch.Tensor:
+        """Mean pairwise L1 between the per-source predictions (the Frechet-mean pull)."""
+        preds = ctx.prediction.intermediates
+        assert preds is not None
+        n = len(preds)
+        pairs = [shared_loss("l1")(preds[i], preds[j]) for i in range(n) for j in range(i + 1, n)]
+        if pairs:
+            return torch.stack(pairs).mean()
+        target = ctx.target
+        return torch.zeros((), device=target.device, dtype=target.dtype)
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
         if batch.get("sources") is None:
             raise ValueError(
                 "ConfluenceStrategy requires the multi-source tuple 'sources' "
                 "(set data.mrixfields_pairing_policy='multi_source'). Got None."
             )
-        out = compute_confluence_losses(
-            self.env.generator,
-            batch,
-            lambda_consensus=getattr(self, "_cf_lambda_consensus", 1.0),
-            contrast_conditioning=getattr(self, "_cf_contrast", True),
+        sources = batch["sources"]  # [B, N, 1, H, W]
+        target = batch["target"]  # [B, 1, H, W]
+        b_s = _source_fields(batch.get("source_field_strengths"), sources)
+        contrast = self._cf_contrast
+        return PreparedInputs(
+            model_input=sources,
+            forward_kwargs={
+                "source_fields": b_s,
+                "field_target": batch["field_strength_target"].reshape(-1).float(),
+                "contrast_id": batch.get("contrast_id") if contrast else None,
+            },
+            batch_context={"target": target},
         )
-        # Loss-SSOT seam: fold declarative image losses (hfen/ms_ssim) onto the inline
-        # objective, applied to the consensus deliverable. The inline per-source L1
-        # fidelity is skipped by the seam (no double-count).
-        pred = out.pop("prediction", None)
-        target_image = out.pop("target_image", None)
-        if pred is not None and target_image is not None:
-            aux = self._apply_builder_image_losses(pred, target_image, out)
-            if aux is not None:
-                out["loss_total"] = out["loss_total"] + aux
-            self._last_prediction = pred
-            self._last_target = target_image
-        return out
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """Graded on the consensus mean, the inference deliverable, not on any one render."""
+        preds = _render_each_source(
+            self.env.generator, prepared.model_input, **prepared.forward_kwargs
+        )
+        return Prediction(output=torch.stack(preds, dim=0).mean(dim=0), intermediates=preds)
 
     def validation_step(
         self,

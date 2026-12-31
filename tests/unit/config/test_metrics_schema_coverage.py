@@ -456,6 +456,8 @@ class TestEveryRegisteredMetricIsReachable:
         for name in sorted(_registered_metrics()):
             if name in self.REQUIRES_UNSUPPLIABLE_CTOR_ARGS:
                 continue
+            if MetricsRegistry.is_strategy_only(name):
+                continue  # refused by name on purpose
             try:
                 MetricsRegistry.get(name, device="cpu")
             except ImportError:

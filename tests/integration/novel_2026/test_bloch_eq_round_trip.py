@@ -9,6 +9,8 @@ small parametric atlas without going through the full training stack.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -132,3 +134,25 @@ def test_bloch_checkpoint_flag_preserves_output_equality() -> None:
         ulf_b, hf_b = strat_b._simulate_pair(64)
     assert torch.allclose(ulf_a, ulf_b, atol=1e-6)
     assert torch.allclose(hf_a, hf_b, atol=1e-6)
+
+
+def test_the_simulated_ulf_tissue_keeps_t2_at_or_below_t1() -> None:
+    """The default field scales take CSF (T1 4000, T2 1800 ms) to T1 1200, T2 1890 ms."""
+    from spectramr.infrastructure.training.strategies.bloch_equivariant_translation_strategy import (
+        BlochEquivariantTranslationStrategy,
+    )
+
+    maps: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def _record(*, t1_map: torch.Tensor, t2_map: torch.Tensor, **_: object) -> torch.Tensor:
+        maps.append((t1_map, t2_map))
+        return t1_map
+
+    strat = SimpleNamespace(
+        unpaired_patch=16, atlas=_TissueAtlas(), flip_angle_rad=0.26, device="cpu", bloch=_record,
+        t1_scale_ulf=0.30, t2_scale_ulf=1.05, tr_ulf=8.0, tr_hf=8.0, te_ulf=4.0, te_hf=4.0,
+    )
+    BlochEquivariantTranslationStrategy._simulate_pair(strat, 256)  # ty: ignore[invalid-argument-type]
+    (t1_ulf, t2_ulf), (t1_hf, _) = maps
+    assert bool((t1_hf > 3000.0).any())  # the draw holds CSF
+    assert bool((t2_ulf <= t1_ulf).all())

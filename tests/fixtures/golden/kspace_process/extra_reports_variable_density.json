@@ -2,49 +2,49 @@
  "certification": {
   "allocation": {
    "argmax_level": 1,
-   "max_level_share": 0.5627721935170079,
+   "max_level_share": 0.5754826201484105,
    "ok": false,
    "per_level": [
     {
      "bins_removed": 512,
-     "energy_fraction": 0.49308001226407766,
-     "share": 0.5627721935170079,
+     "energy_fraction": 0.5010371458190398,
+     "share": 0.5754826201484105,
      "t": 1
     },
     {
      "bins_removed": 171,
-     "energy_fraction": 0.16930072771277963,
-     "share": 0.1932297792024857,
+     "energy_fraction": 0.16319025343150217,
+     "share": 0.1874375091968984,
      "t": 2
     },
     {
      "bins_removed": 85,
-     "energy_fraction": 0.0840638596425708,
-     "share": 0.095945488581716,
+     "energy_fraction": 0.08163557528222136,
+     "share": 0.09376521312394535,
      "t": 3
     },
     {
      "bins_removed": 51,
-     "energy_fraction": 0.05488669055431101,
-     "share": 0.06264440348394382,
+     "energy_fraction": 0.051064643615903064,
+     "share": 0.058651968522186904,
      "t": 4
     },
     {
      "bins_removed": 34,
-     "energy_fraction": 0.032129240548799405,
-     "share": 0.036670403849182194,
+     "energy_fraction": 0.03297060009649829,
+     "share": 0.037869462353697696,
      "t": 5
     },
     {
      "bins_removed": 25,
-     "energy_fraction": 0.024076920719604995,
-     "share": 0.02747996501478619,
+     "energy_fraction": 0.024485319850879417,
+     "share": 0.028123415879518825,
      "t": 6
     },
     {
      "bins_removed": 18,
-     "energy_fraction": 0.018625262253084543,
-     "share": 0.021257766350878192,
+     "energy_fraction": 0.016254650229830983,
+     "share": 0.01866981077534237,
      "t": 7
     }
    ],
@@ -60,44 +60,44 @@
  "energy": [
   {
    "bins_removed": 512,
-   "energy_fraction": 0.49308001226407766,
-   "share": 0.5627721935170079,
+   "energy_fraction": 0.5010371458190398,
+   "share": 0.5754826201484105,
    "t": 1
   },
   {
    "bins_removed": 171,
-   "energy_fraction": 0.16930072771277963,
-   "share": 0.1932297792024857,
+   "energy_fraction": 0.16319025343150217,
+   "share": 0.1874375091968984,
    "t": 2
   },
   {
    "bins_removed": 85,
-   "energy_fraction": 0.0840638596425708,
-   "share": 0.095945488581716,
+   "energy_fraction": 0.08163557528222136,
+   "share": 0.09376521312394535,
    "t": 3
   },
   {
    "bins_removed": 51,
-   "energy_fraction": 0.05488669055431101,
-   "share": 0.06264440348394382,
+   "energy_fraction": 0.051064643615903064,
+   "share": 0.058651968522186904,
    "t": 4
   },
   {
    "bins_removed": 34,
-   "energy_fraction": 0.032129240548799405,
-   "share": 0.036670403849182194,
+   "energy_fraction": 0.03297060009649829,
+   "share": 0.037869462353697696,
    "t": 5
   },
   {
    "bins_removed": 25,
-   "energy_fraction": 0.024076920719604995,
-   "share": 0.02747996501478619,
+   "energy_fraction": 0.024485319850879417,
+   "share": 0.028123415879518825,
    "t": 6
   },
   {
    "bins_removed": 18,
-   "energy_fraction": 0.018625262253084543,
-   "share": 0.021257766350878192,
+   "energy_fraction": 0.016254650229830983,
+   "share": 0.01866981077534237,
    "t": 7
   }
  ],

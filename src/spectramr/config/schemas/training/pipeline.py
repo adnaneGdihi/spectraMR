@@ -324,7 +324,7 @@ class MultiStageSchema(StrictSchema):
     )
     model_kwargs: dict = Field(
         default_factory=dict,
-        description="Extra keyword arguments passed to ModelFactory.create_generator()",
+        description="Extra keyword arguments passed to construct_generator()",
     )
 
     # Dimensionality & architecture overrides

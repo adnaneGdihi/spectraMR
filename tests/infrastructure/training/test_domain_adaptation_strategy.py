@@ -57,17 +57,6 @@ class MockDiscriminator(nn.Module):
         return self.conv(x)
 
 
-class MockDomainDiscriminator(nn.Module):
-    """Mock domain discriminator for testing."""
-
-    def __init__(self):
-        super().__init__()
-        self.fc = nn.Linear(32 * 32, 1)
-
-    def forward(self, x):
-        return self.fc(x.view(x.size(0), -1))
-
-
 @pytest.fixture
 def mock_env():
     """Create mock training environment for domain adaptation."""
@@ -87,6 +76,8 @@ def mock_env():
     config.deep_supervision_weight = 0.0
     config.model.model_type = "test"
     config.parallel.strategy = "none"  # single process: owned parameter groups are allowed
+
+    config.validation.scoring.downstream_segmentation = None
 
     config.training = MagicMock()
     config.training.disentangled = None  # absent block: the schema defaults
@@ -215,11 +206,9 @@ class TestDomainAdaptationTrainingStrategy:
     def test_initialization(self, strategy):
         """Test strategy initializes correctly."""
         assert strategy is not None
-        assert strategy.domain_discriminator is None  # Not initialized yet
-        assert strategy.lambda_domain == 0.0
 
     def test_positive_lambda_domain_raises(self, mock_env):
-        """No discriminator builder exists, so a declared weight > 0 must raise."""
+        """The strategy has no domain head, so a declared weight > 0 must raise."""
         from spectramr.infrastructure.training.strategies import (
             DomainAdaptationTrainingStrategy,
         )
@@ -227,50 +216,8 @@ class TestDomainAdaptationTrainingStrategy:
         mock_env.config.losses = mock_env.config.losses.model_copy(
             update={"gan": mock_env.config.losses.gan.model_copy(update={"lambda_domain": 0.3})}
         )
-        with pytest.raises(ValueError, match="lambda_domain"):
+        with pytest.raises(ValueError, match=r"lambda_domain.*losses\.gan\.domain_grl"):
             DomainAdaptationTrainingStrategy(env=mock_env)
-
-    def test_initialize_domain_adaptation(self, strategy):
-        """Test domain adaptation initialization."""
-        domain_disc = MockDomainDiscriminator()
-        domain_opt = torch.optim.Adam(domain_disc.parameters(), lr=0.001)
-
-        strategy.initialize_domain_adaptation(
-            domain_discriminator=domain_disc,
-            domain_optimizer=domain_opt,
-            lambda_domain=0.5,
-        )
-
-        assert strategy.domain_discriminator is not None
-        assert strategy.domain_optimizer is not None
-        assert strategy.lambda_domain == 0.5
-        assert strategy.domain_loss_fn is not None
-
-    def test_compute_domain_loss_without_discriminator(self, strategy, sample_batch):
-        """Test domain loss computation without discriminator."""
-        lr_batch, hr_batch = sample_batch
-        hr_fakes = strategy.env.models["generator"](lr_batch)
-
-        loss = strategy.compute_domain_loss(hr_fakes, hr_batch)
-
-        # Should return 0 when no domain discriminator
-        assert loss.item() == 0.0
-
-    def test_compute_domain_loss_with_discriminator(self, strategy, sample_batch):
-        """Test domain loss computation with discriminator."""
-        lr_batch, hr_batch = sample_batch
-
-        # Initialize domain discriminator
-        domain_disc = MockDomainDiscriminator()
-        domain_opt = torch.optim.Adam(domain_disc.parameters(), lr=0.001)
-        strategy.initialize_domain_adaptation(domain_disc, domain_opt)
-
-        hr_fakes = strategy.env.models["generator"](lr_batch)
-        loss = strategy.compute_domain_loss(hr_fakes, hr_batch)
-
-        # Should return non-zero loss
-        assert isinstance(loss, torch.Tensor)
-        assert loss.dim() == 0  # Scalar
 
     def test_compute_metrics(self, strategy, sample_batch):
         """Test metric computation."""
@@ -288,23 +235,6 @@ class TestDomainAdaptationTrainingStrategy:
         metrics = strategy.validation_step(lr_batch, hr_batch)
 
         assert isinstance(metrics, dict)
-
-    def test_validation_with_domain_discriminator(self, strategy, sample_batch):
-        """Test validation includes domain loss when discriminator present."""
-        lr_batch, hr_batch = sample_batch
-
-        # Initialize domain discriminator
-        domain_disc = MockDomainDiscriminator()
-        domain_opt = torch.optim.Adam(domain_disc.parameters(), lr=0.001)
-        strategy.initialize_domain_adaptation(domain_disc, domain_opt)
-
-        metrics = strategy.validation_step(lr_batch, hr_batch)
-
-        assert "domain_loss" in metrics
-        # SS-003 regression: domain_loss must be a Python float (not a Tensor) so
-        # downstream metric logging / JSON provenance serialization works.
-        assert isinstance(metrics["domain_loss"], float)
-        assert not isinstance(metrics["domain_loss"], torch.Tensor)
 
 
 class TestDisentangledTrainingStrategy:

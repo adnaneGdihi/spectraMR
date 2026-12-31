@@ -142,7 +142,7 @@ def test_curriculum_override_drives_cocycle_weight() -> None:
         "field_strength_target": torch.tensor([7.0, 3.0]),
         "contrast_id": torch.tensor([0, 1]),
     }
-    closure = s._train_generator_step(x, y, s.env.discriminator, 0, 0, {})
+    closure = s._train_generator_step(x, y, s.env.discriminator, 0, 0)
 
     torch.manual_seed(0)
     s.loop_state.loss_weight_overrides = {}
@@ -168,7 +168,7 @@ def test_a_zero_cocycle_weight_logs_the_residual_without_a_backward() -> None:
         "field_strength_target": torch.tensor([7.0, 3.0]),
         "contrast_id": torch.tensor([0, 1]),
     }
-    closure = s._train_generator_step(x, y, s.env.discriminator, 0, 0, {})
+    closure = s._train_generator_step(x, y, s.env.discriminator, 0, 0)
     seen: list[bool] = []
     loss = s._cocycle_loss
     s._cocycle_loss = lambda a, b: (seen.append(a.requires_grad), loss(a, b))[1]
@@ -201,7 +201,7 @@ def test_the_generator_step_reuses_the_critic_steps_direct_pass() -> None:
         inputs.clear()
         torch.manual_seed(0)
         s._train_discriminator_step(x, y, disc, 0, 0, {})().backward()
-        s._train_generator_step(x, y, disc, 0, 0, {})().backward()
+        s._train_generator_step(x, y, disc, 0, 0)().backward()
         assert sum(im is x for im in inputs) == (1 if shares else 2)
         assert s._direct_pass is None
         grads.append([p.grad for p in gen.parameters()])
@@ -221,7 +221,7 @@ def test_cocycle_residual_is_stamped() -> None:
         "field_strength_target": torch.tensor([7.0, 3.0]),
         "contrast_id": torch.tensor([0, 1]),
     }
-    closure = s._train_generator_step(x, y, s.env.discriminator, 0, 0, {})
+    closure = s._train_generator_step(x, y, s.env.discriminator, 0, 0)
     g = closure()
     assert torch.isfinite(g)
     assert s.last_cocycle_residual is not None
@@ -438,3 +438,40 @@ def test_enable_adversarial_false_disables_the_term_instead_of_falling_back() ->
     assert _weight(off) == 0.0
     on = _setup(SimpleNamespace(enable_adversarial=True, gan_loss_type="hinge", r1_interval=0))
     assert _weight(on) == 1.0
+
+
+def _stepped(s: Any, x: torch.Tensor, y: torch.Tensor) -> None:
+    s._current_batch = {
+        "field_strength": torch.tensor([0.1, 1.5]),
+        "field_strength_target": torch.tensor([7.0, 3.0]),
+        "contrast_id": torch.tensor([0, 1]),
+    }
+
+
+def test_the_sensitivity_floor_subtracts_the_unweighted_fidelity() -> None:
+    """``delta - eps_fid - eps_id`` bounds the sensitivity only for the plain residuals."""
+    s: Any = _make_strategy()
+    s.config.losses.image_losses = [{"name": "l1", "weight": 4.0}]
+    s.config.losses.reconstruction = SimpleNamespace(warmup_iterations=0)
+    x, y = torch.rand(2, 1, 32, 32), torch.rand(2, 1, 32, 32)
+    _stepped(s, x, y)
+    s._train_generator_step(x, y, s.env.discriminator, 0, 0)()
+    m = s._last_step_metrics
+    floor = m["field_gap_delta"] - m["loss_fidelity"] / 4.0 - m["loss_field_identity"]
+    assert torch.allclose(m["field_sensitivity_floor"], floor, atol=1e-6)
+
+
+@pytest.mark.parametrize("shares", [True, False])
+def test_the_critic_scores_the_clamped_image_the_generator_step_scores(shares: bool) -> None:
+    s: Any = _make_strategy()
+    s.config.training.diffusion = SimpleNamespace(enforce_output_range=True)
+    s._shares_direct_pass = lambda _gen: shares
+    x, y = torch.rand(2, 1, 32, 32), torch.rand(2, 1, 32, 32)
+    _stepped(s, x, y)
+    s._direct_pass = None
+    s._direct = lambda *_: (x, torch.full_like(x, 3.0))
+    seen: list[torch.Tensor] = []
+    disc = s.env.discriminator
+    disc.register_forward_pre_hook(lambda _m, args: seen.append(args[0][:, :1]))
+    s._train_discriminator_step(x, y, disc, 0, 0, {})()
+    assert float(seen[1].max()) == 1.0

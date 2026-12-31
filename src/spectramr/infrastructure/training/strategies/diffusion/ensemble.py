@@ -250,5 +250,6 @@ def _maybe_hallucination_metrics(
         self._rung_mask = None
         self._rung_measured_maps = None
         self._rung_gain_proposals = None
+        self._rung_guide_proposals = None
         self._residual_rung = None
         self._calibration_rung = None

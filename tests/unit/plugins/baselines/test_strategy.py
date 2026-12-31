@@ -107,12 +107,15 @@ def test_the_old_strategy_leaves_the_upstream_silent() -> None:
     from spectramr.infrastructure.training.strategies.graph_cold_diffusion_strategy import (
         GraphColdDiffusionStrategy,
     )
+    from spectramr.infrastructure.training.strategies.loss_folding import STEP_PARTS
 
-    source = GraphColdDiffusionStrategy._compute_losses_impl.__doc__ or ""
-    body = GraphColdDiffusionStrategy._compute_losses_impl.__code__.co_names
+    parts = [
+        getattr(GraphColdDiffusionStrategy, name) for name in ("_compute_losses_impl", *STEP_PARTS)
+    ]
+    body = {called for part in parts for called in part.__code__.co_names}
     assert "training_loss" not in body, (
         "GraphColdDiffusionStrategy now calls training_loss; the upstream process would "
-        f"run under BOTH strategies and the arms could not be told apart. {source[:80]}"
+        "run under BOTH strategies and the arms could not be told apart."
     )
     assert "_apply_degradation" in body, (
         "GraphColdDiffusionStrategy no longer applies its own degradation — the planted "

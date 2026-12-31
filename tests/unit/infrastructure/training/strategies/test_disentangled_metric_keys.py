@@ -19,7 +19,7 @@ from spectramr.infrastructure.training.strategies.disentangled_metric_keys impor
 from spectramr.models.losses.computers import UnifiedDisentangledLossComputer
 from tests.fixtures.run_losses import director_losses
 
-#: What the smoke discarded, less the executor aliases the loop already explains.
+#: What the smoke discarded, less the executor aliases the loop collapses.
 DISCARDED_ON_THE_SMOKE = {"total_loss", "recon", "patch_nce", "style_consistency"}
 
 

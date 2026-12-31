@@ -18,17 +18,31 @@ from typing import Any, ClassVar
 import torch
 
 from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import batch_side_fields
 from spectramr.infrastructure.distributed.owned_modules import OWNED_CALL
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
-from spectramr.infrastructure.training.step_io import accepts_step_io
+from spectramr.infrastructure.training.step_io import TrainingStepInput, accepts_step_io
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy, LossResult
+from spectramr.infrastructure.training.strategies.engine import (
+    LossTerm,
+    PreparedInputs,
+    StepContext,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
 )
 from spectramr.infrastructure.training.strategies.strategy_settings import strategy_block
 from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
+from spectramr.infrastructure.training.utils.metric_data_range import (
+    physical_unit_slice_data_range,
+    registered_psnr,
+)
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.diffusion.reverse_path import resolve_reverse_steps
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
@@ -37,7 +51,7 @@ from spectramr.models.losses.registry import create_loss
 logger = logging.getLogger(__name__)
 
 
-class DisentangledDiffusionStrategy(BaseTrainingStrategy):
+class DisentangledDiffusionStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Training strategy for tissue-space diffusion models.
 
     Combines DDPM noise prediction with Bloch equation physics constraints.
@@ -51,7 +65,6 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
 
     capabilities = StrategyCapabilities(
         paradigm="diffusion",
-        # Both are read off the total configured loss, not the registered mse/psnr.
         emitted_metrics=frozenset({"val_mse", "val_psnr"}),
         lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
@@ -103,32 +116,6 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
             block.noise_reduction,
         )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute losses satisfying the Template Method of BaseTrainingStrategy.
-
-        Delegates to the existing compute_generator_loss logic.
-        """
-        batch = batch_side_fields(kwargs.pop("batch", None))
-        if "input" not in batch:
-            batch["input"] = input_batch
-        if "target" not in batch:
-            batch["target"] = target_batch
-
-        # Remove 'batch_data' to avoid forwarding duplicate keys
-        kwargs.pop("batch_data", None)
-
-        loss_result = self.compute_generator_loss(batch, **kwargs)
-        losses = loss_result.losses
-        if loss_result.g_total_loss is not None:
-            losses["g_total_loss"] = loss_result.g_total_loss
-        return losses
-
     def _schedule(self, n_steps: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Linear-beta DDPM schedule (betas, alphas, alphas_cumprod), shared by train and val."""
         cached = getattr(self, "_ddpm_schedule", None)
@@ -139,25 +126,19 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
             self._ddpm_schedule = cached
         return cached
 
-    def compute_generator_loss(self, batch: dict[str, Any], **kwargs: Any) -> LossResult:
-        """Compute diffusion training loss.
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        def noise_mse(ctx: StepContext) -> torch.Tensor:
+            return self._noise_criterion(ctx.graded.pred, ctx.target) * self._lambda_noise
 
-        Implements standard DDPM noise-prediction training:
-          1. Sample noise ε ~ N(0, I)
-          2. Compute noisy input x_t = √ᾱ_t · x_0 + √(1-ᾱ_t) · ε
-          3. Predict noise: ε_pred = generator(x_t, timesteps=t)
-          4. Loss = MSE(ε_pred, ε)
+        return (Term("noise_mse", noise_mse, 1.0),)
 
-        Args:
-            batch: Training batch with input images and metadata.
-            **kwargs: Additional arguments.
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """``x_t = √ᾱ_t · x_0 + √(1-ᾱ_t) · ε`` of the batch input; ε is what the net predicts."""
+        batch = batch_side_fields(step.batch)
+        if "input" not in batch:
+            batch["input"] = step.input_batch
 
-        Returns:
-            LossResult with the noise prediction loss.
-        """
         device = self.device
-        generator = self.env.generator
-
         # Extract input image (this is x_0)
         x = batch.get("input", batch.get("source"))
         if x is None:
@@ -167,39 +148,19 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
 
         # Sample random timesteps
         B = x.shape[0]
-        n_steps = unwrap_model(generator).n_steps
+        n_steps = unwrap_model(self.env.generator).n_steps
         t = torch.randint(0, n_steps, (B,), device=device)
 
         alpha_cumprod_t = self._schedule(n_steps)[2][t][:, None, None, None]
-
-        # Step 1: Sample noise
         noise = torch.randn_like(x)
-
-        # Step 2: Create noisy input x_t = √ᾱ_t · x_0 + √(1-ᾱ_t) · ε
         x_noisy = alpha_cumprod_t.sqrt() * x + (1.0 - alpha_cumprod_t).sqrt() * noise
 
-        # Step 3: Predict noise via generator. Declare the tensor the model is
-        # ACTUALLY fed (a dict-of-references stash; the snapshot service owns
-        # enabled / interval / budget).
+        # Declare the tensor the model is ACTUALLY fed (a dict-of-references stash; the
+        # snapshot service owns enabled / interval / budget).
         self._declare_model_input(
             {"x_noisy": x_noisy, "timesteps": t}, extra={"model_input_key": "x_noisy"}
         )
-        noise_pred = generator(x_noisy, timesteps=t)
-
-        # Step 4: Primary loss — noise prediction via SSOT
-        loss_noise = self._noise_criterion(noise_pred, noise)
-        losses = {"noise_mse": loss_noise * self._lambda_noise}
-        total = loss_noise * self._lambda_noise
-
-        return LossResult(
-            losses=losses,
-            g_total_loss=total,
-            metrics={
-                # A 0-d tensor, not ``.item()``: the training loop fuses scalar
-                # tensors into one host transfer per log step (non-negotiable 9).
-                "noise_mse": loss_noise.detach(),
-            },
-        )
+        return PreparedInputs(x_noisy, {"timesteps": t}, {"target": noise})
 
     def compute_discriminator_loss(self, batch: dict[str, Any], **kwargs: Any) -> LossResult:
         """No discriminator for diffusion models.
@@ -268,7 +229,8 @@ class DisentangledDiffusionStrategy(BaseTrainingStrategy):
             iteration=resolve_loop_iteration(self),
             losses_dict=env_losses,
         )
-        mse = loss_output.total.item()
-        psnr = -10 * torch.log10(torch.tensor(mse + 1e-10)).item()
+        mse = float(shared_metric("mse", synth.device)(synth, target))
+        peaks = physical_unit_slice_data_range(target)
+        psnr = float(registered_psnr(self.config, synth, target, default_range=peaks))
 
-        return {"val_mse": mse, "val_psnr": psnr}
+        return {"val_loss": loss_output.total.item(), "val_mse": mse, "val_psnr": psnr}

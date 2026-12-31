@@ -3,7 +3,7 @@
 Read for a k-space cold-diffusion arm from the code the judge runs: the relocation record
 (``record_for``), whether an owner outside the constructor takes the key (``taken_by`` over
 ``settings_kwarg_claims``) or an explicit ``model.<key>`` contradicts it, and how the
-constructor's schema reads the key once the ParameterMapper has run (``declaration``). The
+constructor's schema reads the key once ``map_generator_params`` has run (``declaration``). The
 proven model decides from these three; the differential test binds it to the judge.
 """
 

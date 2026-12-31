@@ -16,8 +16,14 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from spectramr.infrastructure.physics.fft_ops import ifft2c  # noqa: E402
+from spectramr.infrastructure.physics.solver_layer import (  # noqa: E402
+    MuSpec,
+    solver_layer,
+)
 from spectramr.models.generators.mamba_unet import (  # noqa: E402  (after importorskip)
     MambaLayer2D,
+    MambaReconstruction,
     MambaUNet,
 )
 from tests.utils.optional_backends import requires_cuda_for_mamba  # noqa: E402
@@ -160,3 +166,20 @@ def test_timestep_embedding_bit_identical_to_pre_shared_ladder(dim):
     want = torch.cat([torch.sin(args), torch.cos(args)], dim=-1)
     got = MambaUNet._get_sinusoidal_embedding(None, t, dim)
     assert torch.equal(got[:, : 2 * half], want)
+
+
+def test_a_solver_layer_is_the_dc_step_of_mamba_reconstruction() -> None:
+    """The backbone is replaced by zero, so the network is the solver from the zero-filled image."""
+    layer = solver_layer("cg_sense", params={"max_iter": 50}, mu=MuSpec(0.1))
+    config = {"features": _FEATURES, "num_cascades": 2}
+    model = MambaReconstruction(**config, data_consistency=layer)
+    assert set(model.state_dict()) == set(MambaReconstruction(**config).state_dict())  # ty: ignore[invalid-argument-type]
+    model.mamba_backbone = torch.nn.Module()
+    model.mamba_backbone.forward = torch.zeros_like
+    mask = (torch.arange(32) % 2 == 0).float().expand(1, 1, 32, 32)
+    kspace = torch.randn(1, 1, 32, 32, dtype=torch.complex64) * mask
+    # One coil: the zero-filled image already minimises both terms at every stage.
+    out = model(torch.view_as_real(kspace[:, 0]).movedim(-1, 1), mask)
+    torch.testing.assert_close(
+        torch.complex(out[:, 0], out[:, 1]), ifft2c(kspace)[:, 0], atol=1e-5, rtol=1e-5
+    )

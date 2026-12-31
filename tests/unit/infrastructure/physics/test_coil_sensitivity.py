@@ -11,9 +11,8 @@ Tests verify physics-level correctness properties from Uecker et al. MRM 2014:
 
 from __future__ import annotations
 
-from typing import Any
-
 import math
+from typing import Any
 
 import numpy as np
 import pytest
@@ -697,16 +696,12 @@ class TestEstimateSmapsAcsOnly:
     corrupt the maps (fixes power_iter, which otherwise IFFTs the whole tensor)."""
 
     def test_acs_only_ignores_outside_acs(self) -> None:
-        # power_iter seeds its init via unseeded randn → seed identically so the
-        # only variable is the (discarded) out-of-ACS corruption.
         kspace, _ = _make_birdcage_kspace(num_coils=4, height=64, width=64)
-        torch.manual_seed(0)
         clean = estimate_smaps(kspace, method="power_iter", acs_size=16, acs_only=True)
         corrupted = kspace.clone()
         mask = torch.ones(64, 64, dtype=torch.bool)
         mask[24:40, 24:40] = False
         corrupted[:, :, mask] = corrupted[:, :, mask] + 50.0
-        torch.manual_seed(0)
         after = estimate_smaps(
             corrupted, method="power_iter", acs_size=16, acs_only=True
         )
@@ -716,13 +711,11 @@ class TestEstimateSmapsAcsOnly:
         # Default (acs_only=False): power_iter uses the whole tensor, so
         # out-of-center corruption DOES change the maps — proving the knob matters.
         kspace, _ = _make_birdcage_kspace(num_coils=4, height=64, width=64)
-        torch.manual_seed(0)
         clean = estimate_smaps(kspace, method="power_iter")
         corrupted = kspace.clone()
         mask = torch.ones(64, 64, dtype=torch.bool)
         mask[24:40, 24:40] = False
         corrupted[:, :, mask] = corrupted[:, :, mask] + 50.0
-        torch.manual_seed(0)
         after = estimate_smaps(corrupted, method="power_iter")
         assert not torch.allclose(clean, after, atol=1e-4)
 
@@ -843,10 +836,10 @@ class TestEspiritFiniteGuard:
 
 
 class TestPowerIterDeterminism:
-    """Guard: power_iter maps must be reproducible run-to-run (seeded init),
+    """Guard: power_iter maps must be reproducible run-to-run,
     so a fixed config yields identical coil maps."""
 
-    def test_seeded_init_is_deterministic(self) -> None:
+    def test_same_input_gives_same_maps(self) -> None:
         kspace, _ = _make_birdcage_kspace(num_coils=4, height=64, width=64)
         a = estimate_csm_power_iter(kspace, num_coils=4, kernel_size=12)
         b = estimate_csm_power_iter(kspace, num_coils=4, kernel_size=12)
@@ -1564,3 +1557,18 @@ class TestEspiritCudaRunsInSpectramrIo:
         seen = TestEspiritEighRunsInSpectramrIo._spy(monkeypatch)
         estimate_csm_espirit(kspace, num_coils=4)
         assert not [n for n, _ in seen if n == "coils:espirit"]
+
+
+def test_the_power_and_the_support_of_one_pass_are_the_two_functions() -> None:
+    maps = torch.randn(2, 4, 8, 6, dtype=torch.complex64)
+    maps[..., :2, :] = 0
+    power, support = coil_sensitivity_mod.coil_power_and_support(maps)
+    assert torch.equal(power, coil_sensitivity_mod.sense_denominator(maps))
+    assert torch.equal(support, coil_sensitivity_mod.coil_support(maps)) and not support.all()
+
+
+def test_load_csm_refuses_non_finite_maps(tmp_path) -> None:
+    p = tmp_path / "csm.pt"
+    torch.save(torch.full((1, 4, 8, 8), float("nan"), dtype=torch.complex64), p)
+    with pytest.raises(ValueError, match="NaN or inf"):
+        load_csm_from_file(str(p))

@@ -52,9 +52,9 @@ CONFLICTING_LAMBDA = 0.5
 
 
 def _latent_arm(*, with_lambda: bool = False) -> LossConfigSchema:
-    """A legal latent arm. ``output_domain: latent`` is required by the schema."""
+    """A legal latent arm. ``policy.output_domain: latent`` is required by the schema."""
     kwargs: dict = {
-        "output_domain": "latent",
+        "policy": {"output_domain": "latent"},
         "latent_losses": [{"name": "kl", "weight": PROBE_WEIGHT}],
     }
     if with_lambda:
@@ -204,7 +204,7 @@ class TestEveryWalkSiteSeesLatent:
 #: a future author reading a bare allowlist cannot tell a decision from an oversight.
 ALLOWED_SUBSET_SITES: dict[tuple[str, str], str] = {
     (
-        "infrastructure/validation/witness/checks/classical_recon_fits.py",
+        "infrastructure/solver_seats/fit_rules.py",
         "fit_scoring_defects",
     ): (
         "Refuses every non-image list outright; image_losses is the one list a "

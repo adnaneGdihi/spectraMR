@@ -8,24 +8,34 @@ from __future__ import annotations
 
 from typing import Any
 
-from spectramr.config.schemas.loader_mask_rules import loader_draws_line_mask
-from spectramr.data.chain.normalization_plan import NormalizationPlan
-from spectramr.infrastructure.builders.directors.infer_split import masking_transforms
-from spectramr.infrastructure.validation.witness.checks.classical_recon_fits import (
-    fit_call_defects,
-    fit_record_defects,
+from spectramr.data.index.solver_items_index import ROUTE as ITEMS_ROUTE
+from spectramr.infrastructure.solver_seats.build import declares_seats
+from spectramr.infrastructure.solver_seats.fit_call import fit_data_defects
+from spectramr.infrastructure.solver_seats.fit_rules import (
+    fit_phase_defects,
     fit_scoring_defects,
+    target_map_defects,
 )
-from spectramr.infrastructure.validation.witness.checks.classical_recon_masks import (
-    SAMPLINGS,
-    drawn_masks,
-    mask_defects,
+from spectramr.infrastructure.solver_seats.item_route import (
+    item_route_defects,
+)
+from spectramr.infrastructure.solver_seats.masks import SAMPLINGS
+from spectramr.infrastructure.solver_seats.requirements import (
+    array_defects,
+    axis_defects,
+    map_defects,
+    regime_defects,
+    sampling_defects,
+    scale_defects,
 )
 from spectramr.infrastructure.validation.witness.checks.classical_recon_noncartesian import (
     samples_defects,
 )
 from spectramr.infrastructure.validation.witness.checks.classical_recon_series import (
     series_defects,
+)
+from spectramr.infrastructure.validation.witness.checks.classical_recon_twin import (
+    twin_series_defects,
 )
 from spectramr.infrastructure.validation.witness.checks.classical_recon_volume import (
     volume_defects,
@@ -39,11 +49,7 @@ from spectramr.infrastructure.validation.witness.registry import (
     register_witness,
 )
 from spectramr.infrastructure.validation.witness.subject import WitnessSubject
-from spectramr.models.generators.classical_recon_arrays import (
-    ARRAY_OWNERS,
-    DELIVERED_AXES,
-    KSPACE_SERIES,
-)
+from spectramr.models.generators.classical_recon_axes import KSPACE_SERIES, serves_images
 from spectramr.models.generators.classical_recon_outputs import (
     COIL_RESOLVED,
     expected_out_channels,
@@ -63,7 +69,6 @@ _SCORE_COILS = ("ifft_magnitude", "sense_magnitude", "sense_weighted_magnitude")
 def classical_recon_defects(settings: Any, meta: dict[str, Any]) -> list[tuple[str, str]]:
     """``(yaml key, message)`` for every requirement of ``meta`` the config does not meet."""
     from spectramr.infrastructure.training.utils.domain_inference import loader_serves_kspace
-    from spectramr.models.generators.classical_recon import required_arrays
 
     data, method = settings.data, meta["name"]
     if meta["sampling"] not in SAMPLINGS:
@@ -74,9 +79,14 @@ def classical_recon_defects(settings: Any, meta: dict[str, Any]) -> list[tuple[s
         message = f"{method} solves {unit}: set model.spatial_dims: {rank}."
         out.append(("model.spatial_dims", message))
     channels = expected_out_channels(meta, settings.model.in_channels)
-    if channels is None:
-        out += fit_scoring_defects(settings, meta) + fit_call_defects(settings, meta)
-        out += fit_record_defects(settings)
+    on_items = data.dataset_type == ITEMS_ROUTE
+    if on_items:
+        out = []  # an item names its own axes, and its outputs are scored by name
+    elif channels is None:
+        kwargs = settings.model.model_kwargs or {}
+        given, drift = kwargs.get("solver_params") or {}, kwargs.get("drift_order")
+        out += fit_phase_defects(settings, meta) + fit_scoring_defects(settings, meta)
+        out += fit_data_defects(settings, meta, given, settings.model.in_channels, drift=drift)
     elif settings.model.out_channels != channels:
         out.append(
             (
@@ -84,96 +94,33 @@ def classical_recon_defects(settings: Any, meta: dict[str, Any]) -> list[tuple[s
                 f"{method} returns {meta['output_domain']}: set model.out_channels: {channels}.",
             )
         )
-    workflow = settings.workflow
-    regime = None if workflow is None else workflow.regime
-    if regime is not None and regime.value not in meta["workflows"]:
-        out.append(
-            (
-                "workflow.regime",
-                f"{method} does not serve workflow.regime {regime.value!r}; it serves "
-                f"{meta['workflows']}. Choose such a method or correct the regime.",
-            )
-        )
+    out += regime_defects(settings, meta, method)
+    if on_items:
+        return out + item_route_defects(settings, meta)
     if (samples := samples_defects(settings, meta)) is not None:
         return out + samples
     if data.dataset_type == KSPACE_SERIES:
         return out + series_defects(settings, meta)
-    for array in required_arrays(meta):
-        owner = ARRAY_OWNERS.get(array)
-        if owner is not None and not owner.declared(data):
-            out.append((owner.key, f"{method} requires {array!r}: set {owner.key}."))
-    if meta["input_domain"] != "image" and not loader_serves_kspace(settings):
-        out.append(("data.dataset_type", f"{method} reads k-space and this loader serves images."))
-    for axis in meta["coupled"]:
-        route = DELIVERED_AXES.get(axis)
-        if route is None or route.domain != meta["input_domain"]:
-            out.append(
-                (
-                    "data.dataset_type",
-                    f"{method} solves {axis!r} together and no loader delivers that axis to a "
-                    f"{meta['input_domain']} method.",
-                )
-            )
-        elif not route.declared(data):
-            out.append(("data.dataset_type", f"{method} requires {axis!r}: set {route.key}."))
-    transforms = [t.name for t in (data.processing.transforms or [])]
-    if (
-        "maps" in meta["required"]
-        and data.coil_maps_root is None
-        and "espirit_sensitivity" not in transforms
-    ):
-        out.append(
-            (
-                "data.coil_maps_root",
-                f"{method} requires coil maps: declare data.coil_maps_root or the "
-                "`espirit_sensitivity` transform.",
-            )
-        )
-    outputs = [o[0] for o in meta["outputs"]]
-    quantitative = data.quantitative
+    out += array_defects(data, meta)
+    if not serves_images(meta, data) and not loader_serves_kspace(settings):
+        said = f"{method} reads k-space and this loader serves images."
+        if meta["input_domain"] == "coil_images":
+            said = f"{method} reads complex images: set data.quantitative.input_holds: complex."
+        out.append(("data.dataset_type", said))
+    twin = twin_series_defects(settings, meta)
+    out += axis_defects(data, meta) + map_defects(data, meta) if twin is None else twin
     fitted = returns_maps(meta)
     if reason := unscored_outputs(meta):
         out.append(("model.model_kwargs.method", reason))
-    elif fitted and not (quantitative.enabled and quantitative.target_maps):
-        out.append(
-            (
-                "data.quantitative.target_maps",
-                f"{method} returns the maps {outputs}: set data.quantitative.enabled and name "
-                "the ones to score in data.quantitative.target_maps.",
-            )
-        )
-    elif fitted and (missing := sorted(set(quantitative.target_maps) - set(outputs))):
-        out.append(
-            (
-                "data.quantitative.target_maps",
-                f"{method} returns {outputs}, not the target map(s) {missing}.",
-            )
-        )
-    loader_draws = loader_draws_line_mask(settings)
-    masked = masking_transforms(settings) or loader_draws
+    elif fitted:
+        out += target_map_defects(data, meta)
     if solves_volume(meta):
         out += volume_defects(settings, meta)
-    elif "mask" in meta["required"] and not mask_is_region(meta):
+    elif twin is None and "mask" in meta["required"] and not mask_is_region(meta):
         # An object mask on this route is the constructor's refusal, not a masking transform's.
-        masks, refused = drawn_masks(settings, loader_draws)
-        out += refused + mask_defects(masks, meta, settings.model.in_channels // 2)
-        if not masked:
-            out.append(
-                (
-                    "data.processing.transforms",
-                    f"{method} requires the sampling mask and nothing here undersamples: add a "
-                    "masking transform, or data.trajectory: cartesian with "
-                    "undersampling.base_acceleration above 1.",
-                )
-            )
-    if NormalizationPlan.from_config(settings).kspace.log_compressed:
-        out.append(
-            (
-                "data.processing.enable_log_scaling",
-                f"{method} solves in linear k-space: set "
-                "data.processing.enable_log_scaling: false.",
-            )
-        )
+        params = (settings.model.model_kwargs or {}).get("solver_params") or {}
+        out += sampling_defects(settings, meta, params, settings.model.in_channels // 2)
+    out += scale_defects(settings, meta)
     scoring = None if settings.validation is None else settings.validation.scoring
     allowed = _SCORE_COILS if meta["output_domain"] in COIL_RESOLVED else _SCORE_IMAGE
     if (
@@ -217,7 +164,7 @@ def classical_recon_requirements_met(subject: WitnessSubject) -> WitnessVerdict:
         else:
             defects = classical_recon_defects(settings, meta)
             message = f"{meta['name']}: every requirement is declared"
-    elif unread := settings.data.quantitative.input_maps:
+    elif (unread := settings.data.quantitative.input_maps) and not declares_seats(settings):
         said = f"{settings.model.model_type} reads no input map, and {unread} are declared."
         defects = [("data.quantitative.input_maps", said)]
     if defects:

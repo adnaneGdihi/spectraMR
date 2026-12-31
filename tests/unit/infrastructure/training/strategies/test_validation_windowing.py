@@ -7,11 +7,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.validation_windowing import (
     generator_validation_forward,
     validation_forward,
     window_3d,
 )
+from tests.utils.weight_table_stub import weight_table
 
 
 def _config(patch_size, chunk_size=2, batch_size=1):
@@ -33,6 +35,16 @@ def test_whole_448_slice_batch_comes_back_at_target_size():
     out = validation_forward(_double, x, _config([64, 64, 1], chunk_size=2))
     assert out.shape == x.shape
     torch.testing.assert_close(out, 2.0 * x, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize(("chunk", "calls"), [(2, [8, 8]), (9, [16]), (16, [16])])
+def test_a_chunk_holds_whole_scans_when_their_images_are_joined(chunk, calls):
+    config, seen = _config([64, 64, 1], chunk_size=chunk), []
+    config.model = SimpleNamespace(
+        model_type="unrolled_reconstruction", model_kwargs={"joint_images": 8}
+    )
+    validation_forward(lambda x: seen.append(len(x)) or x, torch.rand(16, 2, 8, 8), config)
+    assert seen == calls
 
 
 def test_whole_volume_is_windowed_back_to_its_shape():
@@ -163,6 +175,8 @@ def test_mae_validation_tiles_a_whole_slice_into_the_model_img_size():
     generator = torch.nn.Identity()
     generator.img_size = (64, 64, 1)
     strategy = object.__new__(MAEPretrainingStrategy)
+    strategy.loop_state = LoopState()
+    strategy._loss_weight_table = weight_table({})
     strategy.env = SimpleNamespace(generator=generator)
     x = torch.rand(2, 1, 448, 448)
     tiled, grid, slice_hw = strategy._tile_validation_input(x)
@@ -187,6 +201,8 @@ def test_mae_448_slice_at_img_size_256_is_padded_tiled_and_cropped():
     generator = torch.nn.Identity()
     generator.img_size = (256, 256, 1)
     strategy = object.__new__(MAEPretrainingStrategy)
+    strategy.loop_state = LoopState()
+    strategy._loss_weight_table = weight_table({})
     strategy.env = SimpleNamespace(generator=generator)
     x = torch.rand(2, 1, 448, 448)
     tiled, grid, slice_hw = strategy._tile_validation_input(x)

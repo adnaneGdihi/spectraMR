@@ -409,6 +409,7 @@ class KSpaceColdDiffusionGenerator(nn.Module, IGenerator):
     provenance_record = checkpoint_guards.provenance_record
     network_kspace_units = property(checkpoint_guards.network_kspace_units)
     _refuse_other_network_units = checkpoint_guards._refuse_other_network_units
+    _refuse_other_network_log_scale = checkpoint_guards._refuse_other_network_log_scale
     _refuse_mismatched_timestep_scale = checkpoint_guards._refuse_mismatched_timestep_scale
     last_reverse_stats = property(checkpoint_guards.last_reverse_stats)
     sampler_sigma = property(checkpoint_guards.sampler_sigma)

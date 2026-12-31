@@ -21,10 +21,12 @@ import torch
 
 from spectramr.config.schemas.seeds import RunSeedsSchema
 from spectramr.infrastructure.physics.manifolds import BlochRelaxationManifold
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.riemannian_bloch_diffusion_strategy import (
     _UNCACHED_POINT_LIMIT,
     RiemannianBlochDiffusionStrategy,
 )
+from tests.utils.weight_table_stub import weight_table
 
 
 def _strategy(*, cache_resolution: int = 4):
@@ -206,3 +208,24 @@ class TestHeldoutQMapValidation:
         maps = _map_stack(b=1, x=2, y=2, z=1).squeeze(-1)
         with pytest.raises(ValueError, match="heldout_eval_t"):
             strat.validation_step(maps, maps, batch_idx=0)
+
+
+def test_background_voxels_do_not_train_the_field():
+    """Masked maps are mostly (0, 0, 0); those points are off the manifold and never graded."""
+    stub = object.__new__(RiemannianBlochDiffusionStrategy)
+    stub.manifold, stub._logged_point_count = BlochRelaxationManifold(cache_resolution=4), -1
+    stub.loop_state = LoopState()
+    stub._loss_weight_table = weight_table({"fisher_quadratic_foreground": 1.0})
+    stub.env = types.SimpleNamespace(generator=None, losses=None)
+    stub.t_min, stub.t_max = 1e-3, 1.0
+    stub.metric_refresh_interval, stub._last_refresh_epoch = 0, -1
+    stub._declare_model_input = lambda *a, **k: None
+    field = torch.zeros(2 * 4 * 4, 3, requires_grad=True)
+    stub.env.generator = lambda theta, t, cond: field
+    maps = _map_stack(b=2, x=4, y=4, z=1).squeeze(-1)
+    maps[:, :, :, 2:] = 0.0
+    out = stub._compute_losses_impl(None, maps, epoch=0)
+    out["g_total_loss"].backward()
+    foreground = (maps > 0).all(dim=1).reshape(-1)
+    assert (field.grad[~foreground] == 0).all()  # ty: ignore[not-subscriptable]
+    assert (field.grad[foreground].abs().sum(dim=1) > 0).all()  # ty: ignore[not-subscriptable]

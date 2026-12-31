@@ -498,6 +498,22 @@ def test_use_real_stack_grades_real_stack_vs_b0(monkeypatch) -> None:
     assert val["val_b0_field_rmse"] == val["val_b0_field_rmse"]  # not NaN
 
 
+@pytest.mark.parametrize("lambda_smooth", [0.0, 0.5])
+def test_use_real_stack_applies_the_declared_smoothness_weight(lambda_smooth: float) -> None:
+    cfg = _cfg("bssfp_banding", lambda_smooth=lambda_smooth)
+    cfg.physics.multi_acquisition.use_real_stack = True
+    st = ConcreteMultiAcquisitionStrategy.__new__(ConcreteMultiAcquisitionStrategy)
+    st.loop_state = LoopState()
+    st.config = cfg  # ty: ignore[invalid-assignment]
+    st.device = torch.device("cpu")
+    st._setup_strategy_specific_components()
+    st.env = SimpleNamespace(generator=torch.nn.Identity())  # ty: ignore[invalid-assignment]
+    stack, b0 = torch.randn(2, 1, 8, 8), torch.zeros(2, 1, 8, 8)
+    loss, pred, field = st._real_stack_loss(stack, b0)
+    expected = (pred - field).square().mean() + lambda_smooth * st._spatial_smoothness(pred)
+    assert torch.allclose(loss, expected)
+
+
 def test_use_real_stack_train_step_feeds_the_loaded_stack() -> None:
     """Path A trained on ``None`` (train_step never unpacked the loaded input)."""
     from spectramr.data.batch_types import BatchAdapter
@@ -1914,3 +1930,25 @@ def test_skipping_the_unweighted_probe_leaves_the_gradients_unchanged() -> None:
         grads.append(torch.autograd.grad(loss, params, allow_unused=True))
     for a, b in zip(*grads, strict=True):
         assert (a is None and b is None) or torch.equal(a, b)
+
+
+def test_tiled_validation_masks_the_visuals_with_the_whole_slice_anatomy(monkeypatch) -> None:
+    """The anatomy was cached as tiles, so each slice was masked by, or broadcast over, one tile."""
+    from spectramr.infrastructure.training.strategies import multi_acquisition_strategy as mod
+
+    st = _hf_strategy(0.0)
+    monkeypatch.setattr(mod, "validation_tile_for", lambda *_a: (32, 32))
+    target = torch.zeros(2, 1, 64, 64)
+    target[0, :, :32, :32], target[1, :, 32:, 32:] = 1.0, 1.0
+    field = torch.ones(2, 1, 64, 64)
+    monkeypatch.setattr(
+        st,
+        "_field_loss",
+        lambda tgt, *_a, **_k: (
+            setattr(st, "_last_anat", tgt),
+            torch.ones_like(tgt),
+            torch.ones_like(tgt),
+        ),
+    )
+    st.validation_step(target, target)
+    assert torch.equal(st._last_visual_target, field * target)

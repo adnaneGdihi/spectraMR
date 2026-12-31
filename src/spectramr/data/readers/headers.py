@@ -15,13 +15,17 @@ from typing import Any
 import numpy as np
 
 from spectramr.data.readers import native
-from spectramr.data.readers.registry import ArrayHeader
+from spectramr.data.readers.records import ArrayHeader, ReadAttrs
+
+
+def nifti_attrs(path: Path) -> ReadAttrs:
+    """The attributes ``read`` gives a NIfTI file, without its voxels."""
+    return native._attrs(native._call(native._native().read_nifti_header, path), "nifti")
 
 
 def nifti_header(path: Path) -> tuple[ArrayHeader, ...]:
     """The one stored volume of a ``.nii``, ``.nii.gz`` or a pair's ``.hdr``."""
-    meta = native._call(native._native().read_nifti_header, path)
-    attrs = native._attrs(meta, "nifti")
+    attrs = nifti_attrs(path)
     return (
         ArrayHeader(
             key=None,

@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.field_cold_diffusion_strategy import (
+    FieldColdDiffusionStrategy,
     cold_diffusion_sample,
-    compute_field_cold_diffusion_loss,
     field_degrade,
     field_degrade_delta,
 )
+from spectramr.models.losses.registry import create_loss
+from tests.utils.weight_table_stub import weight_table
 
 
 @pytest.fixture(autouse=True)
@@ -19,6 +24,19 @@ def _run_plan(monkeypatch):
     from spectramr.core import seeding
 
     monkeypatch.setattr(seeding, "_ACTIVE", seeding.SeedPlan(master=0))
+
+
+def _strategy(restorer: nn.Module, **schedule: float) -> FieldColdDiffusionStrategy:
+    strat = object.__new__(FieldColdDiffusionStrategy)
+    strat.loop_state, strat._loss_weight_table = LoopState(), weight_table({"l1": 1.0})
+    strat.env = SimpleNamespace(generator=restorer, losses={"l1": create_loss("l1")})
+    vars(strat).update({f"_fcd_{name}": value for name, value in schedule.items()})
+    return strat
+
+
+def _step(strat: FieldColdDiffusionStrategy, target: torch.Tensor, **batch: torch.Tensor) -> dict:
+    batch = {"input": target, "target": target, **batch}
+    return strat._compute_losses_impl(input_batch=target, target_batch=target, batch=batch)
 
 
 class _IdentityRestorer(nn.Module):
@@ -65,12 +83,9 @@ def test_sample_recovers_start_with_identity_restorer() -> None:
 
 
 def test_loss_keys_and_finite() -> None:
-    out = compute_field_cold_diffusion_loss(
-        _IdentityRestorer(), torch.rand(2, 1, 16, 16), train_steps=10,
-        min_cutoff=0.25, max_cutoff=5.0,
-    )
-    assert {"loss_total", "loss_restore"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _step(_strategy(_IdentityRestorer()), torch.rand(2, 1, 16, 16))
+    assert {"g_total_loss", "loss_restore"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_geometric_schedule_per_step_increments_are_balanced() -> None:
@@ -93,17 +108,18 @@ def test_loss_reduces_with_a_real_restorer() -> None:
     net = FieldVelocityUNet(width=16)
     opt = torch.optim.Adam(net.parameters(), lr=1e-2)
     target = torch.rand(2, 1, 16, 16)
+    strat = _strategy(net, train_steps=4, min=0.5, max=5.0)
     first = None
     out = None
     for _ in range(60):
         opt.zero_grad(set_to_none=True)
-        out = compute_field_cold_diffusion_loss(net, target, train_steps=4, min_cutoff=0.5, max_cutoff=5.0)
-        out["loss_total"].backward()
+        out = _step(strat, target)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_strategy_registered_in_factory() -> None:
@@ -124,12 +140,8 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     # batch=<TrainingBatch>, which is NOT a dict. The original `isinstance(batch, dict)`
     # guard rejected it and crashed every MICCAI arm at step 0; the dict-only helper tests
     # never exercised this path. The guard must accept any mapping exposing .get.
-    import types
 
     from spectramr.data.batch_types import BatchAdapter
-    from spectramr.infrastructure.training.strategies.field_cold_diffusion_strategy import (
-        FieldColdDiffusionStrategy,
-    )
     from spectramr.models.generators.field_velocity_unet import FieldVelocityUNet
 
     tb = BatchAdapter.from_dict(
@@ -140,26 +152,18 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
             "field_strength_target": torch.tensor([7.0, 1.5]),
         }
     )
-    strat = object.__new__(FieldColdDiffusionStrategy)
-    strat.env = types.SimpleNamespace(generator=FieldVelocityUNet(width=16))
+    strat = _strategy(FieldVelocityUNet(width=16))
 
     out = strat._compute_losses_impl(
         input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
     )
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_loss_threads_contrast_id_to_restorer() -> None:
     rec = _RecordingRestorer()
     cid = torch.tensor([0, 1])
-    compute_field_cold_diffusion_loss(
-        rec,
-        torch.rand(2, 1, 16, 16),
-        train_steps=4,
-        min_cutoff=0.25,
-        max_cutoff=5.0,
-        contrast_id=cid,
-    )
+    _step(_strategy(rec, train_steps=4), torch.rand(2, 1, 16, 16), contrast_id=cid)
     assert rec.seen_contrast is cid
 
 
@@ -180,12 +184,8 @@ def test_sample_threads_contrast_id_to_restorer() -> None:
 def test_compute_losses_forwards_batch_contrast_id() -> None:
     # The strategy must extract the batch's contrast_id and thread it to the
     # restorer, so a contrast-conditioned FieldVelocityUNet actually sees it (#15).
-    import types
 
     from spectramr.data.batch_types import BatchAdapter
-    from spectramr.infrastructure.training.strategies.field_cold_diffusion_strategy import (
-        FieldColdDiffusionStrategy,
-    )
 
     rec = _RecordingRestorer()
     tb = BatchAdapter.from_dict(
@@ -197,8 +197,7 @@ def test_compute_losses_forwards_batch_contrast_id() -> None:
             "contrast_id": torch.tensor([0, 2]),
         }
     )
-    strat = object.__new__(FieldColdDiffusionStrategy)
-    strat.env = types.SimpleNamespace(generator=rec)
+    strat = _strategy(rec)
     strat._compute_losses_impl(
         input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
     )
@@ -207,15 +206,10 @@ def test_compute_losses_forwards_batch_contrast_id() -> None:
 
 
 def test_validation_forward_threads_contrast_id() -> None:
-    import types
 
-    from spectramr.infrastructure.training.strategies.field_cold_diffusion_strategy import (
-        FieldColdDiffusionStrategy,
-    )
 
     rec = _RecordingRestorer()
-    strat = object.__new__(FieldColdDiffusionStrategy)
-    strat.env = types.SimpleNamespace(generator=rec)
+    strat = _strategy(rec)
     strat._fcd_n_steps = 3
     strat._fcd_min = 0.25
     strat._fcd_max = 5.0
@@ -279,11 +273,12 @@ def _gaussian_strategy(restorer: nn.Module, **cfg_kw):
     )
 
     strat = object.__new__(FieldColdDiffusionStrategy)
+    strat.loop_state, strat._loss_weight_table = LoopState(), weight_table({"l1": 1.0})
     strat._verify_strategy_config = lambda **_: None
     strat.config = types.SimpleNamespace(
         training=types.SimpleNamespace(field_cold_diffusion=FieldColdDiffusionConfig(**cfg_kw))
     )
-    strat.env = types.SimpleNamespace(generator=restorer)
+    strat.env = types.SimpleNamespace(generator=restorer, losses={"l1": create_loss("l1")})
     strat._setup_strategy_specific_components()
     return strat
 
@@ -302,8 +297,8 @@ def test_gaussian_degradation_changes_the_training_loss() -> None:
     torch.manual_seed(0)
     lp = lowpass._compute_losses_impl(input_batch=tb.input, target_batch=target, batch=tb)
     # Identity restorer: the gaussian loss is E|sigma * eps| = 0.5 * sqrt(2/pi) ~ 0.40.
-    assert 0.3 < float(g["loss_total"]) < 0.5
-    assert not torch.isclose(g["loss_total"], lp["loss_total"])
+    assert 0.3 < float(g["g_total_loss"]) < 0.5
+    assert not torch.isclose(g["g_total_loss"], lp["g_total_loss"])
 
 
 def test_gaussian_validation_forward_runs_the_gaussian_sampler() -> None:

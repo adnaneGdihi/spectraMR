@@ -340,8 +340,8 @@ Advisory (reported, never blocks)
 ---------------------------------
 
 ``declared_keys_are_not_discarded`` (Tier 1)
-    Lists every key the YAML declares that an ``extra="ignore"`` block dropped
-    before the model existed. The run never sees them; the file still shows
+    Lists every key the YAML declares that its block dropped before the model existed
+    (``DEAD_KEYS``: keys of old configs that nothing reads; any other unknown key is refused). The run never sees them; the file still shows
     them. Nothing else in the ladder can see this class, because the resolved
     config is *correct* — the value simply is not in it.
 
@@ -1040,6 +1040,12 @@ advisory and what promotes them.
        name) is dropped at runtime while the loss census reads it as the
        objective. A strategy that has not declared its ownership is reported
        UNVERIFIED.
+   * - ``required_losses_are_declared``
+     - error
+     - a strategy that trains on losses of its own (``required_losses``: the
+       eps matching of a diffusion arm, the measurement consistency of
+       equivariant imaging) whose arm does not declare them. The message gives
+       the entry to add; weight 0 turns a term off.
    * - ``no_dead_precision_flag``
      - error
      - ``training.enable_mixed_precision`` declared: no code path reads it and the

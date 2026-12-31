@@ -21,6 +21,7 @@ from typing import Any
 import numpy as np
 
 from spectramr.config.schemas.data.outputs import OutputDtype
+from spectramr.core.native_extension import extension_submodule
 from spectramr.data.plane._native import native
 from spectramr.data.plane.writers import encoders
 from spectramr.data.plane.writers.registry import encoder_for, writer_formats
@@ -224,6 +225,18 @@ class WriterService:
         if not name.lower().endswith(".pt"):
             raise ValueError(f"{name!r}: write_payload writes .pt files only")
         return native.write_pt(name, dict(payload))
+
+    @staticmethod
+    def write_dicom_series(
+        folder: PathLike, array: np.ndarray, affine: np.ndarray, **attributes: Any
+    ) -> dict[str, Any]:
+        """Write a ``(slice, row, column)`` volume as a DICOM series; returns the writer's report.
+
+        ``affine`` maps ``(row, column, slice)`` to LPS mm. Not a Rust plane-table format, so it
+        calls ``spectramr_io.write.write_dicom``, whose options ``attributes`` are.
+        """
+        writer = extension_submodule("DICOM output", "write", ("write_dicom",))
+        return dict(writer.write_dicom(os.fspath(folder), array, affine, **attributes))
 
     def write_image(self, path: PathLike, array: np.ndarray, *, mode: str | None = None) -> None:
         """Write a uint8/uint16 ``(H, W[, C])`` array as PNG; ``mode``, if given, must match it."""

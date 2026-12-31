@@ -1,4 +1,4 @@
-"""Feature body of IBVFTrainingStrategy, moved out of the class file."""
+"""Feature body of IBVFTrainingStrategy."""
 
 from __future__ import annotations
 

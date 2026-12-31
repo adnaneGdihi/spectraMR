@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import numpy as np
 
+#: Fewer observations than this and there are no quartiles to speak of.
+MIN_BOX_N = 4
+
 
 def t_ci_half_width(values, *, confidence: float = 0.95) -> float:
     r"""Half-width of the Student-t confidence interval for the mean.

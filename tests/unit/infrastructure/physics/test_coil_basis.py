@@ -134,7 +134,7 @@ class TestMeasurementNoiseSigma:
 
 
 class TestAnchorMapPhase:
-    """Power-iteration maps carry a per-pixel phase set by the coil order; the anchor removes it."""
+    """An estimator leaves the phase of each pixel free; the anchor fixes it from the data."""
 
     C, H, W = 4, 32, 32
 
@@ -155,11 +155,13 @@ class TestAnchorMapPhase:
         )
         return fft2c((maps * image)[None].to(torch.complex64))
 
-    def _combined(self, k: torch.Tensor, *, anchored: bool) -> torch.Tensor:
+    def _combined(
+        self, k: torch.Tensor, *, anchored: bool, turn: torch.Tensor | float = 1.0
+    ) -> torch.Tensor:
         box = torch.zeros(1, 1, self.H, self.W)
         box[..., self.W // 2 - 6 : self.W // 2 + 6] = 1.0
         acs = k * box
-        maps = estimate_csm_power_iter(acs, self.C)
+        maps = estimate_csm_power_iter(acs, self.C) * turn
         if anchored:
             maps = anchor_map_phase(maps, acs)
         return (maps.conj() * ifft2c(k)).sum(dim=1)
@@ -175,13 +177,15 @@ class TestAnchorMapPhase:
         mixed = _mix(_random_unitary(self.C, 0), k)
         assert self._rel(self._combined(mixed, anchored=True), base) < 1e-5
 
-    def test_planted_without_the_anchor_a_permutation_changes_the_image(self) -> None:
-        """PLANTED: the unanchored combined image moves by O(1) under a coil permutation."""
+    def test_the_anchor_removes_a_phase_that_differs_from_pixel_to_pixel(self) -> None:
+        """PLANTED: turning each pixel of the maps moves the unanchored image by O(1)."""
         k = self._kspace()
-        error = self._rel(
-            self._combined(k[:, PERM], anchored=False), self._combined(k, anchored=False)
-        )
-        assert error > 0.5
+        gen = torch.Generator().manual_seed(0)
+        turn = torch.exp(2j * torch.pi * torch.rand(1, 1, self.H, self.W, generator=gen))
+        base = self._combined(k, anchored=False)
+        assert self._rel(self._combined(k, anchored=False, turn=turn), base) > 0.5
+        base = self._combined(k, anchored=True)
+        assert self._rel(self._combined(k, anchored=True, turn=turn), base) < 1e-5
 
     def test_a_shape_mismatch_raises(self) -> None:
         with pytest.raises(ValueError, match="must match"):
@@ -223,3 +227,12 @@ def test_zca_runs_spectramr_io_eigh_and_equals_the_torch_result(monkeypatch) -> 
     root = w.sqrt().to(v.dtype)
     torch.testing.assert_close(whiten, ((v / root) @ v.conj().T).to(torch.complex64))
     torch.testing.assert_close(unwhiten, ((v * root) @ v.conj().T).to(torch.complex64))
+
+
+def test_probe_coil_maps_are_distinct_and_unit_rss() -> None:
+    from spectramr.infrastructure.physics.coil_basis import probe_coil_maps
+
+    maps = probe_coil_maps(4, 12, 10, torch.device("cpu"))
+    assert maps.shape == (4, 12, 10)
+    torch.testing.assert_close(maps.abs().square().sum(0), torch.ones(12, 10))
+    assert not torch.allclose(maps[0], maps[1])

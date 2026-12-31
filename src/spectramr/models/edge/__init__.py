@@ -1,10 +1,9 @@
 """Edge deployment models."""
 
-from spectramr.models.edge.q_fno import QFNO, FourierLayer, QuantizedLinear, create_q_fno
+from spectramr.models.edge.q_fno import QFNO, FourierLayer, QuantizedLinear
 
 __all__ = [
     "QFNO",
     "FourierLayer",
     "QuantizedLinear",
-    "create_q_fno",
 ]

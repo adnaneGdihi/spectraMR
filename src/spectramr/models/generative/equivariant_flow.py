@@ -1,9 +1,10 @@
 """C_n-equivariant normalizing flow.
 
 A normalizing flow whose every block is ``C_n``-equivariant, so the
-learned density is exactly invariant to the discrete in-plane rotations of
-the cyclic group ``C_n`` (a subgroup of ``SO(2)``):
-``log p(rho_g x) = log p(x)`` for all ``g``. Equivariance is preserved
+learned density is invariant to in-plane rotations: ``log p(R x) = log p(x)``,
+exactly for the 90-degree rotations ``R`` of a square image. With ``n = 8`` the
+kernels also share weights over 45-degree steps, but rotating the image itself
+by 45 degrees interpolates, so that invariance is approximate. Equivariance is preserved
 under composition, so it suffices to compose equivariant ActNorm, group
 convolution and group coupling blocks.
 
@@ -25,19 +26,15 @@ import torch
 import torch.nn as nn
 
 from spectramr.models.blocks.equivariant.group_actnorm import GroupActNorm2d
-from spectramr.models.blocks.equivariant.group_conv import GroupConv2d
 from spectramr.models.blocks.equivariant.group_coupling import GroupCoupling
 from spectramr.models.registry import register_model
 
 
 class _EquivariantStep(nn.Module):
-    """One equivariant flow step: GroupActNorm -> GroupConv mix -> GroupCoupling.
+    """One equivariant flow step: GroupActNorm -> GroupCoupling -> swap of the two orbit halves.
 
-    The 1x1-conv channel mix of standard Glow is replaced by a 1x1
-    :class:`GroupConv2d` (block-diagonal over orbits), which is invertible
-    in practice via the coupling/actnorm pair around it; here it is used as
-    an equivariant feature mix and its (small) volume change is folded into
-    the coupling's learnable scale during training.
+    The swap permutes whole orbits, so it is equivariant and has log-determinant 0. Without it
+    every coupling would condition on the same half, which would then only ever be rescaled.
     """
 
     def __init__(
@@ -54,12 +51,16 @@ class _EquivariantStep(nn.Module):
 
     def forward(self, x: torch.Tensor, reverse: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         if reverse:
-            x, ld_c = self.coupling(x, reverse=True)
+            x, ld_c = self.coupling(self._swap(x), reverse=True)
             x, ld_a = self.actnorm(x, reverse=True)
             return x, ld_a + ld_c
         x, ld_a = self.actnorm(x, reverse=False)
         x, ld_c = self.coupling(x, reverse=False)
-        return x, ld_a + ld_c
+        return self._swap(x), ld_a + ld_c
+
+    @staticmethod
+    def _swap(x: torch.Tensor) -> torch.Tensor:
+        return torch.cat(x.chunk(2, dim=1)[::-1], dim=1)
 
 
 @register_model(
@@ -72,12 +73,19 @@ class _EquivariantStep(nn.Module):
     requires_paired_data=False,
 )
 class EquivariantFlow(nn.Module):
-    """C_n-equivariant normalizing flow.
+    """C_n-equivariant augmented normalizing flow.
+
+    A ``C``-channel regular-representation feature has more dimensions than the image, so a
+    learned lift into it is not a bijection and its volume change is undefined: scaling the lift
+    down and the first actnorm up raises such a "likelihood" without bound. The lift here is a
+    fixed isometry of ``(x, eps)``, with ``eps ~ N(0, I)`` filling the ``C - in_channels``
+    dimensions ``x`` leaves free, and :meth:`log_prob` is the augmented-flow lower bound
+    ``log p(x) >= E_eps[log p(h) - log q(eps)]`` (Huang et al. 2020, arXiv:2002.07101).
 
     Args:
         in_channels: Image channels (default 1, magnitude MRI).
         out_channels: Must equal ``in_channels`` (flows are bijections).
-        group_order: Order ``n`` of the cyclic group ``C_n`` (4, 8 or 16).
+        group_order: Order ``n`` of the cyclic group ``C_n`` (4 or 8).
         num_steps: Number of equivariant flow steps.
         base_channels: Base (per-orbit) feature width; total feature
             channels are ``base_channels * group_order``.
@@ -88,7 +96,8 @@ class EquivariantFlow(nn.Module):
             channel mismatch (no silent fallback).
     """
 
-    SUPPORTED_GROUPS = (4, 8, 16)
+    #: The orders with an exact action on a 3x3 kernel (``ring_rotation_index``).
+    SUPPORTED_GROUPS = (4, 8)
 
     def __init__(
         self,
@@ -118,19 +127,17 @@ class EquivariantFlow(nn.Module):
                 f"base_channels must be even for the coupling split, got {base_channels}."
             )
 
+        if in_channels > base_channels:
+            raise ValueError(
+                f"each image channel occupies one orbit: in_channels={in_channels} exceeds "
+                f"base_channels={base_channels}."
+            )
+
         self.in_channels = int(in_channels)
         self.group_order = int(group_order)
         self.base_channels = int(base_channels)
         self.feature_channels = self.base_channels * self.group_order
 
-        # Equivariant lift: 1x1 group conv from the in_channels (tiled across
-        # the group axis) to the regular-representation feature space.
-        self.lift = GroupConv2d(
-            self.in_channels * self.group_order,
-            self.feature_channels,
-            kernel_size=1,
-            group_order=self.group_order,
-        )
         self.steps = nn.ModuleList(
             [
                 _EquivariantStep(
@@ -140,40 +147,49 @@ class EquivariantFlow(nn.Module):
             ]
         )
 
-    def _lift(self, x: torch.Tensor) -> torch.Tensor:
-        # Tile the image across the group axis to form a regular-rep input.
-        tiled = x.repeat(1, self.group_order, 1, 1)
-        return self.lift(tiled)
+    def _lift(self, x: torch.Tensor, noise: torch.Tensor | None = None) -> torch.Tensor:
+        """The isometry ``(x, noise) -> h``; ``noise=None`` is the zero-noise section.
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Forward direction ``x -> (z, log_det_J)``.
-
-        Returns the flattened group-feature latent and the per-sample
-        accumulated log-Jacobian-determinant ``[B]``.
+        Channel ``i`` of ``x`` is spread evenly over orbit ``i`` and ``noise`` must have no
+        component along it (:meth:`_auxiliary_noise`).
         """
-        h = self._lift(x)
-        log_det = x.new_zeros(x.shape[0])
-        for step in self.steps:
-            h, ld = step(h, reverse=False)
-            log_det = log_det + ld
-        return h.flatten(1), log_det
+        b, k, height, width = x.shape
+        spread = x.unsqueeze(2).expand(b, k, self.group_order, height, width)
+        h = x.new_zeros(b, self.feature_channels, height, width) if noise is None else noise
+        used = k * self.group_order
+        image = spread.reshape(b, used, height, width) / math.sqrt(self.group_order)
+        return torch.cat([h[:, :used] + image, h[:, used:]], dim=1)
 
-    def forward_features(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Like :meth:`forward` but returns the spatial latent ``[B, C, H, W]``.
+    def _auxiliary_noise(self, x: torch.Tensor) -> torch.Tensor:
+        """Standard normal features with the ``in_channels`` image directions projected out."""
+        b, k, height, width = x.shape
+        eps = torch.randn(
+            b, self.base_channels, self.group_order, height, width, device=x.device, dtype=x.dtype
+        )
+        image_orbits = eps[:, :k] - eps[:, :k].mean(dim=2, keepdim=True)
+        return torch.cat([image_orbits, eps[:, k:]], dim=1).flatten(1, 2)
 
-        Useful for the equivariance probe, which compares ``f(rho_g x)``
-        against ``rho_g f(x)`` in the feature layout.
-        """
-        h = self._lift(x)
-        log_det = x.new_zeros(x.shape[0])
+    def _flow(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        log_det = h.new_zeros(h.shape[0])
         for step in self.steps:
             h, ld = step(h, reverse=False)
             log_det = log_det + ld
         return h, log_det
 
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """One augmented draw ``(x, eps) -> (z, log_det_J)``, ``z`` flattened, ``log_det`` ``[B]``."""
+        z, log_det = self._flow(self._lift(x, self._auxiliary_noise(x)))
+        return z.flatten(1), log_det
+
+    def forward_features(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The spatial latent ``[B, C, H, W]`` at zero noise, for the equivariance probe."""
+        return self._flow(self._lift(x))
+
     def log_prob(self, x: torch.Tensor) -> torch.Tensor:
-        """Per-sample log-likelihood ``[B]`` under the standard-normal prior."""
-        z, log_det_j = self.forward(x)
-        d = z.shape[1]
-        prior = -0.5 * (z**2).sum(dim=1) - 0.5 * d * math.log(2 * math.pi)
-        return prior + log_det_j
+        """Per-sample one-draw lower bound on ``log p(x)`` ``[B]``, standard-normal prior."""
+        noise = self._auxiliary_noise(x)
+        z, log_det = self._flow(self._lift(x, noise))
+        # log N(z) - log q(noise): the noise covers all but x's own dimensions, so x's
+        # share of the Gaussian constant is what remains.
+        energy = z.square().flatten(1).sum(dim=1) - noise.square().flatten(1).sum(dim=1)
+        return log_det - 0.5 * energy - 0.5 * x[0].numel() * math.log(2 * math.pi)

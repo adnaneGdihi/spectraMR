@@ -25,23 +25,6 @@ class _InvertedResidual(nn.Module):
         super().__init__()
         mid = in_ch * expand_ratio
         self.use_residual = in_ch == out_ch
-        self.block = nn.Sequential(
-            # Pointwise expand
-            nn.Conv2d(in_ch, mid, 1, bias=False),
-            nn.BatchNorm2d(mid),
-            nn.SiLU(inplace=True),
-            # Depthwise
-            nn.Conv2d(mid, mid, 3, padding=1, groups=mid, bias=False),
-            nn.BatchNorm2d(mid),
-            nn.SiLU(inplace=True),
-            # Squeeze-excite
-            nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(mid, mid // 4, 1),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(mid // 4, mid, 1),
-            nn.Sigmoid(),
-        )
-        # SE is applied as a gate — we split this into two paths:
         self.pw_expand = nn.Sequential(
             nn.Conv2d(in_ch, mid, 1, bias=False),
             nn.BatchNorm2d(mid),

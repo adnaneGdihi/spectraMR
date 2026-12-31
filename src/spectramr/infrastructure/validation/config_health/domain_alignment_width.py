@@ -41,6 +41,11 @@ class DomainAlignmentWidthSupport:
             stacked_combine=config.data.pairing.stacked_combine,
         )
 
+        svd_width = coil_mode == "svd" and expected_channels is not None
+        if svd_width and self._channels_per_virtual_coil(model_type) == 1:  # ty: ignore[missing-attribute]
+            expected_channels //= 2
+            reason = f"{reason}; '{model_type}' counts complex coils: {expected_channels}"
+
         # Paired-contrast fusion models consume both source + target
         # contrasts in one tensor (M4Raw cross-contrast loader cats them
         # along the coil axis when ``single_contrast=false``), so the

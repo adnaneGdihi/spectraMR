@@ -16,6 +16,7 @@ from pathlib import Path
 import pandas as pd
 
 from ..metadata import RunMetadata
+from ..palette import REFERENCE
 from ..style import colour_for
 from ._grid import MAX_PANELS, new_grid, write_chunks
 from .metric_bars import _label
@@ -38,7 +39,7 @@ def _draw(chunk, paired, arms, baseline, phase):
         diffs = subject_differences(paired, phase, metric, variants)
         xs = [0, *[variants.index(v) + 1 for v in diffs.columns]]
         for _, row in diffs.iterrows():
-            ax.plot(xs, [0.0, *row.to_numpy(dtype=float)], color="#999999", lw=0.5, alpha=0.5)
+            ax.plot(xs, [0.0, *row.to_numpy(dtype=float)], color=REFERENCE, lw=0.5, alpha=0.5)
         for v in diffs.columns:
             x = variants.index(v) + 1
             colour = colour_for(v, arms.index(v))
@@ -46,18 +47,18 @@ def _draw(chunk, paired, arms, baseline, phase):
         ax.plot(
             xs, [0.0, *diffs.mean().to_numpy(dtype=float)], "-", color="black", lw=1.0, zorder=3
         )
-        ax.axhline(0.0, color="#555555", lw=0.6)
+        ax.axhline(0.0, color=REFERENCE, lw=0.6)
         ax.set_xticks([0, *range(1, len(variants) + 1)])
-        ax.set_xticklabels([baseline, *variants], rotation=30, ha="right", fontsize=6)
+        ax.set_xticklabels([baseline, *variants], rotation=30, ha="right")
         scale = next((p.scale for k, p in paired.items() if k[1] == metric), "metric")
         ax.set_ylabel(
             _label(metric) + (" (1/N_eq)" if "1/N_eq" in scale else "") + ": arm - baseline"
         )
     fig.suptitle(
         f"{phase}: one line per subject (inference: per case); markers are mean differences",
-        fontsize="x-small",
+        fontsize="small",
     )
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.tight_layout()
     return fig
 
 

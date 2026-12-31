@@ -31,14 +31,25 @@ from spectramr.config.schemas.training.strategy_knobs_2026_08 import (
     DTN2STrainingConfigSchema,
 )
 from spectramr.core.module_utils import unwrap_model
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term, graded_loss
 from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.models.blocks.dtn2s_mask import build_dtn2s_mask, dual_traversal_pair
 from spectramr.models.blocks.hilbert_order import HilbertOrder
 from spectramr.models.capabilities import StrategyCapabilities
 
 
-class DTN2SStrategy(BaseTrainingStrategy):
+class DTN2SStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Dual-Traversal Noise2Self self-supervised denoising (Spec §10).
 
     The model (``env.generator``) must accept a flat sequence
@@ -163,54 +174,36 @@ class DTN2SStrategy(BaseTrainingStrategy):
         del batch_idx
         return self._validation_forward(input_batch, {})
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute DTN2S J-invariant denoising loss.
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """``input_batch`` alone: a single noisy volume, masked along phi_A.
 
-        ``input_batch`` is the *only* required tensor (single noisy
-        volume). ``target_batch`` is ignored — this is unsupervised.
+        The batch target is ignored; the graded target is the same volume read along phi_B.
         """
-        del target_batch
-        generator = self.env.generator
-        self._require_j_invariant_backbone(generator)
+        input_batch = step.input_batch
+        self._require_j_invariant_backbone(self.env.generator)
 
         phi_a, phi_b = self._resolve_traversals(input_batch)
         mask = self._resolve_mask(input_batch)  # (N,) bool
 
-        # 1) Linearise both traversals
         s_a = phi_a.linearize(input_batch)  # (B, C, N)
         s_b = phi_b.linearize(input_batch)  # (B, C, N) — target
+        # J-invariance: blocked positions are zeroed in s_a.
+        return PreparedInputs(s_a.masked_fill(mask, 0.0), batch_context={"target": s_b})
 
-        # 2) Zero blocked positions in s_a (J-invariance enforcement)
-        s_a_masked = s_a.masked_fill(mask, 0.0)
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        pred, s_b = prediction.output, prepared.batch_context["target"]
+        if pred.shape != s_b.shape:
+            raise ValueError(
+                f"DTN2S compares a (B, C, N) sequence in phi_B order; the backbone returned "
+                f"{tuple(pred.shape)} for an input of {tuple(prepared.model_input.shape)}."
+            )
+        return LossInputs(pred=pred, target=s_b)
 
-        # 3) Backbone prediction on the SFC-ordered masked sequence
-        pred = generator(s_a_masked)
-        if pred.shape != s_a.shape:
-            # If backbone returned spatial output, re-linearise
-            pred = phi_a.linearize(pred)
-
-        # 4) Loss over the FULL sequence, because J-invariance now holds at
-        # every output position — which is the whole point of the dual
-        # traversal. Output position i predicts voxel φ_B[i] while the model
-        # reads input positions i ± recv, i.e. voxels φ_A[i ± recv]. Either:
-        #   * the target voxel is BLOCKED  → its value is zeroed in s_a_masked;
-        #   * or it is UNBLOCKED           → by construction of the mask its s_A
-        #     position is further than `recv` from i, so it is outside the
-        #     window anyway.
-        # Restricting the loss to `mask` would instead throw away ~98% of the
-        # signal (measured: 1.93% blocked at 64x64, recv=8) and produce NaN
-        # whenever the mask is legitimately empty, since `.mean()` of zero
-        # elements is NaN. The old `[..., mask]` restriction was equivalent to
-        # this line only because the mask was all-True (#1028).
-        loss = ((pred - s_b) ** 2).mean()
-
-        return {"g_total_loss": self._live_loss_weight("l2") * loss, "g_dtn2s_mse": loss.detach()}
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        # Over the full sequence: the mask already gives J-invariance at every output position.
+        return (Term("g_dtn2s_mse", graded_loss("l2"), "l2"),)
 
 
 __all__ = ["DTN2SStrategy"]

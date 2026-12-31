@@ -3,9 +3,8 @@ r"""Figure 1.12 — Failure-case gallery.
 A two-column layout per case (target with overlaid |residual| heatmap +
 residual histogram), arranged as a grid of the top-K hardest cases.
 
-Each panel is annotated with:
-* PSNR / SSIM / L1 versus target (top-left, white-on-black).
-* Case name + ranking (top of the histogram column).
+Panels are titled with rank and case name; PSNR, SSIM and L1 versus the target go to
+``<figure>.scores.csv``.
 
 Plotter input
 -------------
@@ -20,6 +19,7 @@ sort cases.
 
 from __future__ import annotations
 
+import textwrap
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -30,12 +30,13 @@ import pandas as pd
 
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure
 from spectramr.infrastructure.reporting.plotters._comparison_helpers import (
-    _format_metric_str,
     add_image_panel,
     add_residual_histogram,
+    case_scores,
     l1,
+    write_scores,
 )
-from spectramr.infrastructure.reporting.style import save_plot, use_default_style
+from spectramr.infrastructure.reporting.style import column_width, save_plot, use_default_style
 
 
 def _load_array(value: Any) -> np.ndarray | None:
@@ -111,11 +112,12 @@ def make(
     fig, axes = plt.subplots(
         n_rows,
         n_cols,
-        figsize=(n_cols * 1.4, n_rows * 1.6),
+        figsize=(max(n_cols * 0.9, column_width("single")), n_rows * 1.25 + 0.4 * (n == 1)),
         squeeze=False,
-        gridspec_kw={"wspace": 0.06, "hspace": 0.30},
+        layout="constrained",
     )
 
+    scores = []
     for idx, case in enumerate(sorted_cases):
         r = idx // grid_cols
         c0 = (idx % grid_cols) * cols_per_case
@@ -126,7 +128,7 @@ def make(
         pred = _load_array(_prediction(case))
         targ = _load_array(case.get("target"))
         name = case.get("name") or case.get("case_id", f"case_{idx}")
-        rank_str = f"#{idx + 1}  {name}"
+        rank_str = textwrap.fill(f"{idx + 1}. {name}", 18)
 
         if pred is None and targ is None:
             ax_img.set_axis_off()
@@ -143,37 +145,18 @@ def make(
             ax_hist.set_axis_off()
             continue
 
+        scores.append({"rank": idx + 1, "case": name, **case_scores(pred, targ)})
         # Image panel — show target with the |residual| as a hot overlay
         residual = pred - targ
         diff_mag = np.abs(residual)
-        ax_img.imshow(targ, cmap="gray", vmin=0, vmax=1, interpolation="nearest")
-        # Overlay the residual hot-spots, scaled to [0, 1] of its own range
+        add_image_panel(ax_img, targ, title=rank_str)
+        # opacity follows the residual, so the anatomy stays readable where the error is small
         if diff_mag.max() > 1e-12:
-            ax_img.imshow(
-                diff_mag / diff_mag.max(), cmap="hot", alpha=0.45, interpolation="nearest"
-            )
-        ax_img.set_xticks([])
-        ax_img.set_yticks([])
-        ax_img.set_title(rank_str, fontsize=7)
-        ax_img.text(
-            0.02,
-            0.98,
-            _format_metric_str(pred, targ),
-            transform=ax_img.transAxes,
-            ha="left",
-            va="top",
-            fontsize=6,
-            color="white",
-            bbox=dict(
-                facecolor="black", edgecolor="none", alpha=0.55, pad=1.2, boxstyle="round,pad=0.2"
-            ),
-        )
-
-        # Residual histogram with L1, bias, σ
+            share = np.clip(diff_mag / diff_mag.max(), 0, 1)
+            ax_img.imshow(share, cmap="hot", alpha=0.9 * share, interpolation="nearest")
         add_residual_histogram(
             ax_hist,
             residual,
-            title="residual hist" if idx < grid_cols else None,
         )
 
     # Hide any leftover empty axes
@@ -183,6 +166,7 @@ def make(
         axes[r][c0].set_axis_off()
         axes[r][c0 + 1].set_axis_off()
 
+    write_scores(out_path, scores)
     if metadata is not None:
         stamp_figure(fig, metadata)
     return save_plot(fig, out_path, formats=formats, dpi=dpi, metadata=metadata)

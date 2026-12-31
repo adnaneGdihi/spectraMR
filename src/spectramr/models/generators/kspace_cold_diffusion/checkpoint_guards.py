@@ -20,6 +20,7 @@ from spectramr.models.generators.kspace_cold_diffusion.constants import (
     _T_SCALE_MARKER_PREFIX,
     KSPACE_GENERATOR_ARCH_VERSION,
     KSPACE_GENERATOR_ARCH_VERSION_KEY,
+    NETWORK_LOG_SCALE_MATCHED_KEY,
     NETWORK_UNITS_MARKER_PREFIX,
     OUTPUT_RESIDUAL_INPUT_KEY,
     OUTPUT_RESIDUAL_NONE_KEY,
@@ -141,6 +142,20 @@ def _refuse_other_network_units(
             f"Checkpoint was trained with network_kspace_units={saved!r}; this model is "
             f"built with {self.network_kspace_units!r}. The backbone learned another input "
             "scale; retrain the arm or declare the checkpoint's value."
+        )
+
+
+def _refuse_other_network_log_scale(
+    self, module: nn.Module, state_dict: dict, prefix: str, *args: Any
+) -> None:
+    """Raise when a checkpoint's backbone was trained under the other ``network_log_scale``."""
+    marked = prefix + NETWORK_LOG_SCALE_MATCHED_KEY in state_dict
+    saved = "matched" if marked else "unmatched"
+    if saved != self.network_log_scale:
+        raise ConfigurationError(
+            f"Checkpoint was trained with network_log_scale={saved!r}; this model is built with "
+            f"{self.network_log_scale!r}. The backbone learned another input and output scale; "
+            "retrain the arm in a fresh output directory or declare the checkpoint's value."
         )
 
 

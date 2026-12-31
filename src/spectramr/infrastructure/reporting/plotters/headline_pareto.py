@@ -12,9 +12,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from spectramr.infrastructure.reporting.legend import arm_palette, sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.palette import INK, REFERENCE
 from spectramr.infrastructure.reporting.style import (
-    colour_for,
     pretty_label,
     save_figure,
     use_default_style,
@@ -82,18 +83,19 @@ def make(
     use_default_style()
     fig, ax = plt.subplots(figsize=(3.6, 2.8))
     pts = pivot[[cost, metric]].to_numpy()
+    palette = arm_palette([str(m) for m in df["method"].unique()])
     front_mask = _pareto_front(pts, maximise_y=maximise_metric)
 
-    for i, (m, row) in enumerate(pivot.iterrows()):
-        c = colour_for(str(m), fallback_index=i)
+    for m, row in pivot.iterrows():
+        c = palette[str(m)]
         ax.scatter(row[cost], row[metric], s=40, color=c, label=str(m), zorder=3)
         ax.annotate(
             str(m),
             (row[cost], row[metric]),
             textcoords="offset points",
             xytext=(4, 3),
-            fontsize=7,
-            color=c,
+            fontsize="small",
+            color=INK,
         )
 
     # Front line
@@ -104,17 +106,18 @@ def make(
             front_pts[order, 0],
             front_pts[order, 1],
             "--",
-            color="#888888",
+            color=REFERENCE,
             linewidth=0.8,
             zorder=2,
-            label="Pareto frontier",
         )
 
     ax.set_xlabel(pretty_label(cost))
     ax.set_ylabel(pretty_label(metric))
     if title:
         ax.set_title(title)
-    ax.legend(frameon=False, fontsize=6, loc="best")
+    ax.margins(x=0.18, y=0.12)
+    sparse_ticks(ax)
+    fig.tight_layout()
 
     if metadata is not None:
         stamp_figure(fig, metadata)

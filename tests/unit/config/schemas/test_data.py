@@ -176,11 +176,10 @@ def test_mrixfields_rescale_per_image_defaults_off() -> None:
     from spectramr.config.schemas.data import DataConfigSchema
 
     assert MRIxFieldsDataConfigSchema.model_fields["rescale_per_image"].default is False
-    cfg = DataConfigSchema(data_dir="/tmp", dataset_type="mrixfields")
+    cfg = DataConfigSchema(dataset_type="mrixfields")
     assert cfg.mrixfields.rescale_per_image is False
     assert (
         DataConfigSchema(
-            data_dir="/tmp",
             dataset_type="mrixfields",
             mrixfields={"rescale_per_image": True},
         ).mrixfields.rescale_per_image
@@ -1448,7 +1447,7 @@ class TestPrefetchFactor:
             "model: {model_type: standard_unet, in_channels: 1, out_channels: 1}\n"
             "training: {training_mode: reconstruction, epochs: 1}\n"
             "optimization: {optimizer_type: adam, learning_rate: 0.001}\n"
-            "logging: {log_dir: logs, tensorboard_enabled: false}\n"
+            "logging: {log_dir: logs}\n"
             "data: {dataset_type: synthetic, sampling: {subject_prefetch: auto}}\n"
         )
         with pytest.raises(Exception, match="subject_prefetch"):

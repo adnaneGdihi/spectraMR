@@ -13,7 +13,9 @@ from matplotlib.colors import LinearSegmentedColormap
 
 from spectramr.core.design_tokens import SEQUENTIAL_BLUE
 from spectramr.core.metrics.metric_directions import resolve_direction
+from spectramr.infrastructure.reporting.legend import cell_axes
 from spectramr.infrastructure.reporting.metadata import RunMetadata
+from spectramr.infrastructure.reporting.metric_names import LEADING
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
 from spectramr.infrastructure.reporting.style import (
     column_width,
@@ -38,7 +40,7 @@ def make(
     methods = _frame.methods_of(table)
     if len(methods) < 2:
         return None
-    cols = [m for m in _frame.PREFERRED if m in table.columns]
+    cols = [m for m in LEADING if m in table.columns]
     means = table.groupby(level="method")[cols].mean().reindex(methods)
     ranks = pd.DataFrame(index=methods)
     for col in cols:
@@ -60,6 +62,7 @@ def make(
     ax.set_xticklabels([pretty_label(c) for c in ranks.columns], rotation=30, ha="right")
     ax.set_yticks(range(len(methods)))
     ax.set_yticklabels(methods)
+    cell_axes(ax)
     cbar = fig.colorbar(im, ax=ax, shrink=0.8, ticks=[1, len(methods)])
     cbar.ax.set_yticklabels(["best", "worst"])
     return _frame.finish(fig, out_path, formats, dpi, metadata)

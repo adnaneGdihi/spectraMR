@@ -557,3 +557,12 @@ def test_32a_infers_through_the_declared_vae_family(variant):
         update={"training": cfg.training.model_copy(update={"disentangled_vae": None})}
     )
     assert _resolve_inference_paradigm(undeclared) == "disentangled"
+
+
+def test_the_step_runs_through_the_engine() -> None:
+    from spectramr.infrastructure.training.strategies.disentangled_vae_strategy import (
+        DisentangledVAETrainingStrategy,
+    )
+    from spectramr.infrastructure.training.strategies.engine.step import compute_step_losses
+
+    assert DisentangledVAETrainingStrategy._compute_losses_impl is compute_step_losses

@@ -237,32 +237,3 @@ class ELANGenerator(nn.Module, IGenerator):
     def num_parameters(self) -> int:
         """Return the total number of parameters."""
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
-
-
-def create_elan_generator(
-    in_channels: int = 3,
-    out_channels: int = 3,
-    n_feat: int = 64,
-    n_blocks: int = 8,
-    scale: int = 4,
-) -> ELANGenerator:
-    """Factory function to create ELAN generator.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output channels
-        n_feat: Number of feature channels
-        n_blocks: Number of ELAN blocks
-        scale: Upscaling factor
-
-    Returns:
-        ELANGenerator instance
-
-    """
-    return ELANGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        n_feat=n_feat,
-        num_blocks=n_blocks,
-        scale=scale,
-    )

@@ -44,11 +44,12 @@ _NAME = "coil_maps_calibrate_inside_the_core"
 _KEYS = (
     "physics.coil_processing.estimation.calibration_region",
     "physics.coil_processing.estimation.acs_size",
+    "physics.coil_processing.estimation.acs_rows",
     "undersampling.min_center_fraction",
     "undersampling.acceleration_type",
 )
 _FIX = (
-    "Lower physics.coil_processing.estimation.acs_size to the side the message names, "
+    "Lower physics.coil_processing.estimation.acs_size or acs_rows to the size the message names, "
     "or use a mask family with a guaranteed core (density_nested, random)."
 )
 
@@ -78,6 +79,7 @@ def calibration_core_admission(doc: dict, settings: Any | None = None) -> tuple[
     from spectramr.infrastructure.physics.calibration_core import (
         NOT_CHECKED,
         calibration_admission,
+        calibration_rows,
         declared_calibration_region,
         effective_estimation,
         historical_region_notice,
@@ -91,6 +93,7 @@ def calibration_core_admission(doc: dict, settings: Any | None = None) -> tuple[
         region,
         lambda: effective_estimation(doc)[:2],
         lambda: read_guaranteed_core(doc, settings),
+        calibration_rows(doc),
     )
     if admission.outcome != NOT_CHECKED or not takes_maps or unchecked_declared_core(admission):
         return admission, None

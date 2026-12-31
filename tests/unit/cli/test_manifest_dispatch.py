@@ -1834,7 +1834,7 @@ def test_every_arm_read_refuses_a_repeated_key(tmp_path: Path, read) -> None:
 
 
 def test_status_screen_and_operation_probe_read_strictly(tmp_path: Path) -> None:
-    from spectramr.cli.commands.audit_operation import is_operation_yaml
+    from spectramr.cli.commands.audit_operation import top_level_keys
     from spectramr.cli.manifest_status_screen import read_declared_status
     from spectramr.config.io import DuplicateKeyError
 
@@ -1844,4 +1844,4 @@ def test_status_screen_and_operation_probe_read_strictly(tmp_path: Path) -> None
         read_declared_status(arm)
     # Not an operation YAML: it fails to parse, and the training-arm load reports why.
     arm.write_text("operation: soup\noperation: merge\n")
-    assert is_operation_yaml(str(arm)) is False
+    assert top_level_keys(str(arm)) == frozenset()

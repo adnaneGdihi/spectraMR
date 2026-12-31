@@ -23,12 +23,12 @@ from spectramr.config.settings import TrainingSettings
 from spectramr.data.normalization.kspace_spec import KSpaceNormalizationSpec
 from tests.utils.corpus import tracked_yamls
 
-
 _INPROGRESS = Path(__file__).resolve().parents[3] / "experiments" / "inprogress"
 _N2N_DIRS = (_INPROGRESS / "n2n", _INPROGRESS / "n2n_repetition")
 _N2N_ARMS = sorted(p for d in _N2N_DIRS for p in tracked_yamls(d, "n2n_*.yaml", recursive=False))
 _KSPACE_FILLING = _INPROGRESS / "kspace_filling"
-_SELF_SUPERVISED = _INPROGRESS / "self_supervised"
+#: Cohorts whose every arm takes its scale from the measured input.
+_WHOLE_COHORTS = (_INPROGRESS / "self_supervised", _INPROGRESS / "change_sensitivity")
 #: The SSDU arms kept in other cohorts and the ambient arm compared with one of them:
 #: no reference may enter their scale either.
 _SSDU_ELSEWHERE = {
@@ -38,10 +38,25 @@ _SSDU_ELSEWHERE = {
 }
 #: Classical solver arms: their scale comes from the measured input.
 _SOLVER_ARMS = {
-    _INPROGRESS / "reconstruction" / "cg_sense_m4raw_r2.yaml",
-    _INPROGRESS / "reconstruction" / "grappa_m4raw_r2.yaml",
-    _INPROGRESS / "reconstruction" / "l1_wavelet_m4raw_poisson_r4.yaml",
-}
+    _INPROGRESS / "reconstruction" / f"{name}.yaml"
+    for name in (
+        "cg_sense_m4raw_r2", "grappa_m4raw_r2", "grappa_m4raw_r2_sense", "homodyne_m4raw_pf75",
+        "l1_spirit_m4raw_poisson_r4", "l1_wavelet_m4raw_poisson_r4", "nlinv_m4raw_r2",
+        "pocs_pf_m4raw_pf75", "pruno_m4raw_r2", "solver_seats_cg_sense_front_m4raw_r2",
+        "solver_seats_cg_sense_slot_learned_m4raw_r2", "solver_seats_cg_sense_slot_m4raw_r2",
+        "solver_seats_grappa_fill_m4raw_r2", "solver_seats_network_m4raw_r2",
+        "solver_seats_nlinv_maps_m4raw_r2", "spirit_pocs_m4raw_r2", "zero_filled_m4raw_pf75",
+        "zero_filled_m4raw_poisson_r4", "zero_filled_m4raw_r2",
+    )
+}  # fmt: skip
+#: Mixed runs and their controls: real and simulated scans share the scale of the measured input.
+_TWIN_ARMS = {
+    _INPROGRESS / "scanner_twin" / f"scanner_twin_{name}.yaml"
+    for name in (
+        "curve_m4raw", "curve_real0", "curve_real25", "curve_real100",
+        "mixed_m4raw_one_scale",
+    )
+}  # fmt: skip
 #: An arm outside both cohorts, loaded end to end to show the default reaches it.
 _CONTROL = (
     _INPROGRESS / "kspace_filling_fastmri_brain" / "fastmri_brain_experiment_11_kfn_none.yaml"
@@ -66,15 +81,15 @@ def _normalizes_kspace(cfg: Any) -> bool:
 
 
 def _expected_declarers(arms: dict[Path, Any]) -> set[Path]:
-    """The n2n, self_supervised, SSDU, solver and normalizing kspace_filling arms."""
+    """The n2n, whole-cohort, SSDU, solver, simulator and normalizing kspace_filling arms."""
     filling = {
         path
         for path, cfg in arms.items()
         if _KSPACE_FILLING in path.parents and _normalizes_kspace(cfg)
     }
-    ssl = {path for path in arms if _SELF_SUPERVISED in path.parents}
-    named = (_SSDU_ELSEWHERE | _SOLVER_ARMS) & arms.keys()
-    return set(_N2N_ARMS) | ssl | filling | named
+    whole = {path for path in arms if any(d in path.parents for d in _WHOLE_COHORTS)}
+    named = (_SSDU_ELSEWHERE | _SOLVER_ARMS | _TWIN_ARMS) & arms.keys()
+    return set(_N2N_ARMS) | whole | filling | named
 
 
 def _corpus() -> dict[Path, Any]:
@@ -127,11 +142,11 @@ def test_an_undeclaring_arm_resolves_to_target() -> None:
 
 
 @pytest.mark.skipif(not _N2N_ARMS, reason="n2n cohort not present")
-def test_the_n2n_cohorts_have_sixteen_and_two_arms() -> None:
-    """n2n/: arms A-G with their alpha, attention, barrier-weight and theta variants.
+def test_the_n2n_cohorts_have_eighteen_and_two_arms() -> None:
+    """n2n/: arms A-H with their alpha, attention, barrier-weight and theta variants.
     n2n_repetition/: the third-repetition arms K and P (ff4fe3cf74)."""
     counts = {d.name: sum(p.parent == d for p in _N2N_ARMS) for d in _N2N_DIRS}
-    assert counts == {"n2n": 16, "n2n_repetition": 2}, [p.stem for p in _N2N_ARMS]
+    assert counts == {"n2n": 18, "n2n_repetition": 2}, [p.stem for p in _N2N_ARMS]
 
 
 @pytest.mark.parametrize("arm", _N2N_ARMS, ids=lambda p: p.stem)

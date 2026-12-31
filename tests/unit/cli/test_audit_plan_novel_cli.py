@@ -33,6 +33,7 @@ def test_audit_ksd_smoke_mode_passes(capsys: pytest.CaptureFixture[str]) -> None
         samples_count=64,
         json=False,
     )
+    torch.manual_seed(0)  # a test at the 5 % level refuses one unseeded draw in twenty
     exit_code = audit_ksd_cmd(args)
     captured = capsys.readouterr().out
     assert "smoke mode" in captured

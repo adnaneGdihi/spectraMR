@@ -19,6 +19,13 @@ from spectramr.config.settings import TrainingSettings
 from spectramr.infrastructure.builders.core import FluentBuilder
 from spectramr.infrastructure.builders.generator_kwargs_sweep import apply_model_field_sweep
 from spectramr.infrastructure.checkpointing.restore import weights
+from spectramr.models.construction.construct import (
+    construct_discriminator,
+    construct_generator,
+)
+from spectramr.models.construction.generator_params import map_generator_params
+from spectramr.models.construction.lookup import generator_class
+from spectramr.models.constructor_filter import declared_constructor_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -122,8 +129,8 @@ class GeneratorBuilder(FluentBuilder[nn.Module]):
     def with_injected_parameter(self, key: str, value: Any) -> "GeneratorBuilder":
         """Set a framework-supplied parameter, passed only if the constructor takes it.
 
-        Unlike :meth:`with_parameter`, the key is not counted as author-declared, so the
-        factory drops it for a constructor that does not name it instead of raising.
+        Unlike :meth:`with_parameter`, the key is not counted as author-declared, so it
+        is dropped for a constructor that does not name it instead of raising.
         It overrides the swept top-level ``model.*`` field of the same name, never a key
         set through :meth:`with_parameter`.
         """
@@ -155,70 +162,50 @@ class GeneratorBuilder(FluentBuilder[nn.Module]):
     def build(self) -> nn.Module:
         """Build and return generator model.
 
-        Delegates to ModelFactory.create_generator() which has the full registry
-        (191+ generators including manual registrations), parameter mapping,
-        constructor signature filtering, and diffusion wrapper handling.
+        Applies the model-field sweep, then constructs the registered class.
 
         Returns:
             Configured generator model
 
         Raises:
             ValueError: If validation fails
-            ImportError: If model factory not available
         """
         self.validate()
 
-        try:
-            # No DeprecationWarning suppression here any more. The warning moved
-            # off ``ModelFactory.__init__`` onto ``ModelFactory.create_model``,
-            # the surface actually being retired. This builder calls the
-            # *primitive* (``create_generator``/``create_discriminator``), which
-            # is what the canonical path is supposed to use -- so there is
-            # nothing to mute. A warning muted on the correct path is noise that
-            # trains readers to ignore the real one; with the suppression gone,
-            # pyproject's ``error::DeprecationWarning:spectramr.*`` becomes a live
-            # gate on this line instead of something this builder defeats.
-            from spectramr.models.factories.model_factory import get_model_factory
+        # Second half of kwarg resolution: strip the explicit channel
+        # args, snapshot declared_keys, then sweep top-level model fields.
+        # Shared with ModelBuilder and the audit probe so the probed model
+        # is the model this builder builds.
+        resolved = apply_model_field_sweep(self._kwargs, self._config)
+        declared_keys = resolved.declared_keys
+        clean_kwargs = {
+            **resolved.kwargs,
+            **{k: v for k, v in self._injected.items() if k not in declared_keys},
+        }
 
-            factory = get_model_factory()
+        generator = construct_generator(
+            self._architecture,
+            in_channels=self._in_channels,
+            out_channels=self._out_channels,
+            _declared_keys=declared_keys,
+            **clean_kwargs,
+        )
 
-            # Second half of kwarg resolution: strip the explicit channel
-            # args, snapshot declared_keys, then sweep top-level model fields.
-            # Shared with ModelBuilder and the audit probe so the probed model
-            # is the model this builder builds.
-            resolved = apply_model_field_sweep(self._kwargs, self._config)
-            declared_keys = resolved.declared_keys
-            clean_kwargs = {
-                **resolved.kwargs,
-                **{k: v for k, v in self._injected.items() if k not in declared_keys},
-            }
+        # Load checkpoint if specified
+        if self._checkpoint_path:
+            weights(self._checkpoint_path, "generator", generator, policy="exact")
+            logger.info(f"Loaded generator checkpoint from {self._checkpoint_path}")
 
-            generator = factory.create_generator(
-                model_type=self._architecture,
-                in_channels=self._in_channels,
-                out_channels=self._out_channels,
-                _declared_keys=declared_keys,
-                **clean_kwargs,
-            )
+        # Move to device
+        generator = generator.to(self._device)
 
-            # Load checkpoint if specified
-            if self._checkpoint_path:
-                weights(self._checkpoint_path, "generator", generator, policy="exact")
-                logger.info(f"Loaded generator checkpoint from {self._checkpoint_path}")
+        self._product = generator
+        logger.info(
+            f"Generator built: {self._architecture} "
+            f"({self._in_channels}→{self._out_channels}) on {self._device}"
+        )
 
-            # Move to device
-            generator = generator.to(self._device)
-
-            self._product = generator
-            logger.info(
-                f"Generator built: {self._architecture} "
-                f"({self._in_channels}→{self._out_channels}) on {self._device}"
-            )
-
-            return generator
-
-        except ImportError as e:
-            raise ImportError(f"Failed to import ModelFactory: {e}") from e
+        return generator
 
 
 class DiscriminatorBuilder(FluentBuilder[nn.Module]):
@@ -329,48 +316,42 @@ class DiscriminatorBuilder(FluentBuilder[nn.Module]):
 
         Raises:
             ValueError: If validation fails
-            ImportError: If model factory not available
         """
         self.validate()
 
-        try:
-            # No DeprecationWarning suppression here any more. The warning moved
-            # off ``ModelFactory.__init__`` onto ``ModelFactory.create_model``,
-            # the surface actually being retired. This builder calls the
-            # *primitive* (``create_generator``/``create_discriminator``), which
-            # is what the canonical path is supposed to use -- so there is
-            # nothing to mute. A warning muted on the correct path is noise that
-            # trains readers to ignore the real one; with the suppression gone,
-            # pyproject's ``error::DeprecationWarning:spectramr.*`` becomes a live
-            # gate on this line instead of something this builder defeats.
-            from spectramr.models.factories.model_factory import get_model_factory
+        discriminator = construct_discriminator(
+            self._architecture,
+            in_channels=self._in_channels,
+            **self._kwargs,
+        )
 
-            factory = get_model_factory()
+        # Load checkpoint if specified
+        if self._checkpoint_path:
+            weights(self._checkpoint_path, "discriminator", discriminator, policy="exact")
+            logger.info(f"Loaded discriminator checkpoint from {self._checkpoint_path}")
 
-            discriminator = factory.create_discriminator(
-                model_type=self._architecture,
-                in_channels=self._in_channels,
-                **self._kwargs,
-            )
+        # Move to device
+        discriminator = discriminator.to(self._device)
 
-            # Load checkpoint if specified
-            if self._checkpoint_path:
-                weights(self._checkpoint_path, "discriminator", discriminator, policy="exact")
-                logger.info(f"Loaded discriminator checkpoint from {self._checkpoint_path}")
+        self._product = discriminator
+        logger.info(
+            f"Discriminator built: {self._architecture} "
+            f"({self._in_channels} channels) on {self._device}"
+        )
 
-            # Move to device
-            discriminator = discriminator.to(self._device)
+        return discriminator
 
-            self._product = discriminator
-            logger.info(
-                f"Discriminator built: {self._architecture} "
-                f"({self._in_channels} channels) on {self._device}"
-            )
 
-            return discriminator
+def _build_latent_half(kind: str, architecture: str, kwargs: dict[str, Any]) -> nn.Module:
+    """The registered encoder or decoder, given the kwargs its constructor names.
 
-        except ImportError as e:
-            raise ImportError(f"Failed to import ModelFactory: {e}") from e
+    Encoders and decoders are registered under the generator role.
+    """
+    cls = generator_class(architecture)
+    if cls is None:
+        raise ValueError(f"{kind} '{architecture}' not registered.")
+    params = map_generator_params(architecture, kwargs)
+    return cls(**declared_constructor_kwargs(cls, params, site=f"model_builders:{kind}Builder"))
 
 
 class EncoderBuilder(FluentBuilder[nn.Module]):
@@ -487,47 +468,22 @@ class EncoderBuilder(FluentBuilder[nn.Module]):
         """
         self.validate()
 
-        try:
-            from spectramr.models.constructor_filter import declared_constructor_kwargs
-            from spectramr.models.factories.model_factory import (
-                ModelRegistry,
-                ParameterMapper,
-            )
+        encoder = _build_latent_half(
+            "Encoder",
+            self._architecture,
+            dict(in_channels=self._in_channels, latent_dim=self._latent_dim, **self._kwargs),
+        )
 
-            registry = ModelRegistry()
-            # Encoders are typically registered as generators internally
-            if not registry.has_generator(self._architecture):
-                raise ValueError(f"Encoder '{self._architecture}' not registered.")
+        # Move to device
+        encoder = encoder.to(self._device)
 
-            encoder_class = registry.get_generator_class(self._architecture)
+        self._product = encoder
+        logger.info(
+            f"Encoder built: {self._architecture} "
+            f"({self._in_channels}→{self._latent_dim}) on {self._device}"
+        )
 
-            mapper = ParameterMapper()
-            mapped_params = mapper.map_generator_params(
-                self._architecture,
-                in_channels=self._in_channels,
-                latent_dim=self._latent_dim,
-                **self._kwargs,
-            )
-
-            encoder = encoder_class(
-                **declared_constructor_kwargs(
-                    encoder_class, mapped_params, site="model_builders:EncoderBuilder"
-                )
-            )
-
-            # Move to device
-            encoder = encoder.to(self._device)
-
-            self._product = encoder
-            logger.info(
-                f"Encoder built: {self._architecture} "
-                f"({self._in_channels}→{self._latent_dim}) on {self._device}"
-            )
-
-            return encoder
-
-        except ImportError as e:
-            raise ImportError(f"Failed to import ModelFactory: {e}") from e
+        return encoder
 
 
 class DecoderBuilder(FluentBuilder[nn.Module]):
@@ -644,46 +600,22 @@ class DecoderBuilder(FluentBuilder[nn.Module]):
         """
         self.validate()
 
-        try:
-            from spectramr.models.constructor_filter import declared_constructor_kwargs
-            from spectramr.models.factories.model_factory import (
-                ModelRegistry,
-                ParameterMapper,
-            )
+        decoder = _build_latent_half(
+            "Decoder",
+            self._architecture,
+            dict(latent_dim=self._latent_dim, out_channels=self._out_channels, **self._kwargs),
+        )
 
-            registry = ModelRegistry()
-            if not registry.has_generator(self._architecture):
-                raise ValueError(f"Decoder '{self._architecture}' not registered.")
+        # Move to device
+        decoder = decoder.to(self._device)
 
-            decoder_class = registry.get_generator_class(self._architecture)
+        self._product = decoder
+        logger.info(
+            f"Decoder built: {self._architecture} "
+            f"({self._latent_dim}→{self._out_channels}) on {self._device}"
+        )
 
-            mapper = ParameterMapper()
-            mapped_params = mapper.map_generator_params(
-                self._architecture,
-                latent_dim=self._latent_dim,
-                out_channels=self._out_channels,
-                **self._kwargs,
-            )
-
-            decoder = decoder_class(
-                **declared_constructor_kwargs(
-                    decoder_class, mapped_params, site="model_builders:DecoderBuilder"
-                )
-            )
-
-            # Move to device
-            decoder = decoder.to(self._device)
-
-            self._product = decoder
-            logger.info(
-                f"Decoder built: {self._architecture} "
-                f"({self._latent_dim}→{self._out_channels}) on {self._device}"
-            )
-
-            return decoder
-
-        except ImportError as e:
-            raise ImportError(f"Failed to import ModelFactory: {e}") from e
+        return decoder
 
 
 __all__ = [

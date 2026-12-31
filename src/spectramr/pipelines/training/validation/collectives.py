@@ -1,10 +1,10 @@
 """Cross-rank reduction of validation metrics."""
 
 import logging
-from typing import Any
 
 import torch
 
+from spectramr.infrastructure.distributed.pass_gather import gather_over_data_ranks
 from spectramr.infrastructure.training.held_out_pass import (
     NO_PASS_COUNTS as HELD_OUT_NO_PASS_COUNTS,
 )
@@ -47,7 +47,7 @@ def _all_reduce_val_metrics(val_accum, val_finite, val_seen, val_weight, device)
     """
     import torch.distributed as dist
 
-    from spectramr.core.parallel_groups import dp_group, dp_world_size
+    from spectramr.core.parallel_groups import dp_group
 
     if not (dist.is_available() and dist.is_initialized()):
         return val_accum, val_finite, val_seen, val_weight
@@ -55,9 +55,7 @@ def _all_reduce_val_metrics(val_accum, val_finite, val_seen, val_weight, device)
     # Reduce over the data-parallel group only: model-parallel peers hold the same
     # samples, so a world-wide sum would count each sample once per peer.
     group = dp_group()
-    gathered: list[Any] = [None] * dp_world_size()
-    dist.all_gather_object(gathered, sorted(val_accum), group=group)
-    keys = sorted({k for rank_keys in gathered for k in (rank_keys or ())})
+    keys = sorted({k for held in gather_over_data_ranks(sorted(val_accum)) for k in held})
 
     def _scalar(v) -> torch.Tensor:
         if isinstance(v, torch.Tensor):

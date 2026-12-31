@@ -15,9 +15,11 @@ import torch
 
 from spectramr.infrastructure.physics.signal_models.registry import get_signal_model
 from spectramr.infrastructure.physics.signal_models.spectroscopy import lorentzian_fid
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.mrs_quantification_strategy import (
     MRSQuantificationStrategy,
 )
+from tests.utils.weight_table_stub import weight_table
 
 _T = 32
 _M = 2
@@ -53,6 +55,7 @@ def _losses(**prior_kwargs: object):
 
 def _strategy(**overrides: object) -> MRSQuantificationStrategy:
     strat = object.__new__(MRSQuantificationStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_ParamNet(), losses={})
     strat.device = torch.device("cpu")
     strat.config = types.SimpleNamespace(losses=_losses())
@@ -67,12 +70,12 @@ def _strategy(**overrides: object) -> MRSQuantificationStrategy:
     strat._signal_model = get_signal_model("mrs_lorentzian")
     weights = {"_lambda_fid": 1.0, "_lambda_prior": 0.0}
     names = {"mrs_fid_residual": "_lambda_fid", "mrs_prior_knowledge": "_lambda_prior"}
-    strat._live_loss_weight = lambda name: weights[names[name]]
     for key, value in overrides.items():
         if key in weights:
             weights[key] = value
         else:
             setattr(strat, key, value)
+    strat._loss_weight_table = weight_table({n: weights[k] for n, k in names.items()})
     return strat
 
 
@@ -303,6 +306,7 @@ def test_no_weighted_loss_raises_rather_than_training_a_plain_regressor() -> Non
     from spectramr.config.schemas.data import DataConfigSchema
 
     strat = object.__new__(MRSQuantificationStrategy)
+    strat.loop_state = LoopState()
     strat.config = types.SimpleNamespace(
         data=DataConfigSchema(spectroscopy={"enabled": True}),
         model=types.SimpleNamespace(in_channels=2048, out_channels=12),

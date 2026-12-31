@@ -211,7 +211,6 @@ def test_validation_logging(strategy, mock_env):
 
 
 def test_the_objective_is_the_weighted_sum_training_and_val_loss_share():
-    from types import SimpleNamespace
 
     from spectramr.config.schemas.loss import LossConfigSchema
     from spectramr.infrastructure.training.strategies.b0_mapping_strategy import B0MappingStrategy
@@ -224,7 +223,8 @@ def test_the_objective_is_the_weighted_sum_training_and_val_loss_share():
         ],
         policy={"output_domain": "image"},
     )
-    holder = SimpleNamespace(_weight_table=build_loss_weight_table(losses))
+    holder = object.__new__(B0MappingStrategy)
+    holder._loss_weight_table = build_loss_weight_table(losses)
     out = B0MappingStrategy._objective(holder, torch.tensor(-0.4), torch.tensor(0.2))
     assert float(out) == pytest.approx(2.0 * -0.4 + 0.5 * 0.2)
 

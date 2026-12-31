@@ -3,43 +3,6 @@ from collections import OrderedDict
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import Dataset
-
-
-def get_cameraman_tensor(sidelength):
-    """Generate a simple test image tensor for demonstration purposes.
-
-    Args:
-        sidelength (int): Size of the square image
-
-    Returns:
-        torch.Tensor: Image tensor of shape [1, sidelength, sidelength]
-
-    """
-    # Create a simple checkerboard pattern as a test image
-    x = torch.linspace(-1, 1, sidelength)
-    y = torch.linspace(-1, 1, sidelength)
-    X, Y = torch.meshgrid(x, y, indexing="ij")
-
-    # Create a checkerboard pattern
-    pattern = ((X > 0) ^ (Y > 0)).float()
-
-    # Add some variation to make it more interesting
-    pattern = pattern + 0.1 * torch.sin(10 * X) * torch.cos(10 * Y)
-    pattern = torch.clamp(pattern, 0, 1)
-
-    return pattern.unsqueeze(0)  # Add channel dimension
-
-
-def get_mgrid(sidelen, dim=2):
-    """Generates a flattened grid of (x,y,...) coordinates in a range of -1 to 1.
-    sidelen: int
-    dim: int
-    """
-    tensors = tuple(dim * [torch.linspace(-1, 1, steps=sidelen)])
-    mgrid = torch.stack(torch.meshgrid(*tensors), dim=-1)
-    mgrid = mgrid.reshape(-1, dim)
-    return mgrid
 
 
 class SineLayer(nn.Module):
@@ -209,25 +172,6 @@ def gradient(y, x, grad_outputs=None):
         grad_outputs = torch.ones_like(y)
     grad = torch.autograd.grad(y, [x], grad_outputs=grad_outputs, create_graph=True)[0]
     return grad
-
-
-class ImageFitting(Dataset):
-    """ImageFitting class."""
-
-    def __init__(self, sidelength):
-        super().__init__()
-        img = get_cameraman_tensor(sidelength)
-        self.pixels = img.permute(1, 2, 0).contiguous().view(-1, 1)
-        self.coords = get_mgrid(sidelength, 2)
-
-    def __len__(self):
-        return 1
-
-    def __getitem__(self, idx):
-        if idx > 0:
-            raise IndexError
-
-        return self.coords, self.pixels
 
 
 class DivergenceFreeSIREN(nn.Module):

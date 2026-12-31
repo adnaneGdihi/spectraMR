@@ -32,7 +32,6 @@ import torch
 
 from spectramr.infrastructure.calibration.conformal import (
     ConformalCalibrator,
-    IConformalCalibrator,
 )
 
 
@@ -288,19 +287,6 @@ def test_order_invariance_within_batch() -> None:
 # ---------------------------------------------------------------------------
 # Protocol surface
 # ---------------------------------------------------------------------------
-
-
-def test_fitted_calibrator_is_instance_of_protocol() -> None:
-    """``ConformalCalibrator`` is a runtime instance of ``IConformalCalibrator``."""
-    cal = ConformalCalibrator(alpha=0.1)
-    cal.fit([(torch.zeros(4), torch.zeros(4))])
-    assert isinstance(cal, IConformalCalibrator)
-
-
-def test_unfitted_calibrator_is_also_instance_of_protocol() -> None:
-    """Protocol membership is structural — fitness is not a precondition."""
-    cal = ConformalCalibrator(alpha=0.1)
-    assert isinstance(cal, IConformalCalibrator)
 
 
 # ---------------------------------------------------------------------------

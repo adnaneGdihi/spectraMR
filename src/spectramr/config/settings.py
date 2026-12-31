@@ -31,9 +31,12 @@ from spectramr.config.schemas.coil_basis_rules import (
     coil_basis_refusals,
     run_declarations,
 )
+from spectramr.config.schemas.condition_controller import ConditionControllerConfigSchema
 from spectramr.config.schemas.data import DataConfigSchema
 from spectramr.config.schemas.early_stopping import EarlyStoppingConfigSchema
 from spectramr.config.schemas.ema import EMAConfigSchema
+from spectramr.config.schemas.flow_balance_rule import refuse_unbalanced_vessel
+from spectramr.config.schemas.joint_images_rule import refuse_wrong_joint_images
 from spectramr.config.schemas.loader_mask_rules import loader_builds_line_mask
 from spectramr.config.schemas.logging import LoggingConfigSchema
 from spectramr.config.schemas.loss import LossConfigSchema
@@ -73,6 +76,7 @@ from spectramr.config.schemas.run import (
 from spectramr.config.schemas.training.base import TrainingStrategyConfigSchema
 from spectramr.config.schemas.training.levy_denoising import reads_levy_denoising
 from spectramr.config.schemas.training.privacy import PrivacyConfig
+from spectramr.config.schemas.training.segmentation import segmentation_refusal
 from spectramr.config.schemas.validation import ValidationConfigSchema, refuse_sharded_validation
 from spectramr.config.schemas.workflow import WorkflowConfigSchema
 
@@ -92,6 +96,19 @@ def _configured_validation_metrics(settings: Any) -> set[str]:
         elif listed:
             names.update(str(getattr(m, "name", m)) for m in listed)
     return names
+
+
+#: Scored by the generic validation path against ``heldout_a``, on any model.
+_REPETITION_METRICS = frozenset({"rep_cross_error", "rep_heldout_error"})
+
+
+def _scored_repetition_metrics(names: set[str]) -> set[str]:
+    """Those of ``names`` that read ``heldout_a``: the two above and the change probe's metrics."""
+    if not any(n.startswith(("rep_", "change_", "pair_", "single_")) for n in names):
+        return set()  # keeps the metrics-package import off every other arm's load
+    from spectramr.core.metrics.change_sensitivity import CHANGE_RULES
+
+    return names & (_REPETITION_METRICS | CHANGE_RULES.keys())
 
 
 def _heldout_judge_names() -> set[str]:
@@ -271,6 +288,10 @@ class TrainingSettings(BaseSettings):  # type: ignore[misc]
         default=None,
         description="Dynamic loss-term scheduling: clock curriculum + plateau "
         "triggers + post-change metric monitoring (see loss_schedule.py).",
+    )
+    condition_controller: ConditionControllerConfigSchema | None = Field(
+        default=None,
+        description="Closed-loop choice of simulated acquisition conditions per epoch.",
     )
     ema: EMAConfigSchema | None = Field(default=None)
     validation: ValidationConfigSchema | None = Field(default=None)
@@ -769,7 +790,26 @@ class TrainingSettings(BaseSettings):  # type: ignore[misc]
                 "validation.sampling.residual.mode (e.g. calibrated_gaussian), which draws them."
             )
         knob = bool(getattr(self.data, "emit_heldout_repetitions", False))
-        if not (knob or wants_judge):
+        scored = _scored_repetition_metrics(names)
+        ssdu = getattr(self.training, "ssdu", None)
+        earlier = getattr(ssdu, "earlier_scan", None) is not None
+        third = bool(scored) or earlier or (
+            getattr(self.data, "n2n_pairing", None) == "direction_pair"
+        )
+        if third and not knob:
+            readers = sorted(scored) or ("earlier_scan" if earlier else "n2n_pairing: direction_pair")
+            raise ValueError(
+                f"{readers} score "
+                "against a held-out repetition: set data.emit_heldout_repetitions: true."
+            )
+        model_type = getattr(self.model, "model_type", None)
+        guided = any(n.startswith(("ring_guide_gain_", "ring_guide_error_gap_")) for n in names)
+        if guided and not is_kspace_cold_diffusion(model_type):
+            raise ValueError(
+                "ring_guide_gain_* is read only by kspace_cold_diffusion validation, which runs "
+                f"the placebo-guide forward; model.model_type={model_type!r} never does."
+            )
+        if not wants_judge and (third or not knob):
             return self
         if not is_kspace_cold_diffusion(getattr(self.model, "model_type", None)):
             what = "data.emit_heldout_repetitions" if knob else "a held-out judge metric"
@@ -786,6 +826,52 @@ class TrainingSettings(BaseSettings):  # type: ignore[misc]
                 "declared without data.emit_heldout_repetitions: true, so validation would have "
                 "no held-out repetition to judge against or to run the model on."
             )
+        return self
+
+    @model_validator(mode="after")
+    def _earlier_scans_match_data_and_scoring(self) -> "TrainingSettings":
+        """Refuse an earlier-scan arm whose data or scoring uses another number of scans."""
+        options = getattr(getattr(self.training, "ssdu", None), "earlier_scan", None)
+        if options is None:
+            return self
+        if defect := options.pairing_defect(self.data):
+            raise ValueError(defect)
+        probe = getattr(getattr(self.validation, "scoring", None), "change_probe", None)
+        if probe is not None and probe.earlier_scans not in (0, options.scans):
+            raise ValueError(
+                f"validation.scoring.change_probe.earlier_visit: {probe.earlier_visit} does not "
+                f"score training.ssdu.earlier_scan.scans: {options.scans}; use 'full' for one "
+                "scan and 'full_mean' for two."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _contrast_sets_need_a_mapping_network(self) -> "TrainingSettings":
+        """A session with absent contrasts is read by the mapping strategy's ``present`` alone."""
+        twin = getattr(self.data, "scanner_twin", None)
+        if (
+            getattr(twin, "contrast_sets", None) is not None
+            and getattr(self.training, "multi_parameter", None) is None
+        ):
+            raise ValueError(
+                "data.scanner_twin.contrast_sets is read by training.multi_parameter alone"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _segmentation_fits_its_data(self) -> "TrainingSettings":
+        if (refusal := segmentation_refusal(self)) is not None:
+            raise ValueError(refusal)
+        return self
+
+    @model_validator(mode="after")
+    def _joint_images_are_those_of_the_scan(self) -> "TrainingSettings":
+        refuse_wrong_joint_images(self)
+        return self
+
+    @model_validator(mode="after")
+    def _best_metric_is_defined_for_the_vessel(self) -> "TrainingSettings":
+        refuse_unbalanced_vessel(self)
         return self
 
     @model_validator(mode="after")

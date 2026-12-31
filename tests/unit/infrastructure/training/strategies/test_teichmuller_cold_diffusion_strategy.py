@@ -323,5 +323,21 @@ def test_a_step_forms_mu_for_the_drawn_step_only(monkeypatch) -> None:
     torch.manual_seed(3)
     strategy._compute_losses_impl(x, x, 0)
     torch.manual_seed(3)
-    step = torch.randint(0, strategy.n_steps, (1,))
+    step = torch.randint(1, strategy.n_steps, (1,))
     assert torch.equal(used[0], strategy._sample_schedule(x.device).detach()[step])
+
+
+def test_the_learned_schedule_cannot_collapse() -> None:
+    """The restoration loss is lowest at no degradation, so the endpoints are not learnable."""
+    torch.manual_seed(0)
+    cfg = TeichmullerTrainingConfigSchema(spatial_size=8, n_steps=6, r_max=0.9)
+    strategy = _build_strategy(_simple_model(), teichmuller=cfg)
+    opt = torch.optim.SGD(strategy.schedule_head.parameters(), lr=10.0)
+    for _ in range(50):  # an objective that only wants r -> 0
+        opt.zero_grad()
+        strategy._sample_schedule(torch.device("cpu")).sum().backward()
+        opt.step()
+    r = strategy._sample_schedule(torch.device("cpu")).detach()
+    assert float(r[0]) == 0.0
+    assert float(r[-1]) == pytest.approx(0.9, abs=1e-5)
+    assert float(r[-2]) > 0.5

@@ -59,7 +59,7 @@ class LatentAligner(nn.Module):
             centered = local_features - local_mean
             local_cov = (centered.T @ centered) / (local_features.shape[0] - 1)
             loss_cov = torch.norm(local_cov - global_statistics["cov"])
-            loss += loss_cov.item()
+            loss = loss + loss_cov
 
         return loss
 

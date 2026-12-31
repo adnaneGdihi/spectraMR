@@ -13,6 +13,7 @@ import pandas as pd
 
 from spectramr.infrastructure.reporting.legend import arm_palette, sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata
+from spectramr.infrastructure.reporting.palette import REFERENCE
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
 from spectramr.infrastructure.reporting.style import (
     column_width,
@@ -54,10 +55,10 @@ def make(
     use_default_style()
     import matplotlib.pyplot as plt
 
-    width = column_width("double")
     cols = min(len(others), 3)
+    width = column_width("double") * cols / 3
     rows = -(-len(others) // cols)
-    fig, axes = plt.subplots(rows, cols, figsize=(width, width * 0.3 * rows), squeeze=False)
+    fig, axes = plt.subplots(rows, cols, figsize=(width, width / cols * rows), squeeze=False)
     drawn = False
     for i, arm in enumerate(others):
         ax = axes[i // cols][i % cols]
@@ -67,10 +68,10 @@ def make(
             ax.set_axis_off()
             continue
         x, y = ref[shared].to_numpy(), cur[shared].to_numpy()
-        ax.scatter(x, y, s=3, color=colours[arm], alpha=0.3, linewidths=0, rasterized=True)
+        ax.scatter(x, y, s=5, color=colours[arm], alpha=0.5, linewidths=0, rasterized=True)
         lo, hi = float(min(x.min(), y.min())), float(max(x.max(), y.max()))
-        ax.plot([lo, hi], [lo, hi], color="#666666", lw=0.6, ls=":")
-        ax.set_aspect("equal", adjustable="datalim")
+        ax.plot([lo, hi], [lo, hi], color=REFERENCE, lw=0.6, ls=":")
+        ax.set_aspect("equal", adjustable="box")
         ax.set_xlabel(base)
         ax.set_ylabel(arm)
         sparse_ticks(ax)

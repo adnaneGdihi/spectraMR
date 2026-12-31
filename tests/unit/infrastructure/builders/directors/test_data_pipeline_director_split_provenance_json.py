@@ -50,7 +50,7 @@ run: {seed: 11}
 model: {model_type: standard_unet, in_channels: 1, out_channels: 1}
 training: {training_mode: reconstruction, epochs: 1}
 optimization: {optimizer: {type: adam, learning_rate: 0.001}}
-logging: {sinks: {dir: /tmp/logs}, tensorboard_enabled: false}
+logging: {sinks: {dir: /tmp/logs}}
 """
 
 
@@ -92,6 +92,7 @@ def _text(director: DataPipelineDirector, tmp_path: Path) -> str:
     text = json.dumps(stamp, indent=2, default=str).replace(str(tmp_path), "<tmp>")
     # The crate's digests of a manifest hold its scan time, file mtimes and tmp paths.
     text = re.sub(r'("(?:manifest|records)_digest": )"[0-9a-f]+"', r'\1"<digest>"', text)
+    text = re.sub(r'("crate_version": )"[^"]+"', r'\1"<version>"', text)
     return text
 
 

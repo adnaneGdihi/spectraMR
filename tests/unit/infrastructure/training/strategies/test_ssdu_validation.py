@@ -70,11 +70,8 @@ def _loss_strategy(noisier2noise: bool, seen: dict):
 
 
 def _rows(noisier2noise: bool, order: list[int], y, acq):
-    from spectramr.infrastructure.training.strategies.ssdu_objective import ssdu_objective
-
     seen: dict = {}
     strategy = _loss_strategy(noisier2noise, seen)
-    strategy._ssdu_objective = lambda *a, **k: ssdu_objective(strategy, *a, **k)
     batch = {"file_id": [_IDS[0][i] for i in order], "slice_index": [_IDS[1][i] for i in order]}
     context = {"measured_kspace": y[order], "mask": acq[order]}
     ssdu_validation_loss(strategy, torch.zeros(1), context, batch)

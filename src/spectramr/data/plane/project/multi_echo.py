@@ -37,10 +37,19 @@ _STACK = _StackEchoes()
 
 
 class BundleMultiEcho(Transform):
-    def __init__(self, echo_axis_in: int = 3, validate_metadata: bool = True, **kwargs):
+    """``complex_channels``: an echo is two channels, its real and its imaginary part."""
+
+    def __init__(
+        self,
+        echo_axis_in: int = 3,
+        validate_metadata: bool = True,
+        complex_channels: bool = False,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         self.echo_axis_in = echo_axis_in
         self.validate_metadata = validate_metadata
+        self.complex_channels = complex_channels
 
     def apply_transform(self, subject: Subject) -> Subject:
         compute = active_precision().compute
@@ -60,10 +69,14 @@ class BundleMultiEcho(Transform):
                 echoes.append(x if x.is_contiguous() else x.contiguous())
         metadata = subject.get("acquisition_metadata")
         te = metadata.get("TE") if isinstance(metadata, dict) else None
+        per_echo = 2 if self.complex_channels else 1
         overrides = {
             "echoes": echoes,
             "compute": str(compute).removeprefix("torch."),
-            "te_len": len(te) if isinstance(te, list) else None,
+            "te_len": per_echo * len(te) if isinstance(te, list) else None,
             "validate": self.validate_metadata,
         }
-        return native.plane_stage_apply(_STACK, subject, overrides)
+        out = native.plane_stage_apply(_STACK, subject, overrides)
+        if "n_echoes" in out:
+            out["n_echoes"] //= per_echo
+        return out

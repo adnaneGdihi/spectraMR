@@ -20,7 +20,12 @@ import numpy as np
 import torch
 
 from spectramr.core.snapshot_trace import SnapshotTrace, record
-from spectramr.data.stage_common.traced_members import keep_changed, plane
+from spectramr.data.stage_common.traced_members import (
+    WITHHELD,
+    keep_changed,
+    plane,
+    record_withheld,
+)
 
 _MAX_DEPTH = 4
 #: A file list of thousands of subjects holds no generator; do not walk all of it.
@@ -92,7 +97,9 @@ def _trace_chain(chain: Any, item: Any, index: int) -> None:
     from spectramr.data.plane import draws
 
     root, pass_index, _ = draws.stage_key()
-    count = itertools.count()
+    members = chain.chain.transforms
+    hidden = [type(m).__name__ for m in members[: record_withheld(members)]]
+    count = itertools.count(len(hidden))
 
     def held(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         # Copies on the chain's device: the change test compares them later, on the writer thread.
@@ -104,10 +111,17 @@ def _trace_chain(chain: Any, item: Any, index: int) -> None:
         before.append(tensors)
         record("loader", "dataset_output", {k: plane(v) for k, v in tensors.items()})
 
-    if chain.coil_head is None:
+    if chain.coil_head is None and not hidden:
         output(held(chain.stage_tensors(item)))
 
     def on_stage(name: str, batch: Any) -> None:
+        if hidden:
+            if name == hidden[-1] and name not in hidden[:-1]:
+                hidden.clear()
+                output(held(chain.stage_tensors(batch, batched=True)))
+            elif name in hidden:
+                hidden.remove(name)
+            return
         now = held(chain.stage_tensors(batch, batched=True))
         if not before:  # the dataset's coil head, which ends its item
             if (taken := chain.coil_head.record) is not None:
@@ -123,6 +137,13 @@ def _trace_chain(chain: Any, item: Any, index: int) -> None:
     chain.run_item(item, (root, pass_index, [index]), on_stage)
 
 
+def _drop_withheld(trace: SnapshotTrace, start: int) -> None:
+    """Drop what the dataset recorded of its raw image when the chain may not show it."""
+    names = [stage.name.partition("#")[0] for stage in trace.stages]
+    if WITHHELD in names[start:]:
+        del trace.stages[start : names.index(WITHHELD, start)]
+
+
 def trace_sample(
     trace: SnapshotTrace, dataset: Any, index: int, seed: int, device_chain: Any = None
 ) -> None:
@@ -131,7 +152,7 @@ def trace_sample(
     ds = source_dataset(dataset if device_chain is None else device_chain.view)
     held = [(g, _state(g)) for g in _generators(ds)]
     py_state, np_state = random.getstate(), np.random.get_state()
-    batched = trace.batched
+    batched, recorded = trace.batched, len(trace.stages)
     trace.batched = False
     try:
         with torch.random.fork_rng(devices=[]), _draw_scope(ds, index, seed, trace.phase):
@@ -143,6 +164,7 @@ def trace_sample(
             if device_chain is not None:
                 _trace_chain(device_chain, item, index)
     finally:
+        _drop_withheld(trace, recorded)
         trace.batched = batched
         random.setstate(py_state)
         np.random.set_state(np_state)

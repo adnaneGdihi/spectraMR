@@ -6,6 +6,7 @@ import torch
 
 from spectramr.core.module_utils import unwrap_model
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.training.strategies.diffusion.input_guidance import drop_condition
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,7 @@ def forward_pass(self, ctx):
     # is conditioned on the measurement. No-op when the flag is off.
     model_input = self._maybe_condition_on_input(
         model_input,
-        input_batch=input_batch,
+        input_batch=drop_condition(self, input_batch),
         noisy_images=noisy_images,
         is_cold_diffusion=is_cold_diffusion,
         is_latent_diffusion=is_latent_diffusion,

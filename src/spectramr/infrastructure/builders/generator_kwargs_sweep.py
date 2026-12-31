@@ -21,8 +21,8 @@ class ResolvedGeneratorKwargs:
 
     Attributes:
         kwargs: Constructor keyword arguments, excluding ``in_channels`` and
-            ``out_channels`` (the factory passes those explicitly).
-        declared_keys: Keys present before the opportunistic sweep. The factory
+            ``out_channels`` (``GeneratorBuilder`` passes those explicitly).
+        declared_keys: Keys present before the opportunistic sweep. ``construct_generator``
             needs the two apart: a top-level field forwarded on spec and
             swallowed by a ``**kwargs`` constructor is expected, while a
             ``model_kwargs`` entry that lands nowhere is the ``sobolev_order``
@@ -53,7 +53,7 @@ def apply_model_field_sweep(kwargs: dict[str, Any], config: Any) -> ResolvedGene
     """
     kwargs = dict(kwargs)
 
-    # 4. The factory passes these explicitly; leaving them here raises
+    # 4. The builder passes these explicitly; leaving them here raises
     #    "multiple values for keyword argument".
     kwargs.pop("in_channels", None)
     kwargs.pop("out_channels", None)
@@ -64,7 +64,7 @@ def apply_model_field_sweep(kwargs: dict[str, Any], config: Any) -> ResolvedGene
     # 6. Forward top-level config.model.* fields the constructor might accept
     #    (spatial_dims, base_channels, depth, ...). Without this,
     #    `model.spatial_dims: 3` was dropped before reaching MONAI, defaulting
-    #    the model to Conv2d and crashing on 3D data (#560, #878). The factory
+    #    the model to Conv2d and crashing on 3D data (#560, #878). ``construct_generator``
     #    injects only those the constructor takes, so unknown fields drop harmlessly.
     model_cfg = getattr(config, "model", None)
     if model_cfg is None:

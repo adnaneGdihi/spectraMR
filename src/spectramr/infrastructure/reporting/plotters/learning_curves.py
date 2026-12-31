@@ -1,7 +1,7 @@
 r"""Figure 1.2 — Learning curves.
 
 Default: one panel per quantity (loss, PSNR, SSIM) with train and validation on
-the same axes, the noisy per-step training trace drawn faint under its EMA, the
+the same axes, the noisy per-step training trace drawn faint under its rolling median, the
 zero-filled identity as a reference line, and the early-stopping pass marked
 (:mod:`._curve_panels`). With an explicit ``metrics`` list: one panel per metric
 with a +/-1 sigma band over seeds sharing a ``method``.
@@ -13,6 +13,7 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import pandas as pd
+from matplotlib.lines import Line2D
 
 from spectramr.infrastructure.reporting.legend import (
     arm_palette,
@@ -22,7 +23,12 @@ from spectramr.infrastructure.reporting.legend import (
     sparse_ticks,
 )
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
-from spectramr.infrastructure.reporting.plotters._curve_panels import Panel, default_panels, ema
+from spectramr.infrastructure.reporting.palette import INK, MUTED, REFERENCE, TRAIN, VALIDATION
+from spectramr.infrastructure.reporting.plotters._curve_panels import (
+    Panel,
+    default_panels,
+    rolling_median,
+)
 from spectramr.infrastructure.reporting.style import (
     column_width,
     panel_label,
@@ -40,30 +46,37 @@ def _log_ok(values: pd.Series) -> bool:
     return bool(len(v)) and bool((v > 0).all()) and float(v.max() / v.min()) >= 20.0
 
 
-def _draw_panel(ax, panel: Panel, methods: list[str], selected: dict[str, int]) -> None:
+#: More training traces than this hide the validation curves they sit under.
+_MAX_TRAIN_ARMS = 3
+
+
+def _draw_panel(
+    ax, panel: Panel, methods: list[str], selected: dict[str, int], both_splits: bool
+) -> None:
     many = len(methods) > 1
+    show_train = len(methods) <= _MAX_TRAIN_ARMS or panel.val.empty
     palette = arm_palette(methods)
     for method in methods:
         colour = palette[method]
-        val_ls = "-"
         tr = panel.train[panel.train["method"] == method].groupby("step")["value"].mean()
-        if not tr.empty and len(methods) <= 3:
-            if not many:
-                ax.plot(tr.index, tr.values, color=colour, alpha=0.18, lw=0.5)
-            ax.plot(tr.index, ema(tr.to_numpy()), color=colour, lw=0.9, ls="--" if many else "-",
-                    label=None if many else "train (EMA)")
+        if not tr.empty and show_train:
+            smooth = rolling_median(tr)
+            if not many and smooth is not tr:
+                ax.plot(tr.index, tr.values, color=TRAIN, alpha=0.2, lw=0.5)
+            ax.plot(smooth.index, smooth.values, color=colour if many else TRAIN, lw=0.9,
+                    ls="--" if many and both_splits else "-", label="training")
         va = panel.val[panel.val["method"] == method].groupby("step")["value"].mean()
         if not va.empty:
-            ax.plot(va.index, va.values, color=colour if many else "#D55E00", marker="o",
-                    ms=2.2, lw=1.0, ls=val_ls, label=method if many else "validation")
+            ax.plot(va.index, va.values, color=colour if many else VALIDATION, marker="o",
+                    ms=2.2, lw=1.0, label="validation")
         run_ids = panel.val.loc[panel.val["method"] == method, "run_id"].unique()
         step = selected.get(str(run_ids[0])) if len(run_ids) else None
         if step is not None and step in va.index:
-            ax.plot([step], [va.loc[step]], marker="*", ms=6, color=colour if many else "#D55E00",
-                    markeredgecolor="black", markeredgewidth=0.3, zorder=5)
+            ax.plot([step], [va.loc[step]], marker="*", ms=6, color=colour if many else VALIDATION,
+                    markeredgecolor=INK, markeredgewidth=0.4, zorder=5)
     if not panel.identity.empty:
         ident = panel.identity.groupby("step")["value"].mean()
-        ax.axhline(float(ident.iloc[-1]), color="#777777", lw=0.7, ls=":",
+        ax.axhline(float(ident.iloc[-1]), color=REFERENCE, lw=0.8, ls=":",
                    label="zero-filled input")
     values = pd.concat([panel.train["value"], panel.val["value"]])
     if panel.title == "loss" and _log_ok(values):
@@ -82,21 +95,26 @@ def _default_figure(df: pd.DataFrame):
     # the frame's own order (the arm order of a comparison) keeps colours stable
     methods = [str(m) for m in pd.unique(df["method"]) if str(m) in present]
     selected = recorded_steps(df)
+    both_splits = any(not p.train.empty for p in panels) and any(not p.val.empty for p in panels)
     width = column_width("double")
     fig, axes = plt.subplots(1, len(panels), figsize=(width, width * 0.3), squeeze=False)
     for idx, panel in enumerate(panels):
         ax = axes[0][idx]
-        _draw_panel(ax, panel, methods, selected)
+        _draw_panel(ax, panel, methods, selected, both_splits)
         if len(panels) > 1:
             panel_label(ax, panel_letter(idx))
     handles, labels = collect_handles(axes[0])
-    if len(methods) > 1 and len(methods) <= 3 and any(not p.train.empty for p in panels):
+    if len(methods) > 1:
         # several arms: colour is the arm, line style is the split
-        from matplotlib.lines import Line2D
-
-        handles += [Line2D([], [], color="#555555", marker="o", ms=2.2, lw=1.0),
-                    Line2D([], [], color="#555555", ls="--", lw=0.9)]
-        labels += ["validation", "train (EMA)"]
+        palette = arm_palette(methods)
+        styles = {
+            "training": Line2D([], [], color=MUTED, lw=0.9, ls="--"),
+            "validation": Line2D([], [], color=MUTED, marker="o", ms=2.2, lw=1.0),
+        }
+        keys = {n: styles.get(n, h) for h, n in zip(handles, labels, strict=True)
+                if both_splits or n not in styles}
+        handles = [Line2D([], [], color=palette[m], lw=1.5) for m in methods] + list(keys.values())
+        labels = methods + list(keys)
     shared_legend(fig, handles, labels)
     for ax in axes[0]:
         sparse_ticks(ax)

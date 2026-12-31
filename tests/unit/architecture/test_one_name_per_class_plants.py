@@ -170,19 +170,10 @@ def test_clean_resolver_literal_fold_and_stated_exemption_stay_green(tmp_path: P
 
         def literal(name):
             return T["UNET".lower()] if name else None
-
-        def inspects(name):
-            ann_str = str(T[name])
-            return "list" in ann_str.lower()
         """,
     )
-    resolvers = [("reg.py", "clean"), ("reg.py", "literal"), ("reg.py", "inspects")]
-    static.FOLD_EXEMPT[("reg.py", "inspects")] = frozenset({"ann_str"})
-    try:
-        assert static.scan_name_folds(tmp_path, resolvers) == set()
-    finally:
-        del static.FOLD_EXEMPT[("reg.py", "inspects")]
-    assert static.scan_name_folds(tmp_path, resolvers) == {"fold reg.py::inspects: ann_str.lower()"}
+    resolvers = [("reg.py", "clean"), ("reg.py", "literal")]
+    assert static.scan_name_folds(tmp_path, resolvers) == set()
 
 
 def test_a_listed_resolver_that_moved_fails_loudly(tmp_path: Path) -> None:
@@ -242,21 +233,3 @@ def test_the_gate_composes_every_producer(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(gate._name_surfaces_live, "live_inputs", lambda: {})
     monkeypatch.setattr(gate._name_surfaces_live, "live_entries", lambda inputs: {"m2o L"})
     assert gate.current_entries() == {"alias A", "fold F", "m2o L"}
-
-
-def test_a_hidden_model_name_may_be_relabelled_but_no_other_alias_may_appear(
-    tmp_path: Path,
-) -> None:
-    """A ``differs`` name that becomes an honest alias is the same debt; a fresh alias is not."""
-    baseline = tmp_path / "baseline.txt"
-    hidden = "differs model_factory[vqx]: pkg.Built != pkg.Described"
-    baseline.write_text(f"{hidden}\nalias loss_registry[mae] -> l1\n", encoding="utf-8")
-    relabel = {
-        "alias model_registry[vqx] -> vqx_generator",
-        "m2o model_registry: pkg.Built <- vqx",
-        "m2o model_registry: pkg.Built <- vqx_generator",
-    }
-    fresh = "alias model_registry[brand_new] -> vqx_generator"
-    current = {"alias loss_registry[mae] -> l1"} | relabel | {fresh}
-    assert ratchet.check(baseline, current, "h", update=True) == {fresh}
-    assert ratchet.load(baseline) == {"alias loss_registry[mae] -> l1"} | relabel

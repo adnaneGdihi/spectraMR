@@ -13,11 +13,6 @@ from spectramr.models.init_registry import populate_model_registry
 
 populate_model_registry()
 
-from spectramr.infrastructure.physics.vf_physics_operators import (
-    LplusSOperator,
-    T2StarDecayOperator,
-    TGVConstraintOperator,
-)
 from spectramr.models.generators.pma_varnet import PMAVarNet
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -129,49 +124,6 @@ class TestPMAVarNet:
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
-class TestT2StarDecayOperator:
-    """Tests for T2* exponential decay physics operator."""
-
-    def test_identity_without_map(self) -> None:
-        """Without T2* map, should act as identity."""
-        op = T2StarDecayOperator()
-        x = torch.randn(1, 2, 32, 32)
-        y = op(x)
-        assert torch.allclose(x, y)
-
-    def test_decay_attenuation(self) -> None:
-        """With T2* map, output magnitude should be <= input magnitude."""
-        t2star_map = torch.ones(1, 1, 32, 32) * 0.01  # 10ms T2*
-        op = T2StarDecayOperator(t2star_map=t2star_map, readout_duration=5e-3)
-        x = torch.ones(1, 2, 32, 32)
-        y = op(x)
-        assert (y.abs() <= x.abs() + 1e-6).all(), "Decay should attenuate"
-
-    def test_self_adjoint(self) -> None:
-        """T2* decay is self-adjoint for real decay maps."""
-        t2star_map = torch.ones(1, 1, 16, 16) * 0.02
-        op = T2StarDecayOperator(t2star_map=t2star_map, readout_duration=5e-3)
-        x = torch.randn(1, 2, 16, 16)
-        assert torch.allclose(op(x), op.adjoint(x))
-
-    def test_multisegment(self) -> None:
-        """Multi-segment should produce correct number of segments."""
-        t2star_map = torch.ones(1, 1, 16, 16) * 0.02
-        op = T2StarDecayOperator(
-            t2star_map=t2star_map, readout_duration=5e-3, num_segments=4
-        )
-        x = torch.randn(1, 2, 16, 16)
-        segments = op.forward_multisegment(x)
-        assert len(segments) == 4
-        for seg in segments:
-            assert seg.shape == x.shape
-
-    def test_set_t2star_map_uses_buffer(self) -> None:
-        """set_t2star_map should register as buffer, not plain attr."""
-        op = T2StarDecayOperator()
-        new_map = torch.ones(1, 1, 16, 16) * 0.05
-        op.set_t2star_map(new_map)
-        assert "t2star_map" in dict(op.named_buffers())
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -179,38 +131,6 @@ class TestT2StarDecayOperator:
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
-class TestTGVConstraintOperator:
-    """Tests for Total Generalized Variation operator."""
-
-    def test_output_shape(self) -> None:
-        op = TGVConstraintOperator(num_iters=3)
-        x = torch.randn(1, 1, 32, 32)
-        y = op(x)
-        assert y.shape == x.shape
-
-    def test_multichannel(self) -> None:
-        """Multi-channel input should be processed independently."""
-        op = TGVConstraintOperator(num_iters=3)
-        x = torch.randn(1, 4, 16, 16)
-        y = op(x)
-        assert y.shape == (1, 4, 16, 16)
-
-    def test_smoothing_effect(self) -> None:
-        """TGV should smooth noisy input."""
-        op = TGVConstraintOperator(alpha0=1.0, alpha1=2.0, num_iters=5)
-        # Create noisy step edge
-        x = torch.zeros(1, 1, 32, 32)
-        x[:, :, :, 16:] = 1.0
-        x_noisy = x + 0.3 * torch.randn_like(x)
-        y = op(x_noisy)
-        # TGV output should be closer to clean than noisy input
-        assert not torch.isnan(y).any()
-
-    def test_no_nan(self) -> None:
-        op = TGVConstraintOperator(num_iters=5)
-        x = torch.randn(1, 1, 16, 16)
-        y = op(x)
-        assert not torch.isnan(y).any()
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -218,50 +138,6 @@ class TestTGVConstraintOperator:
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
-class TestLplusSOperator:
-    """Tests for Low-rank + Sparse decomposition operator."""
-
-    def test_output_shape(self) -> None:
-        op = LplusSOperator(rank=3, num_iters=5)
-        x = torch.randn(1, 8, 16, 16)  # [B, T, H, W]
-        L, S = op(x)
-        assert L.shape == x.shape
-        assert S.shape == x.shape
-
-    def test_reconstruction(self) -> None:
-        """L + S should approximately reconstruct input."""
-        op = LplusSOperator(rank=5, lambda_s=0.001, num_iters=10)
-        x = torch.randn(1, 4, 16, 16)
-        L, S = op(x)
-        recon = L + S
-        error = (recon - x).abs().mean().item()
-        assert error < 1.0, f"L+S reconstruction error too high: {error:.4f}"
-
-    def test_low_rank_component(self) -> None:
-        """Low-rank component should have bounded rank."""
-        op = LplusSOperator(rank=2, num_iters=5)
-        x = torch.randn(1, 8, 16, 16)
-        L, S = op(x)
-        # L reshaped to Casorati should have rank <= 2
-        L_cas = L.reshape(1, 8, -1).transpose(1, 2)  # [1, HW, T]
-        _, singvals, _ = torch.linalg.svd(L_cas)
-        # Singular values beyond rank 2 should be ~0
-        assert singvals[0, 2:].abs().max() < 1e-3
-
-    def test_adjoint(self) -> None:
-        """Adjoint should return y unchanged for both streams."""
-        op = LplusSOperator()
-        y = torch.randn(1, 4, 16, 16)
-        grad_L, grad_S = op.adjoint(y)
-        assert torch.allclose(grad_L, y)
-        assert torch.allclose(grad_S, y)
-
-    def test_no_nan(self) -> None:
-        op = LplusSOperator(rank=3, num_iters=5)
-        x = torch.randn(1, 4, 16, 16)
-        L, S = op(x)
-        assert not torch.isnan(L).any()
-        assert not torch.isnan(S).any()
 
 
 class TestOperatorImportIsHard:

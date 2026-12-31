@@ -1,7 +1,7 @@
-"""The model fact: the class the factory builds and its kwarg route.
+"""The model fact: the class training constructs for an arm, and what the registry says of it.
 
-The factory's class is the one training constructs; the registry's is kept beside it
-so a disagreement between the two is visible rather than resolved here.
+``registry_class`` is the entry whatever its role, so a discriminator named as the generator
+shows as a registry class with no ``factory_class``.
 """
 
 from __future__ import annotations
@@ -23,13 +23,12 @@ class ModelFact:
 
     model_type: str | None
     factory_class: str | None
-    route: str | None
     registry_class: str | None
     spatial_rank: int | None
     errors: tuple[tuple[str, str], ...] = ()
     child_judgements: tuple[tuple[str, str, str, str], ...] = ()
     sources: tuple[str, ...] = (
-        "ModelCreator.generator_kwargs_route",
+        "models.construction.lookup.generator_class",
         "models.registry.get_model_class",
         "child_node_judge.judge_child_nodes",
         "models.registry_capability_queries.resolve_model_spatial_dims",
@@ -37,7 +36,7 @@ class ModelFact:
 
     @property
     def classes_agree(self) -> bool:
-        """Whether the factory builds the class the registry names for ``model_type``."""
+        """Whether training builds the class the registry names for ``model_type``."""
         return self.factory_class == self.registry_class
 
 
@@ -51,15 +50,14 @@ def _error(exc: BaseException) -> str:
 
 def model_fact(settings: Any) -> ModelFact:
     """The model fact of one arm."""
-    from spectramr.models.factories.model_factory import get_model_factory
+    from spectramr.models.construction.lookup import generator_class
     from spectramr.models.registry import get_model_class
     from spectramr.models.registry_capability_queries import resolve_model_spatial_dims
 
     model = getattr(settings, "model", None)
     model_type = getattr(model, "model_type", None)
     errors: dict[str, str] = {}
-    creator = get_model_factory().model_creator  # populates the model registry
-    route, factory_cls = creator.generator_kwargs_route(model_type)
+    factory_cls = generator_class(model_type)  # populates the model registry
     try:
         registry_cls: type | None = get_model_class(model_type)
     except ValueError as exc:
@@ -85,7 +83,6 @@ def model_fact(settings: Any) -> ModelFact:
     return ModelFact(
         model_type=model_type,
         factory_class=_dotted(factory_cls),
-        route=route,
         registry_class=_dotted(registry_cls),
         spatial_rank=rank,
         errors=tuple(sorted(errors.items())),

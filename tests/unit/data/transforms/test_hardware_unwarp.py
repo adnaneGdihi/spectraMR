@@ -304,8 +304,10 @@ class TestCentreAndHeaderFrame:
     def test_registered_artifact_unwarps_the_session_it_was_calibrated_from(
         self, tmp_path: Path
     ) -> None:
-        """Two sessions -> SimpleITK registration -> artifact -> TorchIO unwarp, one chain."""
+        """Two sessions -> registration -> artifact -> TorchIO unwarp, one chain."""
         sitk = require_sitk()
+        from spectramr_io.spatial import Grid
+
         from spectramr.infrastructure.physics import repeat_session_registration as rsr
         from spectramr.infrastructure.physics.hardware_warp_calibration import (
             calibrate_hardware_warp,
@@ -314,9 +316,15 @@ class TestCentreAndHeaderFrame:
         synth, poses, images = self._sessions_and_expected()
         pose_set = {"unit_id": "syn", "software_version": "0", "ball_radius_mm": 100.0, "pairs": []}
         residuals = []
+        volumes = []
+        for pose in poses:
+            data, grid = synth.volume(synth.session_array(*pose))
+            matrix = grid.matrix.copy()
+            matrix[:3, 3] = 0  # the corner-origin header of ``images``
+            volumes.append((data, Grid(grid.size, matrix)))
         for a, b in [(0, 1), (0, 2), (1, 2)]:
             reg = rsr.register_session_pair(
-                images[a], images[b], ball_radius_mm=100.0, demons_iterations=150, demons_sigma=1.5
+                *volumes[a], *volumes[b], ball_radius_mm=100.0, demons_sigma=1.5
             )
             pose_set["center_mm"] = reg.center.tolist()
             pose_set["pairs"].append(

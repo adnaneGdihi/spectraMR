@@ -37,6 +37,7 @@ def test_frozen_stage_forward_rearms_grad_without_crash():
     s.multi_stages = {"s1": nn.Conv2d(1, 1, 1)}
     s.stage_configs = {"s1": _frozen_stage_cfg()}
     s._all_unfrozen = False
+    s._stage_optimizers = {}
 
     x = torch.randn(1, 1, 8, 8)
 

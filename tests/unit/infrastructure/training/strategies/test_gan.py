@@ -49,7 +49,7 @@ def test_train_step_uses_live_loop_iteration(monkeypatch: pytest.MonkeyPatch) ->
         captured["disc_iteration"] = iteration
         return lambda: {}
 
-    def _capture_gen(inp, tgt, disc, epoch, iteration, losses):  # noqa: ANN001
+    def _capture_gen(inp, tgt, disc, epoch, iteration):
         captured["gen_iteration"] = iteration
         return lambda: {}
 
@@ -294,14 +294,14 @@ def test_generator_step_forwards_the_declared_losses() -> None:
         return MagicMock(total=torch.zeros(()), components={})
 
     strategy.loss_computer = MagicMock(compute_generator_loss=_record)
-    declared = {"mse": torch.nn.MSELoss()}
+    declared = env.losses = {"mse": torch.nn.MSELoss()}
 
     closure = strategy._train_generator_step(
-        torch.zeros(1, 1, 4, 4), torch.zeros(1, 1, 4, 4), torch.nn.Identity(), 0, 0, declared
+        torch.zeros(1, 1, 4, 4), torch.zeros(1, 1, 4, 4), torch.nn.Identity(), 0, 0
     )
     closure()
 
-    assert seen["losses_dict"] is declared
+    assert seen["losses_dict"] == declared
 
 
 # --- lazy R1 counts critic updates, derived from the iteration -----------------
@@ -502,3 +502,33 @@ def test_the_window_gate_matches_which_subclasses_keep_the_critic_step() -> None
     # subclass replaces the critic step in ``train_step``.
     for cls in subclasses(DiffusionTrainingStrategy):
         assert cls.train_step is DiffusionTrainingStrategy.train_step, cls.__name__
+
+
+def test_the_critic_scores_the_clamped_image_the_generator_step_scores() -> None:
+    """``enforce_output_range`` bounds the fake in both adversarial steps, or in neither."""
+    import types
+
+    seen: list[torch.Tensor] = []
+
+    def _critic_loss(*, fake, **_):
+        seen.append(fake)
+        return fake.sum()
+
+    for enforced in (True, False):
+        fake_self = types.SimpleNamespace(
+            _critic_step=0,
+            _critic_window=None,
+            _gen_conditioning={},
+            _last_step_metrics={},
+            _split_generator_output=lambda out: (out, None),
+            env=types.SimpleNamespace(generator=lambda x: torch.full_like(x, 3.0)),
+            loss_computer=types.SimpleNamespace(compute_discriminator_loss=_critic_loss),
+            config=types.SimpleNamespace(
+                training=types.SimpleNamespace(diffusion=types.SimpleNamespace(enforce_output_range=enforced))
+            ),
+        )
+        x = torch.zeros(1, 1, 8, 8)
+        GANTrainingStrategy._train_discriminator_step(
+            fake_self, x, x, torch.nn.Conv2d(1, 1, 1), 0, 0  # ty: ignore[invalid-argument-type]
+        )()
+    assert [float(f.max()) for f in seen] == [1.0, 3.0]

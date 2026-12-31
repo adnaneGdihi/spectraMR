@@ -2,7 +2,7 @@
 
 Plan: TODO/backlog_ulf_radiologist_acceptance_roadmap.md §V.3.
 
-Renders a compact regulatory-package figure: a 2×3 grid showing the
+Renders a compact regulatory-package figure: one panel each for the
 empirical-coverage curve (R1), DKW slack against beta (R2), Hoeffding
 recall lower-bound per pathology class (R4), the McAllester PAC-Bayes
 bound (R5), the validation badge eligibility flag, and the per-gate
@@ -25,7 +25,14 @@ from pathlib import Path
 from typing import Any
 
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure
-from spectramr.infrastructure.reporting.style import save_plot, use_default_style
+from spectramr.infrastructure.reporting.palette import (
+    BAD,
+    GOOD,
+    MUTED,
+    REFERENCE,
+    SERIES,
+)
+from spectramr.infrastructure.reporting.style import column_width, save_plot, use_default_style
 
 
 def _safe_load(path: str | Path | None) -> dict[str, Any] | None:
@@ -57,6 +64,59 @@ def _from_manifest(certificates: Mapping[str, Mapping]) -> dict[str, dict[str, A
     }
 
 
+def _bars(ax, title: str, names: list[str], values: list[float], colours: list[str]) -> None:
+    ax.bar(range(len(names)), values, width=0.55, color=colours)
+    ax.set_xticks(range(len(names)))
+    ax.set_xticklabels(names, rotation=0 if len(names) <= 2 else 30, ha="center" if len(names) <= 2 else "right")
+    ax.set_xlim(-0.6, len(names) - 0.4)
+    ax.set_title(title)
+
+
+def _coverage(ax, p: Mapping) -> None:
+    # the target is the line the bar must reach, not a second bar
+    _bars(ax, "R1  Conformal coverage", ["empirical"], [p.get("empirical_coverage")], [SERIES])
+    ax.axhline(1.0 - p.get("alpha", 0.1), ls="--", color=REFERENCE, lw=0.8)
+    ax.set_ylim(0, 1.05)
+    ax.set_ylabel("coverage (line: target)")
+
+
+def _slack(ax, p: Mapping) -> None:
+    _bars(ax, "R2  CHD slack", ["DKW slack"], [p.get("dkw_slack", 0)], [SERIES])
+    ax.axhline(p.get("beta", 0.05), ls="--", color=REFERENCE, lw=0.8)
+    ax.set_ylabel("slack (line: β)")
+
+
+def _recall(ax, p: Mapping) -> None:
+    per_class = p.get("per_class", {})
+    bounds = [entry.get("lower_bound", 0) for entry in per_class.values()]
+    _bars(ax, "R4  Pathology recall", list(per_class), bounds, [SERIES] * len(bounds))
+    ax.axhline(p.get("target_recall", 0.9), ls="--", color=REFERENCE, lw=0.8)
+    ax.set_ylim(0, 1.05)
+    ax.set_ylabel("recall lower bound (line: target)")
+
+
+def _pac_bayes(ax, p: Mapping) -> None:
+    values = [p.get("empirical_loss", 0), p.get("pac_bayes_bound", 0)]
+    _bars(ax, "R5  PAC-Bayes bound", ["empirical", "upper bound"], values, [SERIES, REFERENCE])
+    ax.set_ylabel("loss")
+
+
+def _gates(ax, p: Mapping) -> None:
+    """One row per gate; the mark's shape repeats what its colour says."""
+    gates = p.get("gates", {})
+    for y, gate in enumerate(gates.values()):
+        ok = bool(gate.get("passed", False))
+        ax.plot(0, y, "o" if ok else "X", ms=6, color=GOOD if ok else BAD)
+        ax.text(0.12, y, "pass" if ok else "fail", va="center")
+    ax.set_yticks(range(len(gates)), [str(g).replace("_", " ") for g in gates])
+    ax.set_ylim(len(gates) - 0.4, -0.6)
+    ax.set_xlim(-0.2, 1)
+    ax.set_xticks([])
+    ax.spines[:].set_visible(False)
+    ax.tick_params(length=0)
+    ax.set_title(f"V.3  Badge: {'eligible' if p.get('eligible', False) else 'not eligible'}")
+
+
 def render_certificate_summary(
     out_path: str | Path,
     r1_path: str | Path | None = None,
@@ -70,10 +130,9 @@ def render_certificate_summary(
     metadata: RunMetadata | None = None,
     certificates: Mapping[str, Mapping] | None = None,
 ) -> Path:
-    """Render the 2×3 certificate-summary figure to PNG.
+    """Render one panel per computed certificate; the others are named under the figure.
 
-    Returns the output path. Missing artefacts produce empty panels with
-    a "—" label so the figure still renders for partial certificates.
+    Returns the output path; a run with no certificate still gets a figure that says so.
     """
     import matplotlib.pyplot as plt
 
@@ -91,92 +150,30 @@ def render_certificate_summary(
         }
     )
 
-    fig, axes = plt.subplots(2, 3, figsize=(14, 8))
-    fig.suptitle(title, fontsize=14)
+    draw = {
+        "R1 — Conformal coverage": _coverage,
+        "R2 — CHD slack": _slack,
+        "R4 — Pathology recall": _recall,
+        "R5 — PAC-Bayes bound": _pac_bayes,
+        "V.3 — Eligibility flag": _gates,
+    }
+    present = [name for name in draw if payloads.get(name)]
+    cols = min(3, max(1, len(present)))
+    rows = max(1, -(-len(present) // cols))
+    width = column_width({1: "single", 2: "onehalf"}.get(cols, "double"))
+    fig, axes = plt.subplots(
+        rows, cols, figsize=(width, 1.9 * rows + 0.3), squeeze=False, layout="constrained"
+    )
+    fig.suptitle(title)
+    for ax, name in zip(axes.ravel(), present, strict=False):
+        draw[name](ax, payloads[name])
+    for ax in axes.ravel()[len(present) :]:
+        ax.set_axis_off()
+    absent = [name.split(" — ")[0] for name in draw if name not in present]
+    if absent:
+        # an uncomputed certificate must not look like a passed one
+        fig.supxlabel("not computed: " + ", ".join(absent), fontsize="small", color=MUTED)
 
-    # R1 — empirical coverage
-    ax = axes[0, 0]
-    p = payloads["R1 — Conformal coverage"]
-    if p:
-        cov = p.get("empirical_coverage")
-        target = 1.0 - p.get("alpha", 0.1)
-        ax.bar(["empirical", "target"], [cov, target], color=["steelblue", "lightgray"])
-        ax.set_ylim(0, 1.05)
-        # 0.9 reference guide belongs on the panel that HAS coverage bars to
-        # read against it. The old ``... if not p else None`` drew it only when
-        # the panel was empty (R1 data missing) and omitted it exactly when it
-        # was useful — an inverted conditional-expression statement.
-        ax.axhline(0.9, ls="--", color="red", lw=0.8)
-    ax.set_title("R1 — Conformal coverage")
-
-    # R2 — DKW slack
-    ax = axes[0, 1]
-    p = payloads["R2 — CHD slack"]
-    if p:
-        ax.bar(
-            ["dkw_slack", "beta"],
-            [p.get("dkw_slack", 0), p.get("beta", 0.05)],
-            color=["coral", "lightgray"],
-        )
-    ax.set_title("R2 — CHD slack vs beta")
-
-    # R4 — per-class recall lower bound
-    ax = axes[0, 2]
-    p = payloads["R4 — Pathology recall"]
-    if p:
-        per_class = p.get("per_class", {})
-        names = list(per_class.keys())
-        bounds = [per_class[k].get("lower_bound", 0) for k in names]
-        ax.bar(names, bounds, color="seagreen")
-        ax.axhline(p.get("target_recall", 0.9), ls="--", color="red", lw=0.8)
-        ax.set_ylim(0, 1.05)
-    ax.set_title("R4 — Pathology recall LB")
-
-    # R5 — PAC-Bayes upper bound
-    ax = axes[1, 0]
-    p = payloads["R5 — PAC-Bayes bound"]
-    if p:
-        ax.bar(
-            ["empirical_loss", "pac_bayes_bound"],
-            [p.get("empirical_loss", 0), p.get("pac_bayes_bound", 0)],
-            color=["steelblue", "darkorange"],
-        )
-    ax.set_title("R5 — McAllester upper bound")
-
-    # V.3 — gate pass/fail strip
-    ax = axes[1, 1]
-    p = payloads["V.3 — Eligibility flag"]
-    if p:
-        gates = p.get("gates", {})
-        names = list(gates.keys())
-        passed = [1 if gates[g].get("passed", False) else 0 for g in names]
-        colours = ["seagreen" if x else "crimson" for x in passed]
-        ax.bar(names, passed, color=colours)
-        ax.set_ylim(0, 1.2)
-        ax.set_yticks([0, 1])
-        ax.set_yticklabels(["fail", "pass"])
-        ax.tick_params(axis="x", rotation=45)
-    ax.set_title("V.3 — Per-gate pass/fail")
-
-    # Eligibility headline
-    ax = axes[1, 2]
-    ax.axis("off")
-    if p:
-        eligible = p.get("eligible", False)
-        colour = "seagreen" if eligible else "crimson"
-        ax.text(
-            0.5,
-            0.5,
-            f"eligible = {eligible}",
-            fontsize=24,
-            ha="center",
-            va="center",
-            color=colour,
-            fontweight="bold",
-        )
-    ax.set_title("Validation badge")
-
-    fig.tight_layout()
     if metadata is not None:
         stamp_figure(fig, metadata)
     out = Path(out_path)

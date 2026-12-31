@@ -57,11 +57,11 @@ RESOLVERS: tuple[tuple[str, str], ...] = (
     ("data/chain/registry.py", "get_transform"),
     ("models/blocks/block_registry.py", "create_block"),
     ("models/registry.py", "get_model_class"),
-    ("models/factories/model_factory.py", "ModelRegistry.get_generator_class"),
-    ("models/factories/model_factory.py", "ModelRegistry.get_discriminator_class"),
-    ("models/factories/model_factory.py", "ModelCreator.create_generator"),
-    ("models/factories/model_factory.py", "ModelCreator.create_discriminator"),
-    ("models/factories/model_factory.py", "ModelFactory._create_diffusion_model_internal"),
+    ("models/construction/lookup.py", "generator_class"),
+    ("models/construction/lookup.py", "discriminator_class"),
+    ("models/construction/lookup.py", "_class"),
+    ("models/construction/construct.py", "construct_generator"),
+    ("models/construction/construct.py", "construct_discriminator"),
     # Readers of the literal alias tables the alias scan baselines.
     ("config/schemas/optimization.py", "OptimizerConfigSchema._canonical_optimizer_type"),
     ("config/schemas/training/base.py", "TrainingStrategyConfigSchema._tag_diffusion_paradigm"),
@@ -78,13 +78,6 @@ RESOLVERS: tuple[tuple[str, str], ...] = (
     ("models/losses/gan_loss_library.py", "CompositeLoss.compute_generator_loss"),
     ("infrastructure/reporting/cases/loader.py", "_apply_plotter_aliases"),
 )
-
-# Receivers inside a listed resolver that are not the declared name. Each is stated, not
-# inferred: ``ann_str`` is the text of a constructor parameter's type annotation, which
-# ``create_generator`` inspects to coerce kwargs after the class has been resolved.
-FOLD_EXEMPT: dict[tuple[str, str], frozenset[str]] = {
-    ("models/factories/model_factory.py", "ModelCreator.create_generator"): frozenset({"ann_str"}),
-}
 
 
 def iter_functions(node: ast.AST, prefix: str = "") -> Iterator[tuple[str, ast.AST]]:
@@ -198,12 +191,11 @@ def _str_method_aliases(tree: ast.AST) -> set[str]:
 
 
 def fold_calls(
-    fn: ast.AST, bound_folds: Iterable[str] = (), exempt: frozenset[str] = frozenset()
+    fn: ast.AST, bound_folds: Iterable[str] = ()
 ) -> set[str]:
     """Unparsed fold calls inside ``fn``.
 
-    A fold on a string literal is not a name fold, nor is one whose receiver reads only
-    ``exempt`` variables (see :data:`FOLD_EXEMPT`).
+    A fold on a string literal is not a name fold.
     """
     bound = set(bound_folds) | _str_method_aliases(fn)
     out: set[str] = set()
@@ -213,9 +205,6 @@ def fold_calls(
         func = node.func
         if isinstance(func, ast.Attribute) and func.attr in FOLD_METHODS:
             if isinstance(func.value, ast.Constant):
-                continue
-            read = {n.id for n in ast.walk(func.value) if isinstance(n, ast.Name)} - {"str"}
-            if read and read <= exempt:
                 continue
             out.add(ast.unparse(node))
         elif isinstance(func, ast.Name) and func.id in bound:
@@ -246,7 +235,6 @@ def scan_name_folds(src_root: Path, resolvers: Iterable[tuple[str, str]] = RESOL
                 "resolver must be re-listed in RESOLVERS, not dropped"
             )
         for qualname in sorted(wanted):
-            exempt = FOLD_EXEMPT.get((rel_path, qualname), frozenset())
-            for call in fold_calls(found[qualname], module_bound, exempt):
+            for call in fold_calls(found[qualname], module_bound):
                 out.add(f"fold {rel_path}::{qualname}: {call}")
     return out

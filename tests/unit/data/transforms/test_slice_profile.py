@@ -23,11 +23,6 @@ import torch
 import spectramr.data.plane as tio
 from spectramr.data.subject_keys import SLICE_PROFILE_RATIO_KEY, SLICE_PROFILE_Z_AXIS_KEY
 from spectramr.data.plane.project.slice_profile import SliceProfileTransform
-from spectramr.infrastructure.physics.degradations.blocks.slice_physics import (
-    _gauss_kernel,
-    _sinc_gauss_kernel,
-    _slr_kernel,
-)
 
 pytestmark = pytest.mark.usefixtures("plane_draws")
 
@@ -61,29 +56,6 @@ def test_slr_overrides_kernel_length() -> None:
         profile="shinnar_le_roux", kernel_length=99
     )
     assert transform.kernel_length == 33
-
-
-# ---------------------------------------------------------------------------
-# Kernel helpers
-# ---------------------------------------------------------------------------
-
-
-def test_gauss_kernel_normalised() -> None:
-    """Gaussian kernel sums to ≈ 1."""
-    k = _gauss_kernel(fwhm_voxels=4.0, length=21)
-    assert pytest.approx(k.sum(), abs=1e-6) == 1.0
-
-
-def test_sinc_gauss_kernel_normalised() -> None:
-    """Apodised-sinc kernel sums to ≈ 1 after sign-correction."""
-    k = _sinc_gauss_kernel(fwhm_voxels=4.0, length=21)
-    assert pytest.approx(k.sum(), abs=1e-6) == 1.0
-
-
-def test_slr_kernel_length_is_33() -> None:
-    """SLR kernel is exactly 33 taps long."""
-    k = _slr_kernel()
-    assert k.shape == (33,)
 
 
 # ---------------------------------------------------------------------------
@@ -327,7 +299,9 @@ def test_output_matches_pre_move_golden(profile: str) -> None:
     subject = tio.Subject(input=tio.ScalarImage(tensor=vol))
     t = SliceProfileTransform(profile=profile, slice_thickness_mm=3.0, keys=("input",))
     out = t(subject)["input"].data
-    expected = torch.tensor(_GOLDEN_B1428B57D[profile]).view(2, 4).repeat_interleave(3, dim=-1)
+    # The taps of this profile summed to 0.7176 then and have unit gain now.
+    gain = 1.0 / 0.7176 if profile == "shinnar_le_roux" else 1.0
+    expected = gain * torch.tensor(_GOLDEN_B1428B57D[profile]).view(2, 4).repeat_interleave(3, dim=-1)
     # Bit-identical on the capturing machine; 1e-6 leaves room for another CPU's conv1d order.
     torch.testing.assert_close(out, expected.view(1, 1, 2, 12), rtol=0.0, atol=1e-6)
 

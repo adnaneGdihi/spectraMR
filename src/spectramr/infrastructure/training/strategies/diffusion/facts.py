@@ -1,5 +1,10 @@
 """Capability and query methods of DiffusionTrainingStrategy, bound into its class body."""
 
+from typing import Any
+
+from spectramr.infrastructure.training.strategies.diffusion.prediction_type import (
+    samples_through_pixel_chain,
+)
 from spectramr.infrastructure.training.strategies.diffusion.validation_keys import (
     _POSTERIOR_RECON_SAMPLERS,
 )
@@ -67,3 +72,10 @@ def _posterior_sampler_declared(self) -> bool:
     diffusion = self.config.training.diffusion if self.config.training is not None else None
     name = str(getattr(diffusion, "inference_sampler", "") or "").lower()
     return name in _POSTERIOR_RECON_SAMPLERS
+
+
+def _validates_through_pixel_chain(self, generator: Any) -> bool:
+    """Whether validation runs the pixel reverse chain; a posterior sampler has its own route."""
+    if self._posterior_sampler_declared() and hasattr(generator, "sample"):
+        return False
+    return self._pixel_epsilon is True or samples_through_pixel_chain(generator)

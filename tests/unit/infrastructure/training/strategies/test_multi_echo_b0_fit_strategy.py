@@ -16,10 +16,12 @@ import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.multi_echo_b0_fit_strategy import (
     MultiEchoB0FitStrategy,
 )
 from tests.utils.repo_scripts import importorskip
+from tests.utils.weight_table_stub import weight_table
 
 
 def _synth_two_echo(b0_true: torch.Tensor, t_shift: float) -> torch.Tensor:
@@ -44,6 +46,9 @@ def _make_strategy(gen, *, t_shift=1e-3, lambda_field=1.0, lambda_echo=0.0):
     s._lambda_echo = lambda_echo
     s._b0_metric = B0FieldRMSE()
     s.env = types.SimpleNamespace(generator=gen)
+    s.loop_state = LoopState()
+    s.device = torch.device("cpu")
+    s._loss_weight_table = weight_table({})
     s.config = types.SimpleNamespace(
         model=types.SimpleNamespace(model_domain="image", input_type="image"), adapters=None
     )

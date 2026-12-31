@@ -10,11 +10,14 @@ still insert exactly one nonlinearity per layer (byte-identical numerics).
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 import pytest
+import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.physics.solver_layer import MuSpec, solver_layer
 from spectramr.models.generators.unrolled_reconstruction_generator import (
     RegularizationBlock,
     UnrolledReconstructionGenerator,
@@ -257,3 +260,35 @@ def test_varnet_does_not_turn_a_nan_input_into_zeros() -> None:
     with torch.no_grad():
         out = model(x)
     assert torch.isnan(out).any()
+
+
+def test_a_solver_layer_replaces_the_dc_steps() -> None:
+    """One shared layer runs once per cascade; the options of the steps it replaces are refused."""
+    layer = solver_layer("cg_sense", mu=MuSpec(0.05, learnable=True))
+    calls: list[int] = []
+    layer.register_forward_hook(lambda *_: calls.append(1))
+    build = partial(
+        UnrolledReconstructionGenerator,
+        in_channels=2,
+        out_channels=2,
+        num_cascades=3,
+        features=8,
+        num_coils=4,
+    )
+    model = build(data_consistency=layer)
+    added = set(model.state_dict()) - set(build().state_dict())
+    assert added == {"data_consistency.log_mu"}
+    maps = torch.full((1, 4, 16, 16), 0.5, dtype=torch.complex64)
+    mask = torch.ones(1, 1, 16, 16)
+    kspace = torch.randn(1, 4, 16, 16, dtype=torch.complex64)
+    out = model(
+        torch.randn(1, 2, 16, 16), kspace_measured=kspace, mask=mask, sensitivity_maps=maps
+    )
+    out.square().sum().backward()
+    assert len(calls) == 3
+    assert layer.log_mu.grad.abs().item() > 0  # ty: ignore[missing-union-attribute]
+    with pytest.raises(ValueError, match="replaces the steps"):
+        build(data_consistency=layer, learnable_dc=True)
+    with pytest.raises(ValueError, match="no stage can own it"):
+        model.pipeline_stages(2)
+    assert not build().state_dict().keys() ^ (model.state_dict().keys() - added)

@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 from spectramr.core.acquired_lines import acquirable_bins
+from spectramr.core.native_extension import refuse_unknown_parameters
 from spectramr.data.volume_types import channel_stacked_to_complex
 from spectramr.infrastructure.physics.fft_ops import ifft2c
 
@@ -15,6 +16,7 @@ __all__ = [
     "grid_multiple",
     "measured_mask",
     "plane_inputs",
+    "sampled_bins",
     "schema_parameters",
     "solve_in_windows",
     "solver_data",
@@ -24,8 +26,7 @@ __all__ = [
 def schema_parameters(meta: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
     """Names, required ones and choices against the row; the values are checked at the solve."""
     table, name = meta["parameters"], meta["name"]
-    if unknown := sorted(set(params) - set(table)):
-        raise ValueError(f"{name}: unknown parameter(s) {unknown}; it takes {sorted(table)}.")
+    refuse_unknown_parameters(meta, params)
     if missing := sorted(k for k, v in table.items() if v.get("required") and k not in params):
         raise ValueError(f"{name}: parameter(s) {missing} must be set.")
     for key, value in params.items():
@@ -36,24 +37,32 @@ def schema_parameters(meta: Mapping[str, Any], params: Mapping[str, Any]) -> dic
 
 
 def plane_inputs(meta: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, torch.Tensor]:
-    """Shape-only stand-ins for ``solvers.check``: a one-coil fully sampled 256 x 256 plane."""
-    one = torch.ones((1, 1, 256, 256), dtype=torch.complex64)
+    """Shape-only stand-ins for ``solvers.check``: a fully sampled 256 x 256 plane of two
+    coils, the fewest a method that couples them takes."""
+    coils = torch.ones((1, 2, 256, 256), dtype=torch.complex64)
     takes = {*meta["required"], *meta["optional"]}
     mask = torch.ones(256, 256)
     if meta["sampling"] == "partial_fourier":
         mask[:, :64] = 0  # one-sided, as the row demands
         mask = mask.T if params.get("pe_axis") == "h" else mask
-    given = {"mask": mask, "maps": one}
-    return {"kspace": one, **{k: v for k, v in given.items() if k in takes}}
+    given = {"mask": mask, "maps": coils}
+    return {"kspace": coils, **{k: v for k, v in given.items() if k in takes}}
 
 
-def solver_data(x: torch.Tensor, meta: Mapping[str, Any]) -> torch.Tensor:
+def solver_data(
+    x: torch.Tensor, meta: Mapping[str, Any], *, complex_series: bool = False
+) -> torch.Tensor:
     """``x`` as the method's input domain: an image series for an image method, else
-    linear k-space, interleaved or complex, or the coil images it gives."""
+    linear k-space, interleaved or complex, or the coil images it gives. A ``complex_series``
+    holds interleaved images of one combined coil."""
     domain = meta["input_domain"]
-    if domain != "image" and not x.is_complex():
+    if complex_series and domain == "kspace":
+        raise ValueError(f"classical_recon: {meta['name']!r} reads k-space, not complex images.")
+    if (domain != "image" or complex_series) and not x.is_complex():
         x = channel_stacked_to_complex(x.float())
     x = x.to(torch.complex64)
+    if complex_series and domain == "coil_images":
+        x = x.unsqueeze(-3)
     coupled = meta["coupled"]
     # The batch dim, the coupled axes, the coil dim of k-space, the plane.
     ndim = 3 + len(coupled) + (domain != "image")
@@ -62,7 +71,7 @@ def solver_data(x: torch.Tensor, meta: Mapping[str, Any]) -> torch.Tensor:
             f"classical_recon: {meta['name']!r} solves {coupled} together and needs that axis "
             f"as its own dim of a {ndim}-D input; got {tuple(x.shape)}."
         )
-    return ifft2c(x) if domain == "coil_images" else x
+    return ifft2c(x) if domain == "coil_images" and not complex_series else x
 
 
 def measured_mask(data: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -72,6 +81,11 @@ def measured_mask(data: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor,
     # An all-zero item keeps its mask, so its solve ends as no_signal and does not raise.
     keep = bins | ~bins.flatten(1).any(1)[:, None, None]
     return mask * keep.reshape(len(bins), *[1] * (mask.ndim - 3), *bins.shape[-2:]), bins
+
+
+def sampled_bins(kspace: torch.Tensor) -> torch.Tensor:
+    """``[..., H, W]``: 1 where some coil of ``kspace (..., C, H, W)`` holds a value."""
+    return (kspace.abs().sum(-3) > 0).to(torch.float32)
 
 
 def grid_multiple(params: Mapping[str, Any]) -> int:

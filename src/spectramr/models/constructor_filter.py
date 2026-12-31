@@ -1,6 +1,6 @@
 """Keep only the keys a constructor declares, for call sites that build a class unfiltered.
 
-The model factory filters ``model_kwargs`` against the signature; a handful of other
+``construct_generator`` filters ``model_kwargs`` against the signature; a handful of other
 sites (strategies, wrappers that build an inner model, the leaf builders, the probes) call
 ``cls(**kwargs)`` directly. Those pass a bag larger than the class declares, which works
 only while the class swallows it in ``**kwargs``. :func:`declared_constructor_kwargs` is the
@@ -22,13 +22,14 @@ from typing import Any
 
 from spectramr.models.constructor_schema import ConstructorSchema, class_constructor_schema
 
-__all__ = ["declared_constructor_kwargs"]
+__all__ = ["cached_constructor_schema", "declared_constructor_kwargs"]
 
 logger = logging.getLogger(__name__)
 
 
 @functools.cache
-def _schema(cls: type) -> ConstructorSchema:
+def cached_constructor_schema(cls: type) -> ConstructorSchema:
+    """``class_constructor_schema`` for a registered class, read from its source once."""
     return class_constructor_schema(cls)
 
 
@@ -36,7 +37,7 @@ def declared_constructor_kwargs(
     cls: type, kwargs: Mapping[str, Any], *, site: str
 ) -> dict[str, Any]:
     """``kwargs`` restricted to what ``cls.__init__`` names; the drop is logged at ``site``."""
-    schema = _schema(cls)
+    schema = cached_constructor_schema(cls)
     if not schema.owner or schema.uses_var_kwargs:
         return dict(kwargs)
     kept = {k: v for k, v in kwargs.items() if schema.declares(k)}

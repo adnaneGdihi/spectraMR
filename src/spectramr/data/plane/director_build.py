@@ -195,6 +195,7 @@ def _whole_items(request: Any, plan: LoaderPlan) -> Any:
 def _queue(request: Any, plan: LoaderPlan) -> Any:
     """Random patches from a plane ``Queue``, behind a loader that pops it on the calling thread."""
     from spectramr.data import plane
+    from spectramr.data.plane.dataset_views import shape_view
     from spectramr.data.plane.loader_kwargs import plane_loader_kwargs, with_draw_role
     from spectramr.data.plane.sampler_factory import build_patch_sampler
     from spectramr.data.plane.slice_maps import plan_slice_maps
@@ -210,7 +211,9 @@ def _queue(request: Any, plan: LoaderPlan) -> Any:
     # Without per-record shapes the filter can load subjects through their transform, whose
     # random stages draw only inside a scope; the patch fit reads shapes, never these draws.
     with plane.draw_scope("queue.patch_fit", role="train"):
-        dataset = guards.filter_patch_compatible_subjects(dataset, fit, plane.SubjectsDataset)
+        dataset = guards.filter_patch_compatible_subjects(
+            dataset, fit, plane.SubjectsDataset, shape_view(dataset)
+        )
     index = getattr(dataset, "index", None)
     if isinstance(index, list) and len(index) != len(dataset):
         # ``narrow_to_patch_fit`` already dropped what the records show; a drop here has no source.

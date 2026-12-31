@@ -28,20 +28,25 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
 from spectramr.core.metrics.b0_field_rmse import B0FieldRMSE
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.physics.b0_mapping import estimate_b0_tikhonov
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
 )
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
+
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term, ValueTerm
 
 
-class MultiEchoB0FitStrategy(BaseTrainingStrategy):
+class MultiEchoB0FitStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Physics-in-the-loop multi-echo B0 field fit (the real B0 estimator)."""
 
     inference_requires: ClassVar[str | None] = (
@@ -137,51 +142,58 @@ class MultiEchoB0FitStrategy(BaseTrainingStrategy):
             return target_batch
         return None
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch
-        batch = kwargs.get("batch")
-        refined = self.generator_model(input_batch)
-        echoes = self._as_complex_echoes(refined)
-        b0_pred = self._fit_b0(echoes)  # [B, 1, H, W] Hz, grad-carrying
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """The weighted field MSE and, when weighted, the echo consistency."""
+        field = Term(
+            "loss_b0_field_mse",
+            lambda ctx: self._field_mse(ctx.graded.pred, ctx.target),
+            self._lambda_field,
+        )
+        if self._lambda_echo <= 0.0:
+            return (field,)
+        return (field, ValueTerm("loss_echo", self._echo_term, self._lambda_echo))
 
-        b0_ref = self._resolve_reference(batch, target_batch)
-        if b0_ref is None:
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        echoes = self._as_complex_echoes(self.generator_model(prepared.model_input))
+        return Prediction(self._fit_b0(echoes), intermediates=[echoes])  # [B, 1, H, W] Hz
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        reference = self._resolve_reference(step.batch, step.target_batch)
+        if reference is None:
             raise ValueError(
                 "MultiEchoB0FitStrategy requires a reference B0 field (Hz) as "
                 "batch['b0_map'] (or a real target_batch); none was provided, so "
                 "the field fit has nothing to be graded against."
             )
-        out = self._objective(echoes, b0_pred, b0_ref, batch)
-        return out
+        return LossInputs(pred=prediction.output, target=reference)
+
+    def _echo_term(self, ctx: StepContext) -> torch.Tensor:
+        return self._echo_l1(ctx.prediction.intermediates[0], ctx.step.batch)
+
+    @staticmethod
+    def _field_mse(b0_pred: torch.Tensor, b0_ref: torch.Tensor) -> torch.Tensor:
+        return shared_loss("l2")(b0_pred, b0_ref.float())
+
+    def _echo_l1(self, echoes: torch.Tensor, batch: Any) -> torch.Tensor:
+        target = read_batch_field(batch, "target_echoes")
+        if not isinstance(target, torch.Tensor):
+            raise ValueError(
+                "MultiEchoB0FitStrategy: lambda_echo>0 requires "
+                "batch['target_echoes'] (clean complex echoes) for the "
+                "echo-consistency term."
+            )
+        return shared_loss("l1")(echoes, self._as_complex_echoes(target))
 
     def _objective(
         self, echoes: torch.Tensor, b0_pred: torch.Tensor, b0_ref: torch.Tensor, batch: Any
-    ) -> dict[str, torch.Tensor]:
-        """The weighted field + echo objective: one owner for the training step and ``val_loss``."""
-        field_loss = F.mse_loss(b0_pred, b0_ref.float())
-        total = self._lambda_field * field_loss
-        out: dict[str, torch.Tensor] = {"loss_b0_field_mse": field_loss.detach()}
-
+    ) -> torch.Tensor:
+        """``val_loss``: the training terms' weighted sum."""
+        total = self._lambda_field * self._field_mse(b0_pred, b0_ref)
         if self._lambda_echo > 0.0:
-            tgt = read_batch_field(batch, "target_echoes")
-            if not isinstance(tgt, torch.Tensor):
-                raise ValueError(
-                    "MultiEchoB0FitStrategy: lambda_echo>0 requires "
-                    "batch['target_echoes'] (clean complex echoes) for the "
-                    "echo-consistency term."
-                )
-            echo_loss = (echoes - self._as_complex_echoes(tgt)).abs().mean()
-            total = total + self._lambda_echo * echo_loss
-            out["loss_echo"] = (self._lambda_echo * echo_loss).detach()
-
-        out["g_total_loss"] = total
-        return out
+            total = total + self._lambda_echo * self._echo_l1(echoes, batch)
+        return total
 
     @torch.no_grad()
     def validation_step(
@@ -199,5 +211,5 @@ class MultiEchoB0FitStrategy(BaseTrainingStrategy):
             # metric measures exactly the claimed physical quantity.
             rmse = float(self._b0_metric(b0_pred, b0_ref.float()))
             metrics["val_b0_field_rmse"] = rmse
-            metrics["val_loss"] = float(self._objective(echoes, b0_pred, b0_ref, batch)["g_total_loss"])
+            metrics["val_loss"] = float(self._objective(echoes, b0_pred, b0_ref, batch))
         return metrics

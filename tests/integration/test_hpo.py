@@ -47,7 +47,7 @@ class TestGridSearchHPO:
                 "seed": 42,
             },
             "logging": {
-                "experiment_name": "hpo_grid_search",
+                "identity": {"experiment": "hpo_grid_search"},
             },
             "model": {
                 "model_type": "standard_unet",
@@ -57,14 +57,12 @@ class TestGridSearchHPO:
             },
             "data": {
                 "dataset_type": "synthetic",
-                "batch_size": 2,
-                "num_workers": 0,
+                "loader": {"batch_size": 2, "num_workers": 0},
                 "sampling": {"patch_size": [64, 64, 1]},
             },
             "optimization": {
-                "learning_rate": 1e-4,  # Will be varied
-                "use_amp": False,
-                "optimizer_type": "adam",
+                "optimizer": {"learning_rate": 1e-4, "type": "adam"},  # rate will be varied
+                "precision": {"enabled": False},
             },
             "training": {
                 "training_mode": "reconstruction",
@@ -254,7 +252,7 @@ class TestRandomSearchHPO:
                 "output_dir": str(tmp_path / "checkpoints"),
             },
             "logging": {
-                "experiment_name": "hpo_random_search",
+                "identity": {"experiment": "hpo_random_search"},
             },
             "model": {
                 "model_type": "standard_unet",
@@ -263,10 +261,10 @@ class TestRandomSearchHPO:
             },
             "data": {
                 "dataset_type": "synthetic",
-                "num_workers": 0,
+                "loader": {"num_workers": 0},
             },
             "optimization": {
-                "optimizer_type": "adam",
+                "optimizer": {"type": "adam"},
             },
             "training": {
                 "training_mode": "reconstruction",

@@ -22,6 +22,7 @@ from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.perfusion_kinetic_strategy import (
     PerfusionKineticMappingStrategy,
 )
+from tests.utils.weight_table_stub import weight_table
 
 _T = 24
 _SIZE = 6
@@ -74,12 +75,12 @@ def _strategy(**overrides: object) -> PerfusionKineticMappingStrategy:
         "perfusion_physiological_box": "_lambda_box",
         "perfusion_map_smoothness": "_lambda_smooth",
     }
-    strat._live_loss_weight = lambda name: weights[names[name]]
     for key, value in overrides.items():
         if key in weights:
             weights[key] = value
         else:
             setattr(strat, key, value)
+    strat._loss_weight_table = weight_table({n: weights[k] for n, k in names.items()})
     return strat
 
 
@@ -417,6 +418,7 @@ def test_builder_losses_are_not_folded_without_a_map_target() -> None:
         kspace_losses=[],
         complex_losses=[],
     )
+    strat._loss_weight_table = weight_table({"tofts_residual": 1.0, "aif_consistency": 0.0, "perfusion_physiological_box": 0.0, "perfusion_map_smoothness": 0.0, "hfen": 0.2})
     out = strat._compute_losses_impl(input_batch=_batch())
     assert "loss_builder_aux" not in out
 
@@ -433,6 +435,7 @@ def test_builder_losses_folded_when_a_map_target_exists() -> None:
         kspace_losses=[],
         complex_losses=[],
     )
+    strat._loss_weight_table = weight_table({"tofts_residual": 1.0, "aif_consistency": 0.0, "perfusion_physiological_box": 0.0, "perfusion_map_smoothness": 0.0, "l1": 1.0, "hfen": 0.2})
     out = strat._compute_losses_impl(
         input_batch=_batch(kinetic_maps=torch.rand(2, 3, _SIZE, _SIZE))
     )
@@ -493,7 +496,6 @@ def test_supervised_fold_grades_activated_maps_not_logits() -> None:
     """
     from spectramr.models.losses.charbonnier_loss import CharbonnierLoss
 
-    seen: dict[str, torch.Tensor] = {}
     strat = _strategy(_parameter_activation="softplus")
     strat.env.generator.body[-1].bias.data.fill_(-5.0)
     strat.env.losses = {"hfen": CharbonnierLoss()}
@@ -502,18 +504,12 @@ def test_supervised_fold_grades_activated_maps_not_logits() -> None:
         kspace_losses=[],
         complex_losses=[],
     )
-    original = strat._apply_builder_image_losses
-
-    def _record(pred, target, components):
-        seen["pred"] = pred
-        return original(pred, target, components)
-
-    strat._apply_builder_image_losses = _record
+    strat._loss_weight_table = weight_table({"tofts_residual": 1.0, "aif_consistency": 0.0, "perfusion_physiological_box": 0.0, "perfusion_map_smoothness": 0.0, "hfen": 0.2})
     strat._compute_losses_impl(
         input_batch=_batch(kinetic_maps=torch.rand(2, 3, _SIZE, _SIZE))
     )
     assert torch.all(
-        seen["pred"] > 0
+        strat._last_prediction > 0
     ), "the fold received pre-activation logits, not physical parameter maps"
 
 

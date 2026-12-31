@@ -9,7 +9,6 @@ These models alternate between data consistency (DC) steps and learned
 regularization (CNN updates) in an unrolled optimization framework.
 """
 
-from typing import Any
 
 import torch
 from torch import nn
@@ -19,11 +18,13 @@ from spectramr.infrastructure.physics.forward_operator import (
     MultiCoilDataConsistency,
     MultiCoilForwardOperator,
 )
-from spectramr.models.blocks.pipeline_stages import (
-    CascadeStage,
-    Payload,
-    build_cascade_stages,
-    cascade_at,
+from spectramr.models.blocks.pipeline_stages import CascadeStage, build_cascade_stages
+from spectramr.models.generators.unrolled_cascade import (
+    UnrolledStage,
+    cascade,
+    check_coils,
+    enter,
+    joint_channels,
 )
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
@@ -111,8 +112,12 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
     blocks in an unrolled optimization framework.
     """
 
+    #: FSDP units under ``auto_wrap_policy: declared_blocks``.
+    shard_blocks = ("regularization_blocks",)
+
     #: The input is one coil-combined image; the coils enter only through the DC steps.
     takes_sense_combined_input = True
+    solver_data_consistency_slot = True
 
     def __init__(
         self,
@@ -129,6 +134,8 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
         residual: bool = False,
         learnable_dc: bool = False,
         dc_mode: str = "soft",
+        data_consistency: nn.Module | None = None,
+        joint_images: int | None = None,
     ):
         """
         Args:
@@ -140,8 +147,16 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
             learnable_dc: train one soft-DC step per unroll, initialised at ``lambda_dc``.
             dc_mode: ``"soft"`` (gradient step) or ``"hard"`` (k-space replacement), set
                 from ``physics.data_consistency.method`` when that block is enabled.
+            data_consistency: a solver layer shared by every unroll, in place of the steps of
+                ``dc_mode``, which is then refused, as are ``lambda_dc`` and ``learnable_dc``.
+            joint_images: images of a series, adjacent rows of the batch, that each regulariser
+                refines together; data consistency stays per image. ``None``: every row alone.
         """
         super().__init__()
+        if data_consistency is not None and (learnable_dc or lambda_dc != 1.0 or dc_mode != "soft"):
+            raise ValueError(
+                "data_consistency replaces the steps that lambda_dc, learnable_dc and dc_mode set."
+            )
         if dc_mode not in ("soft", "hard"):
             raise ValueError(f"unrolled_reconstruction runs 'soft' or 'hard' DC, got {dc_mode!r}")
 
@@ -151,6 +166,7 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
         self.num_unrolls = num_cascades
         self.num_coils = int(num_coils)
         self.residual = bool(residual)
+        self.joint_images = joint_images
         if output_activation not in _OUTPUT_ACTIVATIONS:
             raise ValueError(f"Unknown output_activation {output_activation!r}")
 
@@ -170,15 +186,16 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
                 MultiCoilDataConsistency(
                     self.forward_operator, mode=dc_mode, lambda_dc=lambda_dc, learnable=learnable_dc
                 )
-                for _ in range(num_cascades)
+                for _ in range(num_cascades if data_consistency is None else 0)
             ],
         )
+        self.data_consistency = data_consistency
 
         self.regularization_blocks = nn.ModuleList(
             [
                 RegularizationBlock(
-                    in_channels=out_channels,
-                    out_channels=out_channels,
+                    in_channels=joint_channels(out_channels, joint_images),
+                    out_channels=joint_channels(out_channels, joint_images),
                     features=features,
                     kernel_size=kernel_size,
                     activation=activation,
@@ -211,8 +228,8 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
 
         Returns:
             Reconstructed high-resolution image [B, C, H, W]"""
-        payload = _enter(self, x, kspace_measured, mask, sensitivity_maps)
-        payload = _cascade(self, range(self.num_unrolls), payload)
+        payload = enter(self, x, kspace_measured, mask, sensitivity_maps)
+        payload = cascade(self, range(self.num_unrolls), payload)
         return self.output_activation(payload[0])
 
     def pipeline_stages(self, n: int) -> list[CascadeStage]:
@@ -223,13 +240,16 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
         DC layer reaches it as ``dc_layer.A`` and sets its mask and maps per call.
         """
 
+        if self.data_consistency is not None:
+            raise ValueError("the cascades share one data_consistency layer; no stage can own it.")
+
         def paths(cascades: range, first: bool, last: bool) -> list[str]:
             owned = [f"{g}.{i}" for i in cascades for g in ("regularization_blocks", "dc_layers")]
             return owned + ["initial_recon"] * first + ["output_activation"] * last
 
         return build_cascade_stages(
-            self, n, self.num_unrolls, _UnrolledStage, paths,
-            num_coils=self.num_coils, residual=self.residual,
+            self, n, self.num_unrolls, UnrolledStage, paths,
+            num_coils=self.num_coils, residual=self.residual, joint_images=self.joint_images,
         )
 
     def generate(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -246,7 +266,7 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
         )
 
     def _check_coils(self, kspace: torch.Tensor, maps: torch.Tensor | None) -> None:
-        _check_coils(self.num_coils, kspace, maps)
+        check_coils(self.num_coils, kspace, maps)
 
     @property
     def name(self) -> str:
@@ -259,78 +279,6 @@ class UnrolledReconstructionGenerator(nn.Module, IGenerator):
     def get_parameter_count(self) -> int:
         """Get total number of parameters."""
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
-
-
-def _check_coils(num_coils: int, kspace: torch.Tensor, maps: torch.Tensor | None) -> None:
-    """Refuse k-space whose coil count ``num_coils`` does not name (shape-only, no sync).
-
-    Without maps the operator is ``A = M F`` on one coil and has no combine.
-    """
-    coils = kspace.shape[1] if torch.is_complex(kspace) else kspace.shape[1] // 2
-    if coils != num_coils or (maps is not None and maps.shape[-3] != coils):
-        raise ValueError(
-            f"unrolled_reconstruction declares num_coils={num_coils}, but data "
-            f"consistency received {coils}-coil k-space and maps "
-            f"{None if maps is None else tuple(maps.shape)}."
-        )
-    if coils > 1 and maps is None:
-        raise ValueError(f"{coils}-coil data consistency needs sensitivity_maps to combine.")
-
-
-def _enter(
-    owner: nn.Module,
-    x: torch.Tensor,
-    kspace_measured: torch.Tensor | None,
-    mask: torch.Tensor | None,
-    sensitivity_maps: torch.Tensor | None,
-) -> Payload:
-    """The initial reconstruction. Payload: ``(estimate, kspace, mask, maps)``."""
-    # A half-supplied pair would silently skip every DC step.
-    if (kspace_measured is None) != (mask is None):
-        raise ValueError(
-            "data consistency needs both kspace_measured and mask; got only "
-            f"{'kspace_measured' if mask is None else 'mask'}."
-        )
-    return (owner.initial_recon(x), kspace_measured, mask, sensitivity_maps)
-
-
-def _cascade(owner: nn.Module, cascades: range, payload: Payload) -> Payload:
-    """Learned regularisation, then soft data consistency when k-space is present."""
-    x, kspace_measured, mask, sensitivity_maps = payload
-    for i in cascades:
-        update = cascade_at(owner.regularization_blocks, i)(x)
-        x = x + update if owner.residual else update
-        if kspace_measured is not None and mask is not None:
-            dc_layer = cascade_at(owner.dc_layers, i)
-            _check_coils(owner.num_coils, kspace_measured, sensitivity_maps)
-            dc_layer.A.set_coil_sensitivities(sensitivity_maps)
-            dc_layer.A.set_mask(mask)
-            x = dc_layer(x, kspace_measured)
-    return (x, *payload[1:])
-
-
-class _UnrolledStage(CascadeStage):
-    """Payload: ``(estimate, kspace_measured, mask, sensitivity_maps)``."""
-
-    def __init__(self, cascades: range, *, num_coils: int, residual: bool, **kwargs: Any):
-        super().__init__(cascades, **kwargs)
-        self.num_coils = num_coils
-        self.residual = residual
-
-    def _enter(
-        self,
-        x: torch.Tensor,
-        kspace_measured: torch.Tensor | None = None,
-        mask: torch.Tensor | None = None,
-        sensitivity_maps: torch.Tensor | None = None,
-    ) -> Payload:
-        return _enter(self, x, kspace_measured, mask, sensitivity_maps)
-
-    def _cascade(self, payload: Payload) -> Payload:
-        return _cascade(self, self.cascades, payload)
-
-    def _exit(self, payload: Payload) -> torch.Tensor:
-        return self.output_activation(payload[0])
 
 
 @register_model(name="varnet", training_mode="reconstruction", spatial_dims=(2,))
@@ -401,7 +349,10 @@ class VariationalNetworkGenerator(nn.Module, IGenerator):
         # Variational stages (learned gradient steps)
         # Upgraded to ComplexAware block to handle k-space/image phase robustly.
         self.variational_stages = nn.ModuleList(
-            [ComplexAwareBlock(out_channels, out_channels, features=16) for _ in range(num_stages)],
+            [
+                ComplexAwareBlock(out_channels, out_channels, features=max(1, features // 2))
+                for _ in range(num_stages)
+            ],
         )
 
         # Unified Physics Operator
@@ -443,45 +394,21 @@ class VariationalNetworkGenerator(nn.Module, IGenerator):
                 f"{'kspace_measured' if mask is None else 'mask'}."
             )
 
-        # Normalize input: k-space can have very large values
-        # Use robust normalization: RMS (root mean square) based approach
-        # This avoids quantile() size limitations on large tensors
-        rms = torch.sqrt(torch.mean(x**2)) + 1e-8
-        # Scale by RMS then apply conservative factor
-        lr_input_normalized = x / (rms * 100.0)  # Very conservative scaling
+        # The estimate and the measurement share one scale per sample: the DC step compares them.
+        dims = tuple(range(1, x.dim()))
+        scale = x.square().mean(dim=dims, keepdim=True).sqrt() + 1e-8
+        x = self.initial_recon(x / scale)
+        if kspace_measured is not None:
+            kspace_measured = kspace_measured / scale
+            self.forward_operator.set_coil_sensitivities(sensitivity_maps)
+            self.forward_operator.set_mask(mask)  # ty: ignore[invalid-argument-type]
 
-        # Ensure normalized input is in safe range
-        lr_input_normalized = torch.clamp(lr_input_normalized, min=-1.0, max=1.0)
-
-        # Initial reconstruction with properly normalized input
-        x = self.initial_recon(lr_input_normalized)
-
-        # Ensure initial output is safe
-        x = torch.clamp(x, min=-10.0, max=10.0)
-
-        # Variational stages with adaptive step size
-        for stage_idx, stage in enumerate(self.variational_stages):
-            # Learned gradient step
-            gradient = stage(x)
-
-            # Clamp gradient to reasonable range
-            gradient = torch.clamp(gradient, min=-5.0, max=5.0)
-
-            # Very conservative step size for stability
-            adaptive_step = self.step_size * 0.01 * (1.0 / (stage_idx + 1))
-            x = x - adaptive_step * gradient
-
-            # Clamp to prevent numerical explosion
-            x = torch.clamp(x, min=-10.0, max=10.0)
-
-            # Data consistency (if available)
-            # Data consistency (if available)
-            if kspace_measured is not None and mask is not None:
-                self.forward_operator.set_coil_sensitivities(sensitivity_maps)
-                self.forward_operator.set_mask(mask)
+        for stage in self.variational_stages:
+            x = x - self.step_size * stage(x)
+            if kspace_measured is not None:
                 x = self.dc_operator(x, kspace_measured)
 
-        return self.output_activation(x)
+        return self.output_activation(x * scale)
 
     def generate(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
         """Generate method for IGenerator interface."""
@@ -507,85 +434,3 @@ class VariationalNetworkGenerator(nn.Module, IGenerator):
     def get_parameter_count(self) -> int:
         """Get total number of parameters."""
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
-
-
-def create_unrolled_reconstruction_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    img_size: tuple[int, int] = (256, 256),
-    num_unrolls: int = 5,
-    features: int = 64,
-    kernel_size: int = 3,
-    lambda_dc: float = 1.0,
-    num_coils: int = 1,
-    activation: str = "relu",
-    output_activation: str = "tanh",
-    **kwargs,
-) -> UnrolledReconstructionGenerator:
-    """Factory function for unrolled reconstruction generator.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output channels
-        img_size: Image size
-        num_unrolls: Number of unrolled iterations
-        features: Number of features in regularization block
-        kernel_size: Kernel size for convolution
-        lambda_dc: Data consistency weight
-        num_coils: Number of coils
-        activation: Activation function
-        **kwargs: Additional arguments (ignored)
-
-    Returns:
-        UnrolledReconstructionGenerator instance
-
-    """
-    return UnrolledReconstructionGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        image_size=img_size,
-        num_cascades=num_unrolls,
-        features=features,
-        kernel_size=kernel_size,
-        lambda_dc=lambda_dc,
-        num_coils=num_coils,
-        activation=activation,
-        output_activation=output_activation,
-    )
-
-
-def create_variational_network_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    img_size: tuple[int, int] = (256, 256),
-    num_stages: int = 5,
-    features: int = 64,
-    step_size: float = 0.1,
-    num_coils: int = 1,
-    **kwargs,
-) -> VariationalNetworkGenerator:
-    """Factory function for variational network generator.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output channels
-        img_size: Image size
-        num_stages: Number of variational stages
-        features: Number of features
-        step_size: Step size for gradient update
-        num_coils: Number of coils
-        **kwargs: Additional arguments (ignored)
-
-    Returns:
-        VariationalNetworkGenerator instance
-
-    """
-    return VariationalNetworkGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        image_size=img_size,
-        num_stages=num_stages,
-        features=features,
-        step_size=step_size,
-        num_coils=num_coils,
-    )

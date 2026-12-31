@@ -31,9 +31,9 @@
      return 404. It is the shape that looks filled and is dead. -->
 
 spectraMR is a research framework for MRI reconstruction, super-resolution,
-quantitative mapping, and generative modelling. It registers 165 training
-strategies (selectable through 186 `training_mode` spellings), 620 model
-architectures, 229 losses, and a single-source-of-truth MRI physics layer
+quantitative mapping, and generative modelling. It registers 169 training
+strategies (selectable through 190 `training_mode` spellings), 630 model
+architectures, 285 losses, and a single-source-of-truth MRI physics layer
 (centered FFT, Cartesian / VD / radial / NUFFT sampling masks, ESPIRiT and
 SIREN-PINN coil maps, hard / soft data consistency, Bloch / motion / B0 / B1⁻
 simulation).

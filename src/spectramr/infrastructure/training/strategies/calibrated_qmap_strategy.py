@@ -18,11 +18,12 @@ from spectramr.core.quantile import robust_quantile
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.distributed.owned_modules import OWNED_CALL, OWNED_PARAM_GROUP
 from spectramr.infrastructure.physics.tse_forward import tse_signal
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.calibrated_qmap_steps import (
     _SIGNAL_FLOOR,
     CONTRASTS,
-    calibrated_qmap_losses,
+    RenderLoss,
     configure_calibrated_qmap,
 )
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
@@ -30,6 +31,7 @@ from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
 )
 from spectramr.infrastructure.training.strategies.qmap_availability import (
     CONTRAST_KEYS,
+    draw_availability,
     read_series_protocol,
     unroll_protocol,
 )
@@ -43,8 +45,12 @@ from spectramr.infrastructure.training.strategies.qmap_scores import (
 )
 from spectramr.models.capabilities import StrategyCapabilities
 
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin, ObjectiveComputer
+from .engine.protocols import DeclaredLossComputer
 
-class CalibratedQMapStrategy(BaseTrainingStrategy):
+
+class CalibratedQMapStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     # parallel_compat: The global gain is a bare group on opt_g, and every training step renders
     # through generator.render_triplet / predict_parameters, outside the wrapped forward.
 
@@ -165,8 +171,39 @@ class CalibratedQMapStrategy(BaseTrainingStrategy):
         """
         return [y[:, k : k + 1] > _SIGNAL_FLOOR for k in range(len(CONTRASTS))]
 
-    def _compute_losses_impl(self, input_batch, target_batch, epoch, **kwargs) -> dict:
-        return calibrated_qmap_losses(self, input_batch, target_batch, epoch, **kwargs)
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        x, y = self._rows(step.input_batch), self._rows(step.target_batch)
+        # Hidden series are still supervised: the loss covers all three.
+        available = draw_availability(x.shape[0], self._dropout, x.device)
+        context = {"target": y, "available": available, "batch": step.batch}
+        return PreparedInputs(x, batch_context=context)
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        context = prepared.batch_context
+        _, renders = self._render(prepared.model_input, context["batch"], context["available"])
+        return Prediction(renders[0], intermediates=list(renders))
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        x, y = prepared.model_input, prepared.batch_context["target"]
+        noise_power = read_batch_field(prepared.batch_context["batch"], "noise_power")
+        # On a repetition split the target is one noisy repetition: masks come from the
+        # input and the loss is in the power domain, which is unbiased for A^2 (#2976).
+        masks = self._signal_masks(x if noise_power is not None else y)
+        if self._gains is not None and not self._gain_initialised:
+            self._initialise_gain(prediction.intermediates[0], y[:, :1], masks[0])
+        kwargs = {"renders": prediction.intermediates, "x": x}
+        kwargs |= {"noise_power": noise_power, "masks": masks}
+        return LossInputs(pred=prediction.output, target=y, kwargs=kwargs)
+
+    def _step_computer(
+        self, terms: tuple[LossTerm, ...]
+    ) -> tuple[DeclaredLossComputer, dict[str, Any]]:
+        return ObjectiveComputer(self, RenderLoss(self).compute), {}
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return ()
 
     def load_strategy_state_dict(
         self, state: dict[str, Any] | None, *, load_optimizer: bool = True

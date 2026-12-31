@@ -7,6 +7,7 @@ import types
 import torch
 
 from spectramr.infrastructure.training.strategies.loupe_strategy import LOUPEStrategy
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 from tests.utils.select_spy import observe_select
 
 
@@ -43,7 +44,7 @@ def test_the_density_penalty_is_the_squared_gap_to_the_target_rate(monkeypatch) 
     s._steps_seen, s._owned_modules, s._owned_wrappers = 0, {}, {}
     s.call_owned = lambda name: s._mask_logits
     monkeypatch.setattr(
-        ReconstructionTrainingStrategy, "_compute_losses_impl", lambda self, **kw: {}
+        ReconstructionTrainingStrategy, "_compute_losses_impl", shared_step_stub(lambda self, **kw: {})
     )
     x = torch.rand(1, 2, 16, 16)
     got = s._compute_losses_impl(input_batch=x, target_batch=x)["loss_density_penalty"]

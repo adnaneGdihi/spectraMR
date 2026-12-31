@@ -13,6 +13,9 @@ class B0Estimator(nn.Module):
     Output: Displacement Field (Flow) and Corrected 64mT Image
     """
 
+    #: ``forward`` takes the paired scan as ``target`` through its open keywords.
+    reads_target = True
+
     def __init__(self, input_shape=(160, 160), input_channels=2):
         super().__init__()
 

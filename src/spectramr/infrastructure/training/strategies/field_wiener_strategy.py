@@ -13,10 +13,12 @@ from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.core.module_utils import unwrap_model
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 
+from .engine import PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
 from .reconstruction import ReconstructionTrainingStrategy
 
 
@@ -50,33 +52,7 @@ def target_field_kwargs(model: Any, batch_field_target: Any, x: torch.Tensor) ->
     return {"field_strength_target": b_t}
 
 
-def compute_field_wiener_loss(
-    model: Any,
-    batch: dict[str, Any],
-    *,
-    lambda_l1: float = 1.0,
-    source_field: float | None = None,
-) -> dict[str, torch.Tensor]:
-    """L1 restoration via the field-conditioned spectral Wiener restorer."""
-    x = batch["input"]
-    y = batch["target"]
-    b_s = field_strength_for(x, batch.get("field_strength"), source_field)
-    pred = model(
-        x,
-        field_strength=b_s,
-        **target_field_kwargs(unwrap_model(model), batch.get("field_strength_target"), x),
-    )
-    loss_l1 = F.l1_loss(pred, y)
-    return {
-        "loss_total": lambda_l1 * loss_l1,
-        "loss_l1": loss_l1,
-        # Grad-carrying pair for the loss-SSOT seam (popped in _compute_losses_impl).
-        "prediction": pred,
-        "target_image": y,
-    }
-
-
-class FieldWienerStrategy(ReconstructionTrainingStrategy):
+class FieldWienerStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train the field-dependent spectral Wiener restorer (B-2.7)."""
 
     reads_raw_batch_target = True
@@ -85,14 +61,14 @@ class FieldWienerStrategy(ReconstructionTrainingStrategy):
         ReconstructionTrainingStrategy.capabilities, paradigm="field_wiener", workflows=None
     )
 
-    #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
+    #: The step engine folds the other declared image entries.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
     def _setup_strategy_specific_components(self) -> None:
         self._verify_strategy_config()
         cfg = getattr(self.config.training, "field_wiener", None)
-        self._fw_lambda_l1 = self._declared_inline_l1_weight()
+        lambda_l1 = self._declared_inline_l1_weight()
         self._fw_source_field = (
             float(cfg.source_field) if cfg is not None and cfg.source_field is not None else None
         )
@@ -100,41 +76,24 @@ class FieldWienerStrategy(ReconstructionTrainingStrategy):
             self._log_config_features(self.logging_service)
             gen = getattr(self.env, "generator", None)
             self.logging_service.log_info(
-                f"[B-2.7] field-dependent spectral Wiener: lambda_l1={self._fw_lambda_l1}, "
+                f"[B-2.7] field-dependent spectral Wiener: lambda_l1={lambda_l1}, "
                 f"use_field_noise={getattr(gen, 'use_field_noise', '?')} "
                 "(lower field -> higher noise PSD -> narrower recoverable band)"
             )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "FieldWienerStrategy requires a mapping batch (dict/TrainingBatch); "
-                f"got {type(batch)!r}."
-            )
-        out = compute_field_wiener_loss(
-            self.env.generator,
-            batch,
-            lambda_l1=self._live_loss_weight("l1"),
-            source_field=getattr(self, "_fw_source_field", None),
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
+        x = batch["input"]
+        b_s = field_strength_for(
+            x, batch.get("field_strength"), self._fw_source_field
         )
-        # Loss-SSOT seam: fold declarative image losses (hfen/ms_ssim/sobel_edge) onto
-        # the inline objective; the inline l1 is skipped by the seam (no double-count).
-        pred = out.pop("prediction", None)
-        target_image = out.pop("target_image", None)
-        if pred is not None and target_image is not None:
-            aux = self._apply_builder_image_losses(pred, target_image, out)
-            if aux is not None:
-                out["loss_total"] = out["loss_total"] + aux
-            self._last_prediction = pred
-            self._last_target = target_image
-        return out
+        inner = unwrap_model(self.env.generator)
+        b_t = target_field_kwargs(inner, batch.get("field_strength_target"), x)
+        return PreparedInputs(
+            model_input=x,
+            forward_kwargs={"field_strength": b_s, **b_t},
+            batch_context={"target": batch["target"]},
+        )
 
     def validation_step(
         self,

@@ -26,6 +26,7 @@ from spectramr.infrastructure.reporting.metadata import (
     RunMetadata,
     stamp_figure,
 )
+from spectramr.infrastructure.reporting.palette import BAD, GOOD, MUTED
 from spectramr.infrastructure.reporting.style import save_plot, use_default_style
 
 logger = logging.getLogger(__name__)
@@ -66,7 +67,7 @@ def render_ksd_certificate(
     ax.axis("off")
 
     passed = bool(getattr(result, "passed", False))
-    badge_color = "#1f8b3a" if passed else "#b22222"
+    badge_color = GOOD if passed else BAD
     badge_text = "PASS" if passed else "FAIL"
 
     # Title bar and outcome badge.
@@ -99,7 +100,7 @@ def render_ksd_certificate(
         f"Generated: {timestamp}",
         transform=ax.transAxes,
         fontsize=8,
-        color="#555555",
+        color=MUTED,
         va="top",
     )
 
@@ -178,7 +179,7 @@ def render_ksd_certificate(
         ),
         transform=ax.transAxes,
         fontsize=7,
-        color="#555555",
+        color=MUTED,
         ha="center",
         va="bottom",
         wrap=True,

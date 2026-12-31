@@ -25,6 +25,7 @@ from scipy.optimize import differential_evolution, minimize
 
 from spectramr.core import native_extension
 from spectramr.infrastructure.physics.degrade_seam import degrade_chain
+from spectramr.infrastructure.physics.mixed_chain import MixedChain, Step
 from spectramr.infrastructure.physics.quality_descriptors import measure_attributes
 
 _chain = native_extension.extension_submodule("chain fitting", "degradation_chain")
@@ -47,8 +48,12 @@ def _native_dtype(x: torch.Tensor) -> torch.Tensor:
     return x.detach().to(dtype=torch.complex64 if x.is_complex() else torch.float32).contiguous()
 
 
-def apply_chain(chain: DegradationChain, x: torch.Tensor, *, seed: int) -> torch.Tensor:
+def apply_chain(
+    chain: DegradationChain | MixedChain, x: torch.Tensor, *, seed: int
+) -> torch.Tensor:
     """``chain`` on ``x`` (``(B, C, H, W)``, on ``x``'s device) through the degradation seam."""
+    if isinstance(chain, MixedChain):
+        return chain.apply(_native_dtype(x), seed=seed)
     return degrade_chain(chain, _native_dtype(x), seed)
 
 
@@ -65,7 +70,7 @@ class DegenerateFitError(RuntimeError):
 class FitResult:
     """A fitted chain plus everything needed to audit the fit."""
 
-    chain: DegradationChain
+    chain: DegradationChain | MixedChain
     achieved: Mapping[str, float]
     target: Mapping[str, float]
     weights: Mapping[str, float]
@@ -101,7 +106,7 @@ def _default_weights(target: Mapping[str, float], keys: Sequence[str]) -> dict[s
 def fit_chain(
     x_hq: torch.Tensor,
     *,
-    axes: Sequence[str],
+    axes: Sequence[str | Step],
     target: Mapping[str, float],
     attributes: Sequence[str],
     weights: Mapping[str, float] | None = None,
@@ -118,7 +123,8 @@ def fit_chain(
 
     Args:
         x_hq: clean volume, ``[S, H, W]`` or ``[H, W]``.
-        axes: DEGRADATION_REGISTRY axes composing the chain, in application order.
+        axes: DEGRADATION_REGISTRY axes composing the chain, in application order; a
+            learned step among them stays frozen and only the axes are searched.
         target: attribute name -> desired value.
         attributes: the matched attributes (keys of ``target``).
         weights: per-attribute residual weights; defaults to reciprocal-square target.
@@ -145,24 +151,35 @@ def fit_chain(
             "a target, or the residual silently ignores it."
         )
 
+    physics = [a for a in axes if isinstance(a, str)]
     if theta0 is not None:
-        if len(theta0) != len(axes):
-            raise ValueError(f"theta0 length {len(theta0)} does not match the {len(axes)} axes")
+        if len(theta0) != len(physics):
+            raise ValueError(f"theta0 length {len(theta0)} does not match the {len(physics)} axes")
         if not all(0.0 <= float(t) <= 1.0 for t in theta0):
             raise ValueError(f"theta0 entries must lie in [0, 1]; got {list(theta0)}")
 
     w = dict(weights) if weights is not None else _default_weights(target, keys)
 
-    base = DegradationChain([ChainLink(a, 0.5) for a in axes], requirements)
     vol = x_hq if x_hq.dim() == 3 else x_hq.unsqueeze(0)
     batched = _native_dtype(vol.unsqueeze(1))
+    if len(physics) == len(axes):
+        base = DegradationChain([ChainLink(a, 0.5) for a in physics], requirements)
+    else:
+        base = MixedChain(axes, requirements=requirements)
+        base.warm(batched, seed=seed)
+    axes = physics
+
+    def _run(chain: DegradationChain | MixedChain, wanted: Sequence[str] = ()) -> torch.Tensor:
+        if isinstance(chain, MixedChain):
+            return chain.apply(batched, seed=seed).squeeze(1)
+        return degrade_chain(chain, batched, seed, requirements=wanted).squeeze(1)
 
     calls = {"n": 0}
 
     def _evaluate(thetas: Sequence[float]) -> float:
         calls["n"] += 1
         chain = base.with_thetas([float(t) for t in thetas])
-        out = degrade_chain(chain, batched, seed, requirements=requirements).squeeze(1)
+        out = _run(chain, requirements)
         return _weighted_residual(measure_attributes(out, attributes=keys), target, w, keys)
 
     initial_residual = _weighted_residual(
@@ -176,7 +193,9 @@ def fit_chain(
     )
     bounds = [(0.0, 1.0)] * len(axes)
 
-    if method == "differential_evolution":
+    if not axes:
+        best, method = np.zeros(0), "none"
+    elif method == "differential_evolution":
         popsize = 5
         maxiter = max(1, max_evals // max(1, popsize * len(axes)))
         opt = differential_evolution(
@@ -203,19 +222,20 @@ def fit_chain(
 
     # Local polish from the global optimum. The objective is deterministic for a
     # fixed seed, so re-evaluating `best` is a fair comparison.
-    best_value = _evaluate(best.tolist())
-    polished = minimize(
-        _evaluate,
-        best,
-        method="Nelder-Mead",
-        bounds=bounds,
-        options={"maxfev": max(20, max_evals // 4)},
-    )
-    if float(polished.fun) < best_value:
-        best = np.asarray(polished.x, dtype=float)
+    if axes:
+        best_value = _evaluate(best.tolist())
+        polished = minimize(
+            _evaluate,
+            best,
+            method="Nelder-Mead",
+            bounds=bounds,
+            options={"maxfev": max(20, max_evals // 4)},
+        )
+        if float(polished.fun) < best_value:
+            best = np.asarray(polished.x, dtype=float)
 
     fitted = base.with_thetas([float(t) for t in best])
-    out = degrade_chain(fitted, batched, seed).squeeze(1)
+    out = _run(fitted)
     achieved = measure_attributes(out, attributes=keys)
     residual = _weighted_residual(achieved, target, w, keys)
 
@@ -264,7 +284,7 @@ def check_fit(
             "relative only, so a fit can halve a large gap and still miss the target."
         )
     thetas = [link.theta for link in result.chain.links]
-    if all(t <= 1e-6 or t >= 1.0 - 1e-6 for t in thetas):
+    if thetas and all(t <= 1e-6 or t >= 1.0 - 1e-6 for t in thetas):
         raise DegenerateFitError(
             f"every fitted theta saturated on a box bound ({thetas}), so the "
             "search found no interior optimum and the chain is not calibrated."

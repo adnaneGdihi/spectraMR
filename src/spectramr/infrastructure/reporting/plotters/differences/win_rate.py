@@ -13,10 +13,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from spectramr.core.design_tokens import colours as tokens
+from spectramr.infrastructure.reporting.legend import cell_axes
 from spectramr.infrastructure.reporting.metadata import RunMetadata
+from spectramr.infrastructure.reporting.palette import text_on
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
-from spectramr.infrastructure.reporting.style import column_width, use_default_style
+from spectramr.infrastructure.reporting.style import column_width, pretty_label, use_default_style
 
 from . import _slices
 
@@ -71,7 +72,6 @@ def make(
     order = win.mean(axis=1).sort_values(ascending=False).index
     win, sig = win.loc[order, order], sig.loc[order, order]
     k = len(order)
-    ink = tokens("light")
     use_default_style()
     import matplotlib.pyplot as plt
 
@@ -88,14 +88,14 @@ def make(
                     f"{v:.0%}{'*' if sig.iat[i, j] else ''}",
                     ha="center",
                     va="center",
-                    fontsize=6,
-                    color="white" if abs(v - 0.5) > 0.3 else ink["ink"],
+                    fontsize="small",
+                    color=text_on(im.to_rgba(v)),
                 )
-    ax.set_xticks(range(k), [str(c) for c in order], rotation=40, ha="right", fontsize=7)
-    ax.set_yticks(range(k), [str(c) for c in order], fontsize=7)
+    ax.set_xticks(range(k), [str(c) for c in order], rotation=40, ha="right")
+    ax.set_yticks(range(k), [str(c) for c in order])
     ax.set_title(
-        f"{name}: row beats column, share of {len(subj)} subjects ({_slices.PHASE_NOTE})",
-        fontsize=8,
+        f"{pretty_label(name)}: share of {len(subj)} subjects where the row beats the column\n({_slices.PHASE_NOTE})",
     )
+    cell_axes(ax)
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, format=lambda v, _: f"{v:.0%}")
     return _frame.finish(fig, out_path, formats, dpi, metadata)

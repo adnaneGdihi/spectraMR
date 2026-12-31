@@ -10,6 +10,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
+from spectramr.config.schemas.strictness import DeadKeySchema
+
 from spectramr.config.validation_constants import (
     VALID_INPUT_TYPES,
     VALID_KAN_TYPES,
@@ -56,45 +58,45 @@ def is_coil_agnostic_backbone(backbone_type: object) -> bool:
 class ModelComponentSchema(BaseModel):
     """Generic component configuration (generator/discriminator/etc.)."""
 
-    model_config = {"protected_namespaces": (), "extra": "ignore", "frozen": True}
+    model_config = {"protected_namespaces": (), "extra": "forbid", "frozen": True}
 
     name: str = Field(default="")
     kwargs: dict[str, Any] = Field(default_factory=dict)
 
 
-class ModelConfigSchema(BaseModel):
+class ModelConfigSchema(DeadKeySchema):
     """Pure data structure for model-specific configuration.
 
     No aliases are provided - use canonical field names only.
 
-    Strictness (H4): unlike :class:`OptimizationConfigSchema` (which is
-    ``extra="forbid"``), the ``model`` block stays ``extra="ignore"`` *for now*.
-    The block is intentionally polymorphic — each generator architecture takes
-    a different set of constructor knobs, and the canonical home for those is
-    the open ``model_kwargs`` dict, which ``ModelBuilder.build_generator``
-    forwards to the generator ``__init__``. Several live configs still place
-    architecture knobs (``channel_multipliers``, ``num_res_blocks``, ``dropout``,
-    ``attention_levels``, VAE ``latent_dim``, ...) at the *top level* of the
-    ``model`` block, where ``build_generator`` silently drops them (they are NOT
-    forwarded). Flipping to ``extra="forbid"`` would reject ~30 ``inprogress``
-    configs at load time, and merely *moving* those keys into ``model_kwargs``
-    changes runtime behaviour (the generator would suddenly receive kwargs it
-    may not accept). That conform-then-forbid migration is tracked as a
-    dedicated, cluster-auditable pass in
-    ``TODO/backlog_model_block_strictness_2026_05_28.md`` — do NOT flip this to
-    ``forbid`` until that pass lands. Architecture knobs belong in
-    ``model_kwargs``; do not add new top-level fields for them.
+    Strictness (H4): the generator takes its own knobs through the open ``model_kwargs``
+    dict. Some configs still place ``channel_multipliers``, ``dropout`` and others at the
+    top level, where nothing reads them; ``DEAD_KEYS`` lists those and any other unknown key
+    is refused. Moving them into ``model_kwargs`` would change those runs. Do not add
+    top-level fields for architecture knobs.
     """
 
     model_config = {
         "protected_namespaces": (),
-        # H4: kept "ignore" deliberately — see class docstring. The forbid
-        # migration is deferred to TODO/backlog_model_block_strictness_2026_05_28.md.
         "extra": "ignore",
         "frozen": True,
     }
+    DEAD_KEYS = frozenset(
+        {
+            "attention_levels",
+            "channel_multipliers",
+            "dropout",
+            "embed_dim",
+            "num_embeddings",
+            "num_res_blocks",
+            "resample_with_conv",
+            "use_new_attention_order",
+            "use_scale_shift_norm",
+            "use_spatial_transformer",
+        }
+    )
 
-    # The block is extra="ignore", so a removed key (removals.py) is refused here by name.
+    # A removed key (removals.py) is refused here by name.
     _reject_renamed = model_validator(mode="before")(
         classmethod(reject_renamed_keys("model"))  # type: ignore[arg-type]
     )

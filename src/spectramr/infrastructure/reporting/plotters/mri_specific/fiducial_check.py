@@ -11,10 +11,9 @@ Per row layout (3 panels per case):
 
 Each panel has the canonical ``VirtualFiducial`` peak locations outlined
 in cyan contour, so the eye immediately sees whether the markers landed
-where they were placed at acquisition time. Two PSNR numbers are
-annotated per case — full-image PSNR vs ROI-PSNR within the fiducial
-mask — so the absolute / relative preservation jumps out without
-zooming.
+where they were placed at acquisition time. Full-image PSNR and
+PSNR inside the fiducial mask are written per case to
+``<figure>.scores.csv``.
 
 The mask itself is regenerated from the canonical ``VirtualFiducial``
 at ``im_size = pred.shape[-2:]``; the pipeline does **not** need to
@@ -35,13 +34,17 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.lines import Line2D
 
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure
 from spectramr.infrastructure.reporting.plotters._comparison_helpers import (
     add_image_panel,
     add_residual_panel,
+    write_scores,
 )
 from spectramr.infrastructure.reporting.style import save_plot, use_default_style
+
+_FIDUCIAL = "#00BFFF"  # cyan reads on grey tissue and on the residual map
 
 
 def _build_fiducial_mask(
@@ -70,7 +73,7 @@ def _overlay_mask_contour(ax, mask: np.ndarray) -> None:
     ax.contour(
         mask.astype(float),
         levels=[0.5],
-        colors=["#00BFFF"],
+        colors=[_FIDUCIAL],
         linewidths=0.4,
         alpha=0.9,
     )
@@ -130,14 +133,15 @@ def make(
         n_cols,
         figsize=(n_cols * col_w, n_rows * row_h),
         squeeze=False,
-        gridspec_kw={"wspace": 0.22, "hspace": 0.20},
+        layout="constrained",
     )
     col_titles = [
-        "predicted (cyan = fiducial ROI)",
-        "target (cyan = fiducial ROI)",
+        "predicted",
+        "target",
         "residual (pred − target)",
     ]
 
+    scores = []
     for r, case in enumerate(cases):
         pred = np.asarray(case["pred"]).squeeze().astype(float)
         target = np.asarray(case["target"]).squeeze().astype(float)
@@ -155,15 +159,14 @@ def make(
         )
         full_psnr = _psnr(pred, target)
         roi_psnr = _roi_psnr(pred, target, mask)
-        metric_str = f"PSNR: {full_psnr:.2f} dB | ROI: {roi_psnr:.2f} dB"
         row_label = case.get("name")
+        scores.append({"case": row_label or r, "psnr": full_psnr, "psnr_fiducial_roi": roi_psnr})
 
         add_image_panel(
             axes[r][0],
             pred,
             title=col_titles[0] if r == 0 else None,
             row_label=row_label,
-            metric_str=metric_str,
         )
         _overlay_mask_contour(axes[r][0], mask)
 
@@ -182,6 +185,9 @@ def make(
             fig=fig,
         )
 
+    write_scores(out_path, scores)
+    grid_key = Line2D([], [], color=_FIDUCIAL, lw=1.0, label="fiducial grid")
+    fig.legend(handles=[grid_key], loc="outside lower center")
     if metadata is not None:
         stamp_figure(fig, metadata)
     return save_plot(fig, out_path, formats=formats, dpi=dpi, metadata=metadata)

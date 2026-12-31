@@ -66,7 +66,7 @@ from spectramr.core.metrics.nr_consistency import _as_complex_image
 from spectramr.data.normalization.kspace_log import decompress_kspace_log
 from spectramr.infrastructure.physics.fft_ops import sense_adjoint
 from spectramr.models.child_slots import ChildSlot
-from spectramr.models.factories.child_builder import build_child
+from spectramr.models.construction.child_builder import build_child
 from spectramr.models.interfaces.models import IDiscriminator
 from spectramr.models.registry import register_model
 

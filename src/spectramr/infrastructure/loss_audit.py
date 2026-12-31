@@ -7,7 +7,9 @@ losses once, later (non-negotiable 26).
 from spectramr.config.schemas.loss import LossConfigSchema
 
 
-def verify_startup_losses(config: LossConfigSchema) -> bool:
+def verify_startup_losses(
+    config: LossConfigSchema, inline: frozenset[str] = frozenset()
+) -> bool:
     """Verify loss configuration on startup (fail-fast, registry-only).
 
     This is a *cheap* pre-flight check: it confirms every loss name in
@@ -32,6 +34,7 @@ def verify_startup_losses(config: LossConfigSchema) -> bool:
 
     Args:
         config: LossConfigSchema instance.
+        inline: Canonical names the arm's strategy computes itself, which it alone may list.
 
     Returns:
         True if validation passed.
@@ -42,6 +45,7 @@ def verify_startup_losses(config: LossConfigSchema) -> bool:
     """
     from spectramr.config.schemas.loss import LOSS_LIST_DOMAINS
     from spectramr.models.losses.registry import LossRegistry
+    from spectramr.models.losses.weights import canonical_loss_name
 
     list_loss_names: list[str] = []
     for attr in LOSS_LIST_DOMAINS:
@@ -50,10 +54,14 @@ def verify_startup_losses(config: LossConfigSchema) -> bool:
             if name:
                 list_loss_names.append(name)
 
-    unregistered = [n for n in list_loss_names if not LossRegistry.is_registered(n)]
-    if unregistered:
-        available = ", ".join(LossRegistry.list_available())
-        error_details = "\n".join(f"  - {name}: not a registered loss" for name in unregistered)
+    refused = [
+        n
+        for n in list_loss_names
+        if not LossRegistry.is_selectable(n) and canonical_loss_name(n) not in inline
+    ]
+    if refused:
+        available = ", ".join(LossRegistry.list_selectable())
+        error_details = "\n".join(f"  - {n}: {LossRegistry.refusal_reason(n)}" for n in refused)
         raise RuntimeError(
             f"Loss configuration validation failed:\n{error_details}\n\n"
             f"Registered losses: {available}\n"

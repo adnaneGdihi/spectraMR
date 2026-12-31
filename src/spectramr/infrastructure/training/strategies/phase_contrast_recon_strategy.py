@@ -1,12 +1,11 @@
 """Phase-contrast reconstruction: undersampled velocity-encoded k-space to images and velocity.
 
 The model (``flow_kt_unrolled``, or the solver of ``classical_recon``) reconstructs
-per-encoding complex images from a
-readout slice of k-space ``[B, C, E, T, H, W]`` with its mask and coil maps.
-Velocity is never a network output: it is decoded from the images by the physics,
-so it is in m/s by construction. This PR trains supervised, against reference
-images (``image_ref``); the self-supervised mode for reference-free scans comes
-with their loader.
+per-encoding complex images from a readout slice of k-space ``[B, C, E, T, H, W]`` with its mask and
+coil maps. Velocity is never a network output: it is decoded from the images by the physics,
+so it is in m/s by construction. Training is supervised, against reference images
+(``image_ref``). A volume carries the readout axis too, ``[B, C, E, T, X, H, W]``
+(:mod:`phase_contrast_readout_fold`).
 
 Training scores the images (``phase_contrast_image_nmse``) and the encoded phase
 (``phase_contrast_phasor``, wrap- and background-free). Validation reports
@@ -16,44 +15,39 @@ divergence and mass conservation per subject once a volume is complete.
 
 from __future__ import annotations
 
-import math
 from typing import Any, ClassVar
 
 import torch
 
+from spectramr.config.schemas.data.scanner_twin_vessels import lumen_moves
 from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
+from spectramr.core.flow_masks import velocity_masks
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.infrastructure.physics.fft_ops import sense_adjoint
-from spectramr.infrastructure.physics.signal_models.flow_encoding import (
-    encoding_directions,
-    phase_difference,
-    wrap_phase,
-)
+from spectramr.infrastructure.physics.signal_models.flow_encoding import encoding_directions
+from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.snapshot.session import loader_compressed
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.interfaces.bottleneck import scored_reconstruction
+from spectramr.models.losses.registry import create_loss
 
+from . import phase_contrast_readout_fold as fold
 from .base import PAST_WARMUP, BaseTrainingStrategy
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term, shared_parts
 from .mixins.solve_report import SolveReportMixin
-from .phase_contrast_volume_validation import PROJECTED_SUFFIX, FlowVolumeAccumulator
+from .phase_contrast_volume_validation import (
+    PROJECTED_SUFFIX,
+    FlowVolumeAccumulator,
+    velocity_error,
+)
 
 _LOSSES = ("phase_contrast_image_nmse", "phase_contrast_phasor")
 
 
-def velocity_error(
-    images: torch.Tensor, reference: torch.Tensor, venc: torch.Tensor
-) -> torch.Tensor:
-    """Decoded-velocity error (m/s), ``[B, n_dir, T, H, W]``, against reference images.
-
-    Both decodes carry the same background phase, so wrapping their difference
-    cancels it exactly: no background fit, and no polynomial order to keep in step
-    with the acquisition. ``venc`` is per sample, ``[B, n_dir]``.
-    """
-    d_pred = phase_difference(images[:, 1:], images[:, :1])
-    d_ref = phase_difference(reference[:, 1:], reference[:, :1])
-    return wrap_phase(d_pred - d_ref) * venc[:, :, None, None, None] / math.pi
-
-
-class PhaseContrastReconStrategy(SolveReportMixin, BaseTrainingStrategy):
+class PhaseContrastReconStrategy(InlineObjectiveMixin, SolveReportMixin, BaseTrainingStrategy):
     """Supervised reconstruction of phase-contrast cine k-space slices."""
 
     inference_requires: ClassVar[str | None] = (
@@ -75,12 +69,14 @@ class PhaseContrastReconStrategy(SolveReportMixin, BaseTrainingStrategy):
                 "val_divergence_normalised",
                 "val_mass_conservation",
                 "val_velocity_rmse_roi_volume",
+                "val_net_flow_error",
                 *(
                     f"val_{name}{PROJECTED_SUFFIX}"
                     for name in (
                         "divergence_normalised",
                         "mass_conservation",
                         "velocity_rmse_roi_volume",
+                        "net_flow_error",
                     )
                 ),
             }
@@ -130,14 +126,10 @@ class PhaseContrastReconStrategy(SolveReportMixin, BaseTrainingStrategy):
                 "losses.physics.lambda_phase_contrast_image_nmse must be > 0: the phasor "
                 "term alone can be lowered by shrinking the reconstructed image."
             )
-        from spectramr.models.losses.flow_losses import (
-            PhaseContrastImageNMSELoss,
-            PhaseContrastPhasorLoss,
-        )
 
         self._loss_fns = {
-            "phase_contrast_image_nmse": PhaseContrastImageNMSELoss(),
-            "phase_contrast_phasor": PhaseContrastPhasorLoss(),
+            "phase_contrast_image_nmse": create_loss("phase_contrast_image_nmse"),
+            "phase_contrast_phasor": create_loss("phase_contrast_phasor"),
         }
         projection = self.config.validation.scoring.divergence_projection if self.config.validation else None
         if projection is not None and self._n_dir != 3:
@@ -146,21 +138,35 @@ class PhaseContrastReconStrategy(SolveReportMixin, BaseTrainingStrategy):
                 f"and encoding_scheme {pc.encoding_scheme!r} decodes {self._n_dir}; the "
                 "divergence of a through-plane field is not defined."
             )
-        self._volumes = FlowVolumeAccumulator(
-            None if projection is None else projection.weight_mm2
-        )
+        data = self.config.data
+        slices = data.dataset_type == "scanner_twin" and not fold.simulated_slab(data)
+        if projection is not None and slices:
+            raise ValueError(
+                "validation.scoring.divergence_projection needs a volume: declare "
+                "data.scanner_twin.phase_contrast.volume; without it the items are single slices."
+            )
+        self._stride = fold.readout_stride(data)
+        self._lumen_moves = lumen_moves(data)
+        weight = None if projection is None else projection.weight_mm2
+        self._volumes = FlowVolumeAccumulator(weight, moving=self._lumen_moves)
 
     def declared_metric_keys(self) -> frozenset[str]:
         return frozenset(f"loss_{name}" for name in _LOSSES)
 
     def _reconstruct(self, batch: Any) -> tuple[torch.Tensor, torch.Tensor]:
-        """``(images, image_ref)``, both complex ``[B, E, T, H, W]``."""
+        """``(images, image_ref)``, both complex ``[B, E, T, H, W]``; with a readout axis before
+        ``H`` for a volume, of which a training step takes every ``readout_stride``-th position."""
         reference = batch.get("image_ref")
         if reference is None:
             raise ValueError(
                 "supervised phase-contrast training needs image_ref on the batch; this "
                 "dataset has no fully sampled reference"
             )
+        if fold.is_volume(batch):
+            if not self.env.generator.training:
+                return fold.every_readout(self.env.generator, batch, self._stride), reference
+            part = fold.readouts(batch, reference, resolve_loop_iteration(self), self._stride)
+            return fold.reconstructed(self.env.generator, part), part["reference"]
         images = self.env.generator(batch.input, batch.mask, batch.coil_maps)
         return images, reference
 
@@ -175,7 +181,7 @@ class PhaseContrastReconStrategy(SolveReportMixin, BaseTrainingStrategy):
         target_batch: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
-        """Generator step that bypasses the base 4-D batch guards (input is 6-D complex)."""
+        """Generator step that bypasses the base 4-D batch guards (input is 6-D or 7-D complex)."""
         if not self.generator_model.training:
             self.generator_model.train()
 
@@ -194,18 +200,32 @@ class PhaseContrastReconStrategy(SolveReportMixin, BaseTrainingStrategy):
             }
         ]
 
-    def _compute_losses_impl(self, input_batch=None, target_batch=None, epoch=0, **kwargs) -> dict:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        images, reference = self._reconstruct(batch)
-        terms = self._losses(images, reference)
-        total = sum(self._live_loss_weight(n) * terms[n] for n in _LOSSES)
-        self._snapshot(batch, images, reference, step=int(kwargs.get("iteration", 0)))
-        return {"g_total_loss": total, **{f"loss_{n}": t.detach() for n, t in terms.items()}}
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
+        return PreparedInputs(batch.input, batch_context={"batch": batch})
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        images, reference = self._reconstruct(prepared.batch_context["batch"])
+        return Prediction(images, intermediates=[reference])
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        images, reference = prediction.output, prediction.intermediates[0]
+        iteration = int(step.extras.get("iteration", 0))
+        self._snapshot(prepared.batch_context["batch"], images, reference, step=iteration)
+        return LossInputs(pred=images, target=reference)
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        part = shared_parts(lambda ctx: self._losses(ctx.graded.pred, ctx.target))
+        return tuple(Term(f"loss_{n}", part(n), n) for n in _LOSSES)
 
     @staticmethod
     def _mid_frame(x: torch.Tensor) -> torch.Tensor:
-        """``|x|`` of the reference encoding at the middle frame, ``[B, 1, H, W]``."""
-        return x[:, 0, x.shape[2] // 2].abs()[:, None]
+        """``|x|`` of the reference encoding at the middle frame, and the middle readout position of
+        a volume: ``[B, 1, H, W]``."""
+        frame = x[:, 0, x.shape[2] // 2]
+        return (frame[:, frame.shape[1] // 2] if frame.ndim == 4 else frame).abs()[:, None]
 
     def _snapshot(
         self, batch: Any, images: torch.Tensor, reference: torch.Tensor, *, step: int
@@ -239,25 +259,21 @@ class PhaseContrastReconStrategy(SolveReportMixin, BaseTrainingStrategy):
                 batch.input, batch.coil_maps[:, :, None, None], batch.mask[:, None]
             )[:, 0]
             err = velocity_error(images, reference, batch.get("venc"))
-            vessel = batch.get("vessel_mask")[:, None, None]  # [B, 1, 1, H, W]
-            # 0/0 = NaN when a slice misses the vessel; the loop drops NaN per key.
-            rmse = (
-                (err.pow(2) * vessel).sum() / (vessel.sum() * err.shape[1] * err.shape[2])
-            ).sqrt()
+            masks = velocity_masks(batch.get, err, moving=self._lumen_moves)
+            vessel = masks["vessel_mask"][:, None]  # [B, 1, 1 or T, H, W]
+            rmse = shared_metric("lumen_velocity_rmse", err.device)(err, vessel)
             truth = batch.get("velocity")
-        self._volumes.add(
-            list(batch.get("subject_id")),
-            batch.get("slice_index"),
-            batch.get("n_slices"),
-            batch.get("voxel_size_mm"),
-            {
-                "velocity": (truth + err) if truth is not None else None,
-                "velocity_true": truth,
-                "vessel_mask": batch.get("vessel_mask"),
-                "inlet_mask": batch.get("inlet_mask"),
-                "outlet_mask": batch.get("outlet_mask"),
-            },
+        # Complex images, compared as they are.
+        self._observe_condition(
+            images, zero_filled, reference, batch, kwargs.get("batch_idx"), maps={}
         )
+        fields = {name: batch.get(name) for name in ("vessel_mask", "inlet_mask", "outlet_mask")}
+        fields |= {"velocity": None if truth is None else truth + err, "velocity_true": truth}
+        if fold.is_volume(batch):
+            self._volumes.add(*fold.volume_rows(batch, fields))
+        else:
+            keys = ("slice_index", "n_slices", "voxel_size_mm")
+            self._volumes.add(list(batch.get("subject_id")), *map(batch.get, keys), fields)
         self._last_visual_pred = self._mid_frame(images)
         self._last_visual_target = self._mid_frame(reference)
         nmse = self._loss_fns["phase_contrast_image_nmse"]

@@ -28,6 +28,7 @@ orchestrates them.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import torch
@@ -40,7 +41,20 @@ from spectramr.infrastructure.physics.magnus_exponential import (
     expm_multiply,
 )
 from spectramr.infrastructure.physics.structured_covariance import radial_to_grid
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.column_report import ColumnsReport
+from spectramr.infrastructure.training.strategies.engine import (
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.protocols import StepReporter
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.infrastructure.training.strategies.listed_loss_build import build_listed_losses
 from spectramr.infrastructure.training.strategies.mixins.kspace import KspaceMixin
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
@@ -54,7 +68,7 @@ from spectramr.models.capabilities import StrategyCapabilities
 logger = logging.getLogger(__name__)
 
 
-class OperatorIdBCHTrainingStrategy(BaseTrainingStrategy, KspaceMixin):
+class OperatorIdBCHTrainingStrategy(InlineObjectiveMixin, BaseTrainingStrategy, KspaceMixin):
     """Lie-algebraic BCH effective-generator identification strategy.
 
     Declared ``training_mode = "operator_id_bch"``.
@@ -81,9 +95,8 @@ class OperatorIdBCHTrainingStrategy(BaseTrainingStrategy, KspaceMixin):
 
     #: Both terms are built and weighted here (``mmd_weight`` in
     #: ``training.operator_id``); no builder module is folded (#1956).
-    inline_losses: ClassVar[frozenset[str] | None] = frozenset(
-        {"structured_gaussian_nll", "pushforward_mmd"}
-    )
+    required_losses: ClassVar[Mapping[str, str]] = {"structured_gaussian_nll": "complex_losses"}
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"pushforward_mmd"})
     folds_image_losses: ClassVar[bool | None] = False
 
     def __init__(self, env: Any = None, **kwargs: Any) -> None:
@@ -177,24 +190,15 @@ class OperatorIdBCHTrainingStrategy(BaseTrainingStrategy, KspaceMixin):
             self.env.generator.train()
         return self._convert_metrics_to_floats({f"val_{k}": v for k, v in losses.items()})
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        r"""Compute :math:`\mathcal L = \mathcal L_{\mathrm{pair}} + \lambda \mathcal L_{\mathrm{unpair}}`.
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """The complex pair and the conditioning coordinate u.
 
-        Args:
-            input_batch: Degraded observation :math:`y` (a single repetition), the
-                framework's input role and what the M4Raw route delivers there.
-            target_batch: Clean reference :math:`x` (the repetition mean).
-            epoch: Current epoch.
-            kwargs: ``batch`` carries ``contrast_idx`` / ``field_coord`` (or
-                ``field_strength_t``) when conditioning is declared, and ``unpaired``
-                (observed degraded pool) while ``mmd_weight`` > 0.
+        ``input_batch`` is the degraded observation :math:`y` (what the M4Raw route delivers
+        there), ``target_batch`` the clean reference :math:`x` (the repetition mean). The batch
+        carries ``contrast_idx`` / ``field_coord`` (or ``field_strength_t``) when conditioning
+        is declared, and ``unpaired`` while ``mmd_weight`` > 0.
         """
+        input_batch, target_batch = step.input_batch, step.target_batch
         if input_batch is None or target_batch is None:
             raise ValueError("operator_id requires paired input (degraded) and target (clean).")
 
@@ -205,72 +209,92 @@ class OperatorIdBCHTrainingStrategy(BaseTrainingStrategy, KspaceMixin):
         b, c, h, w = x.shape
         self._ensure_generators(c, h, w, x.device, x.dtype)
 
-        contrast_idx, field_coord = self._conditioning(b, x.device, kwargs.get("batch"))
-        out = self.env.generator(contrast_idx, field_coord)
+        contrast_idx, field_coord = self._conditioning(b, x.device, step.batch)
+        return PreparedInputs(
+            contrast_idx,
+            forward_kwargs={"field_coord": field_coord},
+            batch_context={"x": x, "target": y, "batch": step.batch},
+        )
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        r""":math:`\exp(\Omega(s))x`, with the severities and noise model it was built from."""
+        x = prepared.batch_context["x"]
+        h, w = x.shape[-2:]
+        out = self.env.generator(prepared.model_input, prepared.forward_kwargs["field_coord"])
         severities = out["severities"]  # [B, K]
-        rho_radial = out["rho_radial"]  # [B, bins]
-        gains = out["gains"]  # [B, r] complex
+        rho_radial, gains = out["rho_radial"], out["gains"]  # [B, bins], [B, r] complex
 
         # Deterministic operator action exp(Ω(s)) x.
         omega = assemble_omega(self._generators, severities, order=int(self._op_cfg.bch_order))
         x_deg = expm_multiply(omega, x, krylov_dim=int(self._op_cfg.krylov_dim))
-        residual = y - x_deg
 
         rho_grid = radial_to_grid(rho_radial.to(torch.float32), h, w)
         u = self.env.generator.build_lowrank(gains)
+        return Prediction(x_deg, intermediates=[severities, rho_grid, u])
 
-        nll = self.nll_loss(residual, rho_grid, u, channels=c, height=h, width=w)
+    def _nll(self, ctx: StepContext, x_deg: torch.Tensor) -> torch.Tensor:
+        """The structured-Gaussian NLL of the residual ``y - x_deg``."""
+        _, rho_grid, u = ctx.prediction.intermediates
+        _, c, h, w = x_deg.shape
+        return self.nll_loss(ctx.target - x_deg, rho_grid, u, channels=c, height=h, width=w)
 
-        # Unpaired pushforward-MMD: twin-degraded clean marginal vs an observed pool.
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        r""":math:`\mathcal L = \mathcal L_{pair} + \lambda \mathcal L_{unpair}`."""
         lam = float(self._op_cfg.mmd_weight)
-        if lam > 0.0:
-            pool = read_batch_field(kwargs.get("batch"), "unpaired")
+
+        def mmd(ctx: StepContext) -> torch.Tensor:
+            x_deg = ctx.prediction.output
+            # Unpaired pushforward-MMD: twin-degraded clean marginal vs an observed pool.
+            if lam <= 0.0:
+                return x_deg.new_zeros((), dtype=torch.float32)
+            pool = read_batch_field(ctx.prepared.batch_context["batch"], "unpaired")
             if pool is None:
                 raise ValueError(
                     f"operator_id.mmd_weight={lam} declares an unpaired MMD term, and this "
                     "batch carries no 'unpaired' pool. Supply one or set mmd_weight: 0."
                 )
-            mmd = self.mmd_loss(x_deg, self._to_complex_image(pool.to(x.device)))
-        else:
-            mmd = x_deg.new_zeros((), dtype=torch.float32)
-        total = nll + lam * mmd
+            return self.mmd_loss(x_deg, self._to_complex_image(pool.to(x_deg.device)))
 
-        result = {
-            "g_total_loss": total,
-            "nll_loss": nll.detach(),
-            "mmd_loss": mmd.detach(),
-            "mean_severity": severities.mean().detach(),
-        }
+        return (
+            Term("nll_loss", lambda ctx: self._nll(ctx, ctx.prediction.output), "structured_gaussian_nll"),
+            Term("mmd_loss", mmd, lam),
+            Term("mean_severity", lambda ctx: ctx.prediction.intermediates[0].mean(), None),
+        )
 
-        # SOTA plan T3: calibrated operator posterior. When enabled, fit a Laplace
-        # posterior over the per-mode severities (Hessian of the structured-Gaussian
-        # NLL at the MAP, K×K) and stamp the mean posterior std into the metrics —
-        # the uncertainty that distinguishes T3 from the point-estimate incumbent
-        # (and from blind JSMoCo). λ₀→∞ collapses it to the point estimate.
-        if getattr(self._op_cfg, "operator_posterior", "none") == "laplace":
-            from spectramr.models.operator_id.operator_posterior import (
-                laplace_posterior,
-                operator_posterior_std,
+    def _step_reporters(self) -> tuple[StepReporter, ...]:
+        return (ColumnsReport(self._posterior_columns),)
+
+    def _posterior_columns(self, ctx: StepContext) -> dict[str, torch.Tensor]:
+        # SOTA plan T3: a Laplace posterior over the per-mode severities (Hessian of the
+        # structured-Gaussian NLL at the MAP, KxK), reported as the mean posterior std --
+        # the uncertainty the point-estimate incumbent (and blind JSMoCo) does not give.
+        if getattr(self._op_cfg, "operator_posterior", "none") != "laplace":
+            return {}
+        x = ctx.prepared.batch_context["x"]
+        severities = ctx.prediction.intermediates[0]
+        b = x.shape[0]
+        from spectramr.models.operator_id.operator_posterior import (
+            laplace_posterior,
+            operator_posterior_std,
+        )
+
+        s_map = severities.mean(dim=0).detach()  # [K]
+        order = int(self._op_cfg.bch_order)
+        kdim = int(self._op_cfg.krylov_dim)
+
+        def _nll_of_severity(s_vec: torch.Tensor) -> torch.Tensor:
+            s_b = s_vec.unsqueeze(0).expand(b, -1)
+            omega_s = assemble_omega(self._generators, s_b, order=order)
+            x_deg = expm_multiply(omega_s, x, krylov_dim=kdim)
+            return self._nll(ctx, x_deg)
+
+        try:
+            _, cov = laplace_posterior(
+                s_map,
+                _nll_of_severity,
+                prior_precision=float(self._op_cfg.posterior_prior_precision),
             )
-
-            s_map = severities.mean(dim=0).detach()  # [K]
-            order = int(self._op_cfg.bch_order)
-            kdim = int(self._op_cfg.krylov_dim)
-
-            def _nll_of_severity(s_vec: torch.Tensor) -> torch.Tensor:
-                s_b = s_vec.unsqueeze(0).expand(b, -1)
-                omega_s = assemble_omega(self._generators, s_b, order=order)
-                resid_s = y - expm_multiply(omega_s, x, krylov_dim=kdim)
-                return self.nll_loss(resid_s, rho_grid, u, channels=c, height=h, width=w)
-
-            try:
-                _, cov = laplace_posterior(
-                    s_map,
-                    _nll_of_severity,
-                    prior_precision=float(self._op_cfg.posterior_prior_precision),
-                )
-                result["operator_posterior_std"] = operator_posterior_std(cov).mean().detach()
-            except Exception as exc:  # never fail training on the diagnostic
-                logger.warning("operator posterior (Laplace) failed: %s", exc)
-
-        return result
+            return {"operator_posterior_std": operator_posterior_std(cov).mean().detach()}
+        except Exception as exc:  # never fail training on the diagnostic
+            logger.warning("operator posterior (Laplace) failed: %s", exc)
+            return {}

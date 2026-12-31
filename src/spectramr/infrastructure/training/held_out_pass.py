@@ -59,6 +59,7 @@ _SIDE_CHANNELS = (
     "_test_slice_writer",
     "_test_kspace_exporter",
     "_test_variance_writer",
+    "_test_session_writer",
 )
 #: The in-distribution visuals the image capture reads after the step.
 _VISUALS = ("_last_visual_pred", "_last_visual_target")

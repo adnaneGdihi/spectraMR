@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 from spectramr.infrastructure.reporting.hub import build_hub, build_run_page
@@ -70,3 +71,28 @@ def test_build_run_page_over_one_run(campaigns: Path, tmp_path: Path) -> None:
     assert page.parent.name == "run" and page.exists()
     runs = _index(tmp_path / "hub")["runs"]
     assert [r["id"] for r in runs] == ["arm_r4"]
+
+
+def test_index_carries_metric_specs_and_pairing(campaigns: Path, tmp_path: Path) -> None:
+    out = tmp_path / "hub"
+    build_hub(campaigns, out, run_pages=False)
+    index = _index(out)
+    assert index["metrics"]["psnr"]["unit"] == "dB"
+    assert index["headline"] == ["psnr", "ssim"]
+    camp = index["campaigns"]["camp_a"]
+    # One scored subject is no comparison: the payload says so rather than claiming a result.
+    payload = (out / DATA / f"{camp['paired']}.js").read_text()
+    assert "fewer than two scored subjects" in payload
+    assert camp["tally"] == {"inference": {}}
+
+
+def test_untested_runs_still_label_their_curves(campaigns: Path, tmp_path: Path) -> None:
+    root = tmp_path / "runs"
+    (root / "camp").mkdir(parents=True)
+    skip = shutil.ignore_patterns("inference*")
+    shutil.copytree(campaigns / "camp_a" / "arm_r4", root / "camp" / "arm", ignore=skip)
+    build_hub(root, tmp_path / "hub", run_pages=False)
+    index = _index(tmp_path / "hub")
+    # Curve metrics have labels; they are not offered as test scores.
+    assert index["metrics"]["psnr"]["label"] == "PSNR"
+    assert (index["directions"], index["headline"]) == ({}, [])

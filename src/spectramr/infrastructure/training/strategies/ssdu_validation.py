@@ -25,6 +25,7 @@ from spectramr.infrastructure.training.strategies.robust_ssdu import (
     kspace_of,
     noisier2noise_correct,
 )
+from spectramr.infrastructure.training.strategies.ssdu_objective import ssdu_objective
 
 
 def ssdu_zero_filled_metrics(
@@ -97,11 +98,11 @@ def ssdu_validation_loss(
         if strategy.noisier2noise
         else None
     )
-    return strategy._ssdu_objective(
+    return ssdu_objective(
+        strategy,
         batch_context,
         target_batch,
-        None,
         batch_data,
         split_generators=split_generators,
         noise_generators=noise_generators,
-    )["loss"]
+    )

@@ -63,6 +63,7 @@ from spectramr.config.schemas.data.loader import (  # noqa: F401
     DataLoaderConfigSchema,
     validate_prefetch_factor,
 )
+from spectramr.config.schemas.data.mixed import MixedDataConfigSchema
 from spectramr.config.schemas.data.modality_maps import (  # noqa: F401
     AcquisitionMetadataSource,
     PhaseContrastConfigSchema,
@@ -103,12 +104,29 @@ from spectramr.config.schemas.data.processing import (  # noqa: F401
     DataProcessingConfigSchema,
     TransformSpecSchema,
 )
+from spectramr.config.schemas.data.real_sessions import RealContrastSchema, RealSessionsSchema
 from spectramr.config.schemas.data.root import (
     DataConfigSchema,
 )
 from spectramr.config.schemas.data.sampling import (  # noqa: F401
     DataSamplingConfigSchema,
 )
+from spectramr.config.schemas.data.scan_import import ScanImportConfigSchema  # noqa: F401
+from spectramr.config.schemas.data.scanner_twin_draw import (
+    CoilVarySchema,
+    FieldDrawSchema,
+    ProtocolDrawSchema,
+    ScannerDrawSchema,
+)
+from spectramr.config.schemas.data.scanner_twin_draw_patient import (
+    PatientDrawSchema,
+)
+from spectramr.config.schemas.data.scanner_twin_exports import *  # noqa: F403
+from spectramr.config.schemas.data.scanner_twin_patient_blocks import *  # noqa: F403
+from spectramr.config.schemas.data.scanner_twin_shape import SequenceShapeSchema
+from spectramr.config.schemas.data.session_files import SessionFilesSchema  # noqa: F401
+from spectramr.config.schemas.data.simulated_input import SimulatedInputSchema  # noqa: F401
+from spectramr.config.schemas.data.solver_items import SolverItemsConfigSchema  # noqa: F401
 from spectramr.config.schemas.data.source_block import (  # noqa: F401
     DataSourceConfigSchema,
 )
@@ -132,6 +150,7 @@ __all__ = [
     "AcquisitionParamsSchema",
     "AugmentationConfigSchema",
     "CachingPolicy",
+    "CoilVarySchema",
     "CoilsConfigSchema",
     "CollationConfigSchema",
     "ContrastConfigSchema",
@@ -143,18 +162,26 @@ __all__ = [
     "DataLoaderConfigSchema",
     "DatasetSourceSchema",
     "DomainConfigSchema",
+    "FieldDrawSchema",
     "LatentDiffusionConfigSchema",
     "MRIxFieldsDataConfigSchema",
     "ManifestRoleConfigSchema",
     "MetaLearningConfigSchema",
+    "MixedDataConfigSchema",
     "ModeOutputSchema",
     "MultiChannelOutputSchema",
     "MultiContrastConfigSchema",
     "MultiDomainConfigSchema",
     "OutputChannelSchema",
+    "PatientDrawSchema",
     "PriorLoadingConfigSchema",
+    "ProtocolDrawSchema",
     "QuantitativeConfigSchema",
+    "RealContrastSchema",
+    "RealSessionsSchema",
     "ReferenceTissuePanelConfig",
+    "ScannerDrawSchema",
+    "SequenceShapeSchema",
     "TemporalConfigSchema",
     "TemporalOutputSchema",
 ]

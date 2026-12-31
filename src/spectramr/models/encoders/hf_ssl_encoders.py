@@ -8,7 +8,6 @@ in multi-stage training pipelines as encoder stages.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -19,15 +18,6 @@ from spectramr.models.interfaces.latent_access import LatentAccessMixin
 
 if torch.__version__ < "1.12":  # pragma: no cover - environment guard
     raise ImportError("SSL encoders require torch>=1.12 for ViT checkpoints.")
-
-
-@dataclass(slots=True)
-class EncoderOutputs:
-    """Container for standardized encoder outputs."""
-
-    embedding: torch.Tensor
-    sequence: torch.Tensor | None = None
-    pooled: torch.Tensor | None = None
 
 
 class HuggingFaceVisionEncoder(LatentAccessMixin, nn.Module):

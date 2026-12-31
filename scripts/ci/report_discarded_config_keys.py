@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Report every config key the schema SILENTLY DISCARDS, across a corpus.
 
-57 of ~163 mounted schema classes are ``extra="ignore"``. Inside one of those, a
-key the schema does not declare is dropped with no error and no warning: the YAML
+A block lists the keys of old configs that nothing reads (``DEAD_KEYS``) and refuses
+any other unknown key. A listed key is dropped with no error and no warning: the YAML
 still shows it, the run never sees it, and the arm trains on the default. That is
 the issue #550 mechanism, and it is invisible to every other gate the repo has --
 the config loads, the audit passes, and the unconsumed-key ratchet cannot see it

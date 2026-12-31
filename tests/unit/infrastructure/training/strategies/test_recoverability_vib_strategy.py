@@ -11,10 +11,33 @@ from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.recoverability_vib_strategy import (
     RecoverabilityVIBStrategy,
     _kl_rate,
-    compute_recoverability_vib_loss,
 )
 from spectramr.models.generators.recoverability_vib_net import RecoverabilityVIBNet
+from tests.unit.infrastructure.training.strategies._inline_step import (
+    inline_step,
+    inline_strategy,
+)
 from tests.utils.weight_table_stub import weight_table
+
+
+def _vib_loss(
+    model: object,
+    batch: dict,
+    *,
+    beta: float = 1.0e-3,
+    free_bits: float = 0.0,
+    rate_reduction: str = "sum",
+) -> dict[str, torch.Tensor]:
+    strategy = inline_strategy(
+        RecoverabilityVIBStrategy,
+        model,
+        {"l1": 1.0},
+        _vib_beta=beta,
+        _vib_beta_warmup=0,
+        _vib_free_bits=free_bits,
+        _vib_rate_reduction=rate_reduction,
+    )
+    return inline_step(strategy, batch)
 
 
 def _net() -> RecoverabilityVIBNet:
@@ -32,18 +55,18 @@ def test_kl_rate_zero_for_standard_normal_posterior() -> None:
 
 
 def test_loss_keys_and_rate_positive() -> None:
-    out = compute_recoverability_vib_loss(_net(), _batch())
-    assert {"loss_total", "loss_recon", "rate_nats"} <= set(out)
-    assert torch.isfinite(out["loss_total"]) and float(out["rate_nats"]) > 0.0
+    out = _vib_loss(_net(), _batch())
+    assert {"g_total_loss", "loss_recon", "rate_nats"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"]) and float(out["rate_nats"]) > 0.0
 
 
 def test_higher_beta_increases_total_loss() -> None:
     torch.manual_seed(0)
     m = _net()
     batch = _batch()
-    lo = compute_recoverability_vib_loss(m, batch, beta=1e-3)
-    hi = compute_recoverability_vib_loss(m, batch, beta=1e-1)
-    assert float(hi["loss_total"].detach()) > float(lo["loss_total"].detach())  # beta weights rate
+    lo = _vib_loss(m, batch, beta=1e-3)
+    hi = _vib_loss(m, batch, beta=1e-1)
+    assert float(hi["g_total_loss"].detach()) > float(lo["g_total_loss"].detach())  # beta weights rate
 
 
 # --- free-bits anti-collapse floor (B-2.3, b23 rate→0.002 degeneracy) ----------
@@ -101,14 +124,14 @@ def test_free_bits_removes_collapse_pushdown_gradient() -> None:
 
 def test_loss_free_bits_penalises_but_reports_true_rate() -> None:
     batch = _batch()
-    without = compute_recoverability_vib_loss(_CollapsedVIB(), batch, beta=1.0, free_bits=0.0)
-    withfb = compute_recoverability_vib_loss(_CollapsedVIB(), batch, beta=1.0, free_bits=0.5)
+    without = _vib_loss(_CollapsedVIB(), batch, beta=1.0, free_bits=0.0)
+    withfb = _vib_loss(_CollapsedVIB(), batch, beta=1.0, free_bits=0.5)
     # true rate is 0 in BOTH (honest reported budget), regardless of free_bits
     assert float(without["rate_nats"]) == pytest.approx(0.0, abs=1e-6)
     assert float(withfb["rate_nats"]) == pytest.approx(0.0, abs=1e-6)
     # but the loss carries the beta*free_bits floor cost (breaks the free collapse)
-    assert float(withfb["loss_total"]) == pytest.approx(
-        float(without["loss_total"]) + 1.0 * 0.5, abs=1e-5
+    assert float(withfb["g_total_loss"]) == pytest.approx(
+        float(without["g_total_loss"]) + 1.0 * 0.5, abs=1e-5
     )
 
 
@@ -141,10 +164,11 @@ def test_warmup_zeroes_rate_pressure_at_iteration_zero() -> None:
     strat._vib_beta = 0.1
     strat._vib_beta_warmup = 1000
     strat._vib_lambda_recon = 1.0
+    strat._vib_free_bits, strat._vib_rate_reduction = 0.0, "sum"
     strat._loss_weight_table = weight_table({"l1": strat._vib_lambda_recon})
     out = strat._compute_losses_impl(
         input_batch=_batch(), target_batch=None, epoch=0, iteration=0)
-    assert float(out["loss_total"].detach()) == pytest.approx(float(out["loss_recon"]), abs=1e-6)
+    assert float(out["g_total_loss"].detach()) == pytest.approx(float(out["loss_recon"]), abs=1e-6)
 
 
 def test_loss_reduces() -> None:
@@ -156,13 +180,13 @@ def test_loss_reduces() -> None:
     out = None
     for _ in range(40):
         opt.zero_grad(set_to_none=True)
-        out = compute_recoverability_vib_loss(m, batch, beta=1e-3)
-        out["loss_total"].backward()
+        out = _vib_loss(m, batch, beta=1e-3)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_compute_losses_accepts_canonical_trainingbatch() -> None:
@@ -174,16 +198,19 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     strat.env = types.SimpleNamespace(generator=_net())
     strat._vib_beta = 1e-3
     strat._vib_lambda_recon = 1.0
+    strat._vib_free_bits, strat._vib_rate_reduction = 0.0, "sum"
     strat._loss_weight_table = weight_table({"l1": strat._vib_lambda_recon})
     out = strat._compute_losses_impl(input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_compute_losses_rejects_tensor_batch() -> None:
     strat = object.__new__(RecoverabilityVIBStrategy)
+    strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
     strat._vib_beta = 1e-3
     strat._vib_lambda_recon = 1.0
+    strat._vib_free_bits, strat._vib_rate_reduction = 0.0, "sum"
     strat._loss_weight_table = weight_table({"l1": strat._vib_lambda_recon})
     with pytest.raises(ValueError, match="mapping batch"):
         strat._compute_losses_impl(
@@ -243,8 +270,8 @@ def test_rate_decreases_with_higher_beta_after_training() -> None:
         out = None
         for _ in range(60):
             opt.zero_grad(set_to_none=True)
-            out = compute_recoverability_vib_loss(m, batch, beta=beta)
-            out["loss_total"].backward()
+            out = _vib_loss(m, batch, beta=beta)
+            out["g_total_loss"].backward()
             opt.step()
         assert out is not None
         return float(out["rate_nats"])
@@ -360,9 +387,6 @@ def test_compute_loss_threads_rate_reduction_through() -> None:
     """The knob must reach the objective, not just the schema (#15)."""
     import torch
 
-    from spectramr.infrastructure.training.strategies.recoverability_vib_strategy import (
-        compute_recoverability_vib_loss,
-    )
 
     class _Net:
         def encode(self, x):
@@ -377,10 +401,10 @@ def test_compute_loss_threads_rate_reduction_through() -> None:
             return torch.zeros(z.shape[0], 1, *out_hw, requires_grad=True)
 
     batch = {"input": torch.zeros(2, 1, 8, 8), "target": torch.zeros(2, 1, 8, 8)}
-    r_sum = compute_recoverability_vib_loss(
+    r_sum = _vib_loss(
         _Net(), batch, beta=1.0, rate_reduction="sum"
     )["rate_nats"]
-    r_dim = compute_recoverability_vib_loss(
+    r_dim = _vib_loss(
         _Net(), batch, beta=1.0, rate_reduction="mean_per_dim"
     )["rate_nats"]
     # 4*8*8 = 256 latent dims -> the summed rate is 256x the per-dim rate.

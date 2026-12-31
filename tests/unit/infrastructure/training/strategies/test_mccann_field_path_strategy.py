@@ -9,14 +9,17 @@ import torch
 from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.mccann_field_path_strategy import (
     McCannFieldPathStrategy,
-    compute_mccann_loss,
 )
 from spectramr.models.generators.mccann_geodesic_icnn import McCannGeodesicICNN
-from tests.utils.weight_table_stub import weight_table
+from tests.unit.infrastructure.training.strategies._inline_step import inline_step, inline_strategy
 
 
 def _net() -> McCannGeodesicICNN:
     return McCannGeodesicICNN(hidden_channels=16, num_layers=3)
+
+
+def _strategy(model) -> McCannFieldPathStrategy:
+    return inline_strategy(McCannFieldPathStrategy, model, {"l1": 1.0})
 
 
 def _batch() -> dict:
@@ -29,9 +32,9 @@ def _batch() -> dict:
 
 
 def test_loss_keys_and_finite() -> None:
-    out = compute_mccann_loss(_net(), _batch())
-    assert {"loss_total", "loss_l1"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = inline_step(_strategy(_net()), _batch())
+    assert {"g_total_loss", "loss_l1"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_loss_reduces() -> None:
@@ -43,41 +46,23 @@ def test_loss_reduces() -> None:
     out = None
     for _ in range(60):
         opt.zero_grad(set_to_none=True)
-        out = compute_mccann_loss(m, batch)
-        out["loss_total"].backward()
+        out = inline_step(_strategy(m), batch)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     from spectramr.data.batch_types import BatchAdapter
 
     tb = BatchAdapter.from_dict(_batch())
-    strat = object.__new__(McCannFieldPathStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._mc_lambda_l1 = 1.0
-    strat._loss_weight_table = weight_table({"l1": strat._mc_lambda_l1})
-    out = strat._compute_losses_impl(input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
-    assert torch.isfinite(out["loss_total"])
-
-
-def test_compute_losses_rejects_tensor_batch() -> None:
-    import pytest
-
-    strat = object.__new__(McCannFieldPathStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._mc_lambda_l1 = 1.0
-    strat._loss_weight_table = weight_table({"l1": strat._mc_lambda_l1})
-    with pytest.raises(ValueError, match="mapping batch"):
-        strat._compute_losses_impl(
-            input_batch=torch.rand(2, 1, 16, 16), target_batch=torch.rand(2, 1, 16, 16),
-            epoch=0, batch=torch.rand(2, 1, 16, 16),
-        )
+    out = _strategy(_net())._compute_losses_impl(
+        input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
+    )
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_validation_forward_clamps_and_uses_both_fields() -> None:

@@ -47,7 +47,7 @@ import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.volume_layout import fold_depth_into_batch
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.slice_profile_anchor import (
     SliceProfileStamp,
@@ -56,11 +56,16 @@ from spectramr.infrastructure.training.strategies.slice_profile_anchor import (
 )
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
+from spectramr.models.losses.elementary import shared_loss
+
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, own_loss_computer
+from .engine.terms import Term
 
 logger = logging.getLogger(__name__)
 
 
-class SliceToVolumeStrategy(BaseTrainingStrategy):
+class SliceToVolumeStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Slice-to-volume isotropic upsampling (Spec §2.7)."""
 
     capabilities = StrategyCapabilities(
@@ -71,6 +76,10 @@ class SliceToVolumeStrategy(BaseTrainingStrategy):
     inference_requires: ClassVar[str | None] = (
         "Its generator takes a 3-D volume, and infer serves one slice per forward."
     )
+
+    #: ``UnifiedReconstructionLossComputer`` folds the declared image-loss list.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = True
 
     # Consistency-term weights; overridable via the typed training.slice_to_volume
     # block (previously hardcoded as inline 0.1 / 0.05 magic constants).
@@ -150,7 +159,7 @@ class SliceToVolumeStrategy(BaseTrainingStrategy):
             kernel_size=(kernel, 1, 1),
             stride=(kernel, 1, 1),
         )
-        return F.mse_loss(x_hi_pooled, x_lo)
+        return shared_loss("l2")(x_hi_pooled, x_lo)
 
     def _isotropy_consistency(self, x_hi: torch.Tensor, tp_dim: int = 2) -> torch.Tensor:
         r"""Gradient-isotropy prior (audit 2026-06 D3).
@@ -169,45 +178,10 @@ class SliceToVolumeStrategy(BaseTrainingStrategy):
         registration-consistency metric (which requires the *model* to emit
         sagittal/coronal reformats — that remains roadmap, see the module note).
         """
-        if x_hi.dim() != 5:
-            raise ValueError(
-                f"slice_to_volume isotropy prior expects a 5-D volume "
-                f"(B, C, D, H, W); got {tuple(x_hi.shape)}"
-            )
-        gz = x_hi.diff(dim=tp_dim).abs().mean()  # through-plane
-        gh, gw = (x_hi.diff(dim=d).abs().mean() for d in (2, 3, 4) if d != tp_dim)
-        in_plane = 0.5 * (gh + gw)
-        return (gz - in_plane).pow(2)
+        return shared_loss("through_plane_isotropy")(x_hi, tp_dim=tp_dim)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        generator = self.env.generator
-        x_hi = generator(input_batch)
-
-        # Recon loss against the isotropic target via the unified computer
-        # (operates on whatever dim structure the computer accepts; for 5-D
-        # we collapse the depth axis into the batch dimension).
-        # A collated batch is [B, C, H, W, D], depth last (the stamp path above reads it so).
-        (tgt_2d, pred_2d), _ = fold_depth_into_batch(target_batch, x_hi)
-
-        env_losses = (self.env.losses or {}) if self.env else {}
-        # Live iteration (loop_state seam): the loop passes ``iteration=``,
-        # never ``step=``, so this was a constant 0 and every warm-up-gated
-        # loss stayed shut for the whole run (pitfall #16).
-        loss_output = self.loss_computer.compute(
-            pred=pred_2d,
-            target=tgt_2d,
-            epoch=epoch,
-            iteration=resolve_loop_iteration(self),
-            losses_dict=env_losses,
-        )
-
-        stamp = read_slice_profile_stamp(kwargs.get("batch"))
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        stamp = read_slice_profile_stamp(step.batch)
         if stamp is not None and not getattr(self, "_stamp_logged", False):
             logger.info(
                 "SliceToVolumeStrategy: phase-aligned anchor from slice_profile stamp "
@@ -216,17 +190,35 @@ class SliceToVolumeStrategy(BaseTrainingStrategy):
                 stamp.batch_dim,
             )
             self._stamp_logged = True
-        tp_loss = self._through_plane_consistency(x_hi, input_batch, stamp)
-        iso_loss = self._isotropy_consistency(x_hi, stamp.batch_dim if stamp else 2)
-
-        total = (
-            loss_output.total + self.lambda_through_plane * tp_loss + self.lambda_ortho * iso_loss
+        return PreparedInputs(
+            step.input_batch, batch_context={"target": step.target_batch, "stamp": stamp}
         )
-        out = {"g_total_loss": total}
-        out.update(loss_output.components)
-        out["g_through_plane_consistency"] = tp_loss.detach()
-        out["g_isotropy_consistency"] = iso_loss.detach()
-        return out
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        # The computer grades 4-D: the depth axis (last in a collated [B, C, H, W, D]) joins the batch.
+        (target, pred), _ = fold_depth_into_batch(
+            prepared.batch_context["target"], prediction.output
+        )
+        return LossInputs(pred=pred, target=target)
+
+    _step_computer = own_loss_computer
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            Term("g_through_plane_consistency", self._anchor_term, self.lambda_through_plane),
+            Term("g_isotropy_consistency", self._isotropy_term, self.lambda_ortho),
+        )
+
+    def _anchor_term(self, ctx: StepContext) -> torch.Tensor:
+        return self._through_plane_consistency(
+            ctx.prediction.output, ctx.step.input_batch, ctx.prepared.batch_context["stamp"]
+        )
+
+    def _isotropy_term(self, ctx: StepContext) -> torch.Tensor:
+        stamp = ctx.prepared.batch_context["stamp"]
+        return self._isotropy_consistency(ctx.prediction.output, stamp.batch_dim if stamp else 2)
 
 
 __all__ = ["SliceToVolumeStrategy"]

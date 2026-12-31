@@ -5,7 +5,6 @@ from spectramr.models.fingerprinting.gen_mrf import (
     ParameterMapper,
     SignalDecoder,
     SignalEncoder,
-    create_gen_mrf,
 )
 
 __all__ = [
@@ -13,5 +12,4 @@ __all__ = [
     "ParameterMapper",
     "SignalDecoder",
     "SignalEncoder",
-    "create_gen_mrf",
 ]

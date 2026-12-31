@@ -19,6 +19,7 @@ from spectramr.config.schemas.training.meta_learning import MetaLearningConfig
 from spectramr.infrastructure.training.strategies.meta_learning_strategy import (
     MetaLearningTrainingStrategy,
 )
+from tests.utils.weight_table_stub import weight_table
 
 
 class MockConfig:
@@ -168,6 +169,7 @@ def mock_env() -> MagicMock:
 
     env.config = config
     env.model_type = "meta_learning"
+    env.losses = {"l1": nn.L1Loss()}
 
     return env
 
@@ -178,6 +180,7 @@ class TestMetaLearningStrategyInitialization:
     def test_initialization_success(self, mock_env):
         """Test successful initialization."""
         strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy._loss_weight_table = weight_table({"l1": 1.0})
 
         assert strategy is not None
         assert strategy.env == mock_env
@@ -185,6 +188,7 @@ class TestMetaLearningStrategyInitialization:
     def test_requires_meta_config(self, mock_env):
         """Test that meta-learning requires specific config."""
         strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy._loss_weight_table = weight_table({"l1": 1.0})
 
         # Verify meta-learning config
         assert hasattr(strategy.env.config.training, "meta_learning")
@@ -198,6 +202,7 @@ class TestMetaLearningLossComputation:
     def test_compute_losses_returns_dict(self, mock_env):
         """Test that _compute_losses_impl returns dict of losses."""
         strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy._loss_weight_table = weight_table({"l1": 1.0})
 
         # Create support and query batches
         batch_size = 4
@@ -221,6 +226,7 @@ class TestMetaLearningAdaptation:
     def test_inner_loop_steps_configured(self, mock_env):
         """Test that inner adaptation steps are configured."""
         strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy._loss_weight_table = weight_table({"l1": 1.0})
 
         num_inner_steps = strategy.env.config.training.meta_learning.num_inner_steps
         assert num_inner_steps > 0
@@ -229,6 +235,7 @@ class TestMetaLearningAdaptation:
     def test_meta_hyperparams_read_training_meta_learning(self, mock_env):
         """The typed ``training.meta_learning`` block is the only home read."""
         strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy._loss_weight_table = weight_table({"l1": 1.0})
         strategy.env.config = MockConfig(
             model=MockConfig(model_kwargs={}, adaptation_config=None),
             training=MockConfig(
@@ -240,6 +247,7 @@ class TestMetaLearningAdaptation:
 
     def test_meta_hyperparams_default_when_block_absent(self, mock_env):
         strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy._loss_weight_table = weight_table({"l1": 1.0})
         strategy.env.config = MockConfig(
             model=MockConfig(model_kwargs={}, adaptation_config=None),
             training=MockConfig(meta_learning=None),
@@ -250,6 +258,7 @@ class TestMetaLearningAdaptation:
     @pytest.mark.parametrize("key", ["meta_lr_inner", "inner_steps", "adaptation_lr", "first_order"])
     def test_model_level_alias_spelling_is_refused(self, mock_env, key):
         strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy._loss_weight_table = weight_table({"l1": 1.0})
         strategy.env.config = MockConfig(
             model=MockConfig(model_kwargs={key: 3}),
             training=MockConfig(meta_learning=None),
@@ -260,6 +269,7 @@ class TestMetaLearningAdaptation:
 
     def test_model_adaptation_config_is_refused(self, mock_env):
         strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy._loss_weight_table = weight_table({"l1": 1.0})
         strategy.env.config = MockConfig(
             model=MockConfig(model_kwargs={}, adaptation_config={"adaptation_lr": 0.1}),
             training=MockConfig(meta_learning=None),
@@ -294,6 +304,7 @@ class TestMetaLearningFailLoud:
         mock_env.models = {"generator": mock_env.generator}
 
         strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy._loss_weight_table = weight_table({"l1": 1.0})
         out = strategy._compute_losses_impl(
             input_batch=torch.randn(4, 1, 8, 8),
             target_batch=torch.randn(4, 1, 8, 8),
@@ -326,6 +337,7 @@ class TestMetaLearningFailLoud:
         mock_env.generator = _Wrapper(_MaskModel())
         mock_env.models = {"generator": mock_env.generator}
         strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy._loss_weight_table = weight_table({"l1": 1.0})
         x = torch.randn(4, 1, 8, 8)
         bare = BatchAdapter.from_dict({"input": x, "target": x})
         with pytest.raises(ValueError, match="sampling mask"):
@@ -340,6 +352,7 @@ class TestMetaLearningFailLoud:
         mock_env.generator = model
         mock_env.models = {"generator": model}
         strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy._loss_weight_table = weight_table({"l1": 1.0})
         out = strategy._compute_losses_impl(
             input_batch=torch.randn(4, 1, 8, 8), target_batch=torch.randn(4, 1, 8, 8), epoch=0
         )
@@ -350,6 +363,7 @@ class TestMetaLearningFailLoud:
     def test_raises_on_batch_size_one(self, mock_env):
         """batch_size < 2 cannot be split into support/query — must raise."""
         strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy._loss_weight_table = weight_table({"l1": 1.0})
         with pytest.raises(ValueError, match="batch_size >= 2"):
             strategy._compute_losses_impl(
                 input_batch=torch.randn(1, 1, 8, 8),
@@ -417,6 +431,7 @@ class TestMetaLearningUnwrapsWrapper:
         mock_env.generator = _DDPLike(_Inner())
         mock_env.models = {"generator": mock_env.generator}
         strategy = MetaLearningTrainingStrategy(env=mock_env)
+        strategy._loss_weight_table = weight_table({"l1": 1.0})
         x = torch.randn(4, 1, 8, 8)
         out = strategy._compute_losses_impl(input_batch=x, target_batch=x, epoch=0)
         assert out["g_total_loss"].requires_grad

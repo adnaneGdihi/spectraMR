@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from spectramr.models.factories.model_factory import ModelFactory
+from spectramr.models.construction.lookup import generator_class
 from spectramr.models.generators.convolution_variants import EnhancedUNet, UNetRecon
 from spectramr.models.init_registry import populate_model_registry
 from spectramr.models.registry import MODEL_REGISTRY
@@ -22,7 +22,7 @@ def _registry():
 
 
 def _factory_class(name: str):
-    return ModelFactory()._registry._generators.get(name)
+    return generator_class(name)
 
 
 class TestSEResidualUNetName:

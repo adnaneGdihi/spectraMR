@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 
 from spectramr.core.parameter_free import (
+    class_is_parameter_free,
     declares_parameter_free,
     require_no_optimizer_model,
     require_parameter_free_run,
@@ -136,3 +137,8 @@ def test_a_network_emptied_by_zero3_is_not_parameter_free() -> None:
         cast(Any, p).ds_numel = p.numel()
         p.data = torch.empty(0)
     assert declares_parameter_free(net) is False
+
+
+def test_the_class_answers_before_a_model_is_built() -> None:
+    assert class_is_parameter_free(_Solver)
+    assert not class_is_parameter_free(nn.Conv2d) and not class_is_parameter_free(None)

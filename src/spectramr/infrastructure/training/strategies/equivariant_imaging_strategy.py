@@ -53,7 +53,11 @@ from spectramr.infrastructure.physics.multicoil_ei_operator import (
     MulticoilEIOperator,
 )
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
-from spectramr.infrastructure.training.strategies.equivariant_imaging_init import configure
+from spectramr.infrastructure.training.strategies.equivariant_imaging_init import (
+    anchor_loss,
+    config_required_losses,
+    configure,
+)
 from spectramr.infrastructure.training.strategies.equivariant_imaging_metrics import (
     context_metric_kspace,
     scoring_transform,
@@ -65,8 +69,11 @@ from spectramr.infrastructure.training.strategies.equivariant_imaging_ops import
     model_domains,
 )
 from spectramr.infrastructure.training.strategies.equivariant_imaging_step import (
-    compute_losses,
     consistency_term,
+    own_terms,
+    step_inputs,
+    step_prediction,
+    step_reporters,
     validation_loss,
 )
 from spectramr.infrastructure.training.strategies.reconstruction import (
@@ -74,11 +81,14 @@ from spectramr.infrastructure.training.strategies.reconstruction import (
 )
 from spectramr.infrastructure.training.strategies.validation_chunking import reconstruction_output
 from spectramr.models.losses.equivariant_recon_loss import EquivariantSSLReconLoss
+from spectramr.models.losses.registry import create_loss
+
+from .engine.inline_objective import InlineObjectiveMixin
 
 logger = logging.getLogger(__name__)
 
 
-class EquivariantImagingStrategy(ReconstructionTrainingStrategy):
+class EquivariantImagingStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     r"""Self-supervised reconstruction via Equivariant Imaging.
 
     Reuses the reconstruction plumbing (k-space → image conversion, generator
@@ -99,6 +109,9 @@ class EquivariantImagingStrategy(ReconstructionTrainingStrategy):
     #: truth is used, so no declared image loss can be or is computed.
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = False
+    folded_loss_lists: ClassVar[frozenset[str] | None] = frozenset()  # no list is folded
+    config_required_losses = classmethod(config_required_losses)
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"masked_kspace_l2"})
     _ZF_BASELINE_METRICS: ClassVar[tuple[str, ...]] = (
         *ReconstructionTrainingStrategy._ZF_BASELINE_METRICS,
         *ReconstructionTrainingStrategy._ZF_OBJECT_METRICS,
@@ -153,7 +166,7 @@ class EquivariantImagingStrategy(ReconstructionTrainingStrategy):
             if isinstance(fn, EquivariantSSLReconLoss):
                 return fn
         if self._owned_ei_loss is None:
-            self._owned_ei_loss = EquivariantSSLReconLoss(norm="l2")
+            self._owned_ei_loss = create_loss("equivariant_ssl_recon", norm="l2")
         return self._owned_ei_loss
 
     @classmethod
@@ -201,14 +214,9 @@ class EquivariantImagingStrategy(ReconstructionTrainingStrategy):
                 input_batch, batch_context = mc.prepare(batch_context, input_batch)
         return super()._prepare_generator_inputs(batch_context, input_batch, validation=validation)
 
-    def _anchor_weight(self) -> float:
-        """The declared weight of ``masked_kspace_l2`` at the live iteration."""
-        if "masked_kspace_l2" not in self._weight_table:
-            raise ValueError(
-                "measurement_target: alternate_repetition scores the declared "
-                "masked_kspace_l2, and the loss-weight table has no entry for it."
-            )
-        return self._live_loss_weight("masked_kspace_l2")
+    @property
+    def _anchor_loss(self) -> str:
+        return anchor_loss(self.measurement_target, self._gsure is not None)
 
     def _validation_forward(
         self, input_batch: torch.Tensor, batch_context: dict[str, Any], **kwargs: Any
@@ -254,16 +262,8 @@ class EquivariantImagingStrategy(ReconstructionTrainingStrategy):
             metrics.update(zero_filled_context_metrics(computer, context, target_batch, mc, batch_data))
         return metrics
 
-    def _consistency_term(
-        self,
-        raw_output: torch.Tensor,
-        x_hat: torch.Tensor,
-        batch_context: dict[str, Any],
-        target_batch: torch.Tensor,
-        support: torch.Tensor | None,
-    ) -> torch.Tensor:
-        """The measurement anchor, one owner for the training step and validation's ``val_loss``."""
-        return consistency_term(self, raw_output, x_hat, batch_context, target_batch, support)
+    #: The measurement anchor, one owner for the training step and validation's ``val_loss``.
+    _consistency_term = consistency_term
 
     def _validation_loss(
         self,
@@ -281,14 +281,11 @@ class EquivariantImagingStrategy(ReconstructionTrainingStrategy):
         mask_c = mask if mask.is_complex() else mask.to(torch.complex64)
         return MulticoilEIOperator.resolve(self.multicoil_operator, batch_context, mask_c)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        return compute_losses(self, input_batch, target_batch, epoch, **kwargs)
+    _step_inputs = step_inputs
+    _step_prediction = step_prediction
+
+    _own_terms = own_terms
+    _step_reporters = step_reporters
 
 
 __all__ = ["EquivariantImagingStrategy", "equivariant_imaging_branches"]

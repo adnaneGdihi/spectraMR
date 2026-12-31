@@ -9,6 +9,7 @@ import torch
 from spectramr.data.batch_types import BatchAdapter, TrainingBatch, reject_targetless_samples
 from spectramr.data.collation.device_lift import lift_on_device
 from spectramr.data.index.quantitative_records import INPUT_MAP_KEYS
+from spectramr.data.layout import ROUTE_LAYOUTS
 from spectramr.models.registry_capability_queries import resolve_model_spatial_dims
 
 #: Per-sample fields the Pattern-A validation seam may forward to a strategy's
@@ -140,6 +141,11 @@ def _contrast_per_slice(fields: dict[str, Any], raw_input: Any, flat_input: Any)
     }
 
 
+def keeps_validation_depth(strategy: Any) -> bool:
+    """Whether the strategy declares ``validation_keeps_depth``: it scores whole volumes."""
+    return getattr(type(strategy), "validation_keeps_depth", False)
+
+
 def _input_maps_per_slice(fields: dict[str, Any], config: Any) -> dict[str, Any]:
     """The maps a fit reads per voxel, in the layout of the flattened, padded input."""
     present = [k for k in INPUT_MAP_KEYS.values() if isinstance(fields.get(k), torch.Tensor)]
@@ -149,19 +155,28 @@ def _input_maps_per_slice(fields: dict[str, Any], config: Any) -> dict[str, Any]
     return {key: _square_pad(_depth_into_batch(fields[key], dims), config) for key in present}
 
 
-def _flatten_validation_fields(val_batch: Any, config: Any) -> None:
+def _flatten_validation_fields(val_batch: Any, config: Any, strategy: Any) -> None:
     """Apply the validation preprocessing to ``val_batch`` in place.
 
     ``input`` and ``target`` get ``_preprocess_validation_tensor`` (ComplexGuard,
     5D->4D, square pad). Each volume side field matching the input's spatial shape
     (mask, coil maps, marker, ...) gets the same depth flatten and square pad, so it
     stays aligned with the input, and each volume's contrast id is repeated per slice. A fit's
-    input maps are aligned too when the batch carries them in ``metadata``.
+    input maps are aligned too when the batch carries them in ``metadata``. An item of a
+    route whose layout ``names_its_axes`` is left as loaded. A strategy that keeps depth gets
+    no depth flatten, and its side fields stay as loaded.
     """
+    data = getattr(config, "data", None)
+    layout = ROUTE_LAYOUTS.get(getattr(data, "dataset_type", None))
+    if layout is not None and layout.names_its_axes:
+        return
+    keep_depth = keeps_validation_depth(strategy)
     if isinstance(val_batch, TrainingBatch):
         raw_input = val_batch.input
-        val_batch.input = _preprocess_validation_tensor(raw_input, config)
-        val_batch.target = _preprocess_validation_tensor(val_batch.target, config)
+        val_batch.input = _preprocess_validation_tensor(raw_input, config, keep_depth)
+        val_batch.target = _preprocess_validation_tensor(val_batch.target, config, keep_depth)
+        if keep_depth:
+            return
         val_batch.mask = _align_side_field(val_batch.mask, raw_input, config)
         val_batch.coil_maps = _align_side_field(val_batch.coil_maps, raw_input, config)
         val_batch.metadata = {
@@ -173,14 +188,15 @@ def _flatten_validation_fields(val_batch: Any, config: Any) -> None:
         raw_input = val_batch.get("input")
         for key, value in list(val_batch.items()):
             if key in ("input", "target"):
-                val_batch[key] = _preprocess_validation_tensor(value, config)
-            else:
+                val_batch[key] = _preprocess_validation_tensor(value, config, keep_depth)
+            elif not keep_depth:
                 val_batch[key] = _align_side_field(value, raw_input, config)
         val_batch.update(_contrast_per_slice(val_batch, raw_input, val_batch.get("input")))
-        val_batch.update(_input_maps_per_slice(val_batch, config))
+        if not keep_depth:
+            val_batch.update(_input_maps_per_slice(val_batch, config))
 
 
-def _preprocess_validation_tensor(t: Any, config: Any) -> Any:
+def _preprocess_validation_tensor(t: Any, config: Any, keep_depth: bool = False) -> Any:
     """Validation tensor prep: ComplexGuard → 5D→4D (2D nets only) → square-pad.
 
     The 5D→4D depth-into-batch flatten targets 2D networks. Volumetric models
@@ -203,17 +219,21 @@ def _preprocess_validation_tensor(t: Any, config: Any) -> Any:
             B, C, H, W, D = t.shape
             t = torch.stack([t.real, t.imag], dim=2).view(B, C * 2, H, W, D)
     # 2. 5D→4D for 2D networks only (volumetric spatial_dims==3 keeps depth).
-    t = _depth_into_batch(t, _validation_spatial_dims(config))
+    if not keep_depth:
+        t = _depth_into_batch(t, _validation_spatial_dims(config))
     # 3. Square dimension padding (for Hilbert) — use data/patch dims.
-    return _square_pad(t, config)
+    return _square_pad(t, config, volumes=keep_depth)
 
 
-def _square_pad(t: torch.Tensor, config: Any) -> torch.Tensor:
-    """Pad a 4-D validation tensor, centred, up to the training crop ``patch_size[:2]``."""
+def _square_pad(t: torch.Tensor, config: Any, *, volumes: bool = False) -> torch.Tensor:
+    """Pad H and W, centred, up to the training crop ``patch_size[:2]``.
+
+    A 5-D ``[B, C, H, W, D]`` tensor is padded only when ``volumes``: a 3-D network takes its own grid.
+    """
     data_cfg = getattr(config, "data", None)
-    if t.ndim != 4 or data_cfg is None:
+    if t.ndim != (5 if volumes else 4) or data_cfg is None:
         return t
-    _, _, H, W = t.shape
+    H, W = t.shape[2:4]
     target_size = None
     if (
         data_cfg.sampling.patch_size
@@ -226,9 +246,10 @@ def _square_pad(t: torch.Tensor, config: Any) -> torch.Tensor:
         pad_h = max(0, target_size[0] - H)
         pad_w = max(0, target_size[1] - W)
         if pad_h > 0 or pad_w > 0:
-            t = torch.nn.functional.pad(
-                t, (pad_w // 2, pad_w - pad_w // 2, pad_h // 2, pad_h - pad_h // 2)
-            )
+            pad = (pad_w // 2, pad_w - pad_w // 2, pad_h // 2, pad_h - pad_h // 2)
+            if volumes:  # depth, the last axis, stays
+                pad = (0, 0, *pad)
+            t = torch.nn.functional.pad(t, pad)
     return t
 
 

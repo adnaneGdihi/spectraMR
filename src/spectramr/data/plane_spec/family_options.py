@@ -229,6 +229,11 @@ def flow_synthetic_blocks(data: Any) -> tuple[Any, Any]:
             "dataset_type 'flow_synthetic' reads venc and the encoding scheme from "
             "data.phase_contrast; set data.phase_contrast.enabled: true"
         )
+    if pc.encoding_scheme != "four_point_reference":
+        raise ValueError(
+            "dataset_type 'flow_synthetic' encodes four_point_reference; "
+            f"data.phase_contrast.encoding_scheme: {pc.encoding_scheme} is served by scanner_twin"
+        )
     declared = [
         f"data.source.{name}"
         for name in ("index_path", "validation_index_path", "test_index_path")

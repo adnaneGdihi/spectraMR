@@ -14,11 +14,14 @@ from spectramr.data.collation.unpad import split_padded_batches
 from spectramr.data.plane.device_chain import chain_on_device
 from spectramr.infrastructure.logging.progress import make_progress
 from spectramr.infrastructure.training.validation_rows import batch_identifiers, expand_depth
+from spectramr.infrastructure.training.whole_items import images_as_rows, reads_whole_scans
+from spectramr.models.registry_capability_queries import resolve_model_spatial_dims
 from spectramr.pipelines.training.loop.device_feed import open_feed
 from spectramr.pipelines.training.validation.aggregation import (
     _accumulate_finite_metrics,
     _validation_batch_sample_count,
 )
+from spectramr.pipelines.training.validation.real import REAL_VAL_SPLIT
 from spectramr.pipelines.training.validation.setup import _cap_validation_loader
 from spectramr.pipelines.training.validation.staging import (
     _batch_field,
@@ -26,6 +29,7 @@ from spectramr.pipelines.training.validation.staging import (
     _stage_validation_batch,
     _unpack_validation_pair,
     _with_input,
+    keeps_validation_depth,
 )
 from spectramr.pipelines.training.validation.twin import _twin_feed
 from spectramr.pipelines.training.validation.visual_capture import capture_visual_samples
@@ -33,14 +37,17 @@ from spectramr.pipelines.training.validation.visual_capture import capture_visua
 logger = logging.getLogger(__name__)
 
 
-def _scored_rows(batches, *, per_slice: bool):
+def _scored_rows(batches, *, per_slice: bool, whole_scans: bool = False):
     """``batches`` cut into what is scored one at a time.
 
     Volumes of unequal extent arrive zero-padded to the largest; scoring them per sample keeps
     fabricated slices out of the pass (``collation.unpad``). ``per_slice`` also cuts a volume into
-    its slices, so a metric row is a slice (``validation_rows.expand_depth``).
+    its slices, so a metric row is a slice (``validation_rows.expand_depth``); ``whole_scans`` keeps
+    the images of a scan in one batch, as rows (``whole_items.images_as_rows``).
     """
     batches = split_padded_batches(batches)
+    if whole_scans:
+        return images_as_rows(batches)
     return expand_depth(batches) if per_slice else batches
 
 
@@ -85,17 +92,26 @@ def run_validation_batches(
         # below; `i` then counts what was scored without shortening the pass.
         if _max_val_batches is not None:
             _val_loader = _cap_validation_loader(_val_loader, _max_val_batches, _cap_scope)
+        # A 3-D model or a strategy that keeps depth takes whole volumes: its rows are per volume.
+        per_slice = (
+            batch_rows is not None
+            and resolve_model_spatial_dims(pipeline.config.model) != 3
+            and not keeps_validation_depth(strategy)
+        )
+        whole_scans = reads_whole_scans(pipeline.config)
+        _cuts_depth = per_slice or whole_scans
+        cut = functools.partial(_scored_rows, per_slice=per_slice, whole_scans=whole_scans)
         # A device transform chain sees whole loader batches, so its rows are cut after the feed.
         _rows_after_feed = chain_on_device(_source_loader)
         if not _rows_after_feed:
-            _val_loader = _scored_rows(_val_loader, per_slice=batch_rows is not None)
+            _val_loader = cut(_val_loader)
         if batch_rows is not None:
             # A batch of several slices is scored per slice too, one row each.
             _cap_scope.enter_context(per_sample_scores())
         # Closed with the pass, so a capped or failed pass leaves no copy running ahead.
         _sized = hasattr(_val_loader, "__len__") and not _rows_after_feed
         _total = len(_val_loader) if _sized else None
-        _val_loader = open_feed(
+        _val_feed = open_feed(
             _val_loader,
             pipeline.device,
             vp._device_prefetch,
@@ -103,9 +119,8 @@ def run_validation_batches(
             owner=pipeline,
             volumes_ahead=False,
         )
-        _cap_scope.callback(_val_loader.close)
-        if _rows_after_feed:
-            _val_loader = _scored_rows(_val_loader, per_slice=batch_rows is not None)
+        _cap_scope.callback(_val_feed.close)
+        _val_loader = cut(_val_feed) if _rows_after_feed else _val_feed
         i = -1  # counted by hand: enumerate would hold the last row until it has the next
         for val_batch in make_progress(
             cpu_meter.waited(_val_loader, "loader"),
@@ -115,13 +130,15 @@ def run_validation_batches(
             leave=False,
         ):
             i += 1
+            if split == REAL_VAL_SPLIT:  # not served by the mixed loader that marks real batches
+                val_batch = pipeline.data_loaders["train"].mark_real(val_batch)
             _layout_check = getattr(pipeline, "batch_layout_check", None)
             if i == 0 and _layout_check is not None:
                 _layout_check.observe(
                     split,
                     val_batch,
                     wrappers=("split_padded_batches",)
-                    + (("expand_depth",) if batch_rows is not None else ()),
+                    + (("expand_depth",) if _cuts_depth else ()),
                 )
             try:
                 val_batch = _stage_validation_batch(val_batch, strategy, _batch_axes)
@@ -132,7 +149,7 @@ def run_validation_batches(
                     else None
                 )
                 # Validation Preprocessing (ComplexGuard + 5D->4D + Square Padding).
-                _flatten_validation_fields(val_batch, pipeline.config)
+                _flatten_validation_fields(val_batch, pipeline.config, strategy)
                 _val_input, _val_target = _unpack_validation_pair(strategy, val_batch)
 
                 _sink = getattr(strategy, "_per_case_metric_sink", None)

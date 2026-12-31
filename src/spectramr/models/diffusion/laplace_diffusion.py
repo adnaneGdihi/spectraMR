@@ -27,16 +27,17 @@ class LaplaceDiffusion(Diffusion):
         scale_tensor = torch.tensor(2.0, device=device)
         self.laplace_scale = 1.0 / torch.sqrt(scale_tensor)
 
+    def forward_noise(self, like: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        """Zero-mean, unit-variance Laplace noise; the law is the same at every ``t``."""
+        zero = torch.tensor(0.0, device=like.device)
+        # Argument validation would read the scale back to the host on every step.
+        law = Laplace(zero, self.laplace_scale.to(like.device), validate_args=False)
+        return law.sample(like.shape)
+
     def q_sample(self, x_start, t, noise=None):
         """Forward process: add standardized Laplace noise to the image."""
         if noise is None:
-            # Create a Laplace distribution with loc=0 and scale=1/sqrt(2)
-            # for unit variance
-            laplace_dist = Laplace(
-                torch.tensor(0.0, device=x_start.device),
-                self.laplace_scale.to(x_start.device),
-            )
-            noise = laplace_dist.sample(x_start.shape)
+            noise = self.forward_noise(x_start, t)
 
         # Use the standard DDPM noising formula, but with our Laplace noise
         sqrt_alphas_cumprod_t = self._extract(

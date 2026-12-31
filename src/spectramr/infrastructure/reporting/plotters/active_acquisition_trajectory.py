@@ -19,11 +19,18 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import pandas as pd
 
+from spectramr.infrastructure.reporting.legend import (
+    arm_palette,
+    collect_handles,
+    reserve_legend_space,
+    shared_legend,
+    sparse_ticks,
+)
 from spectramr.infrastructure.reporting.metadata import (
     RunMetadata,
     stamp_figure,
 )
-from spectramr.infrastructure.reporting.style import colour_for, save_plot, use_default_style
+from spectramr.infrastructure.reporting.style import column_width, save_plot, use_default_style
 
 logger = logging.getLogger(__name__)
 
@@ -105,27 +112,29 @@ def make(
         return None
 
     use_default_style()
-    fig, ax = plt.subplots(figsize=(4.0, 3.0))
+    fig, ax = plt.subplots(figsize=(column_width("single"), 2.3))
+    palette = arm_palette([str(p) for p in data["policy"].unique()])
     for policy, sub in data.groupby("policy"):
         sub_sorted = sub.sort_values("step")
         ax.plot(
             sub_sorted["step"].to_numpy(),
             sub_sorted["psnr_db"].to_numpy(),
             label=str(policy),
-            color=colour_for(str(policy)),
+            color=palette[str(policy)],
             linewidth=1.4,
             marker="o",
             markersize=3,
         )
-    ax.set_xlabel("Acquisition step")
+    ax.set_xlabel("acquisition step")
     ax.set_ylabel("PSNR (dB)")
-    ax.set_title("IB active acquisition — reconstruction quality vs. step")
-    ax.legend(loc="lower right", fontsize=7, frameon=True)
-    ax.grid(True, alpha=0.3)
+    ax.set_title("Reconstruction quality as lines are acquired")
+    sparse_ticks(ax)
+    if len(palette) > 1:
+        shared_legend(fig, *collect_handles([ax]))
 
     if metadata is not None:
         stamp_figure(fig, metadata)
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, reserve_legend_space(fig), 1, 1))
     return save_plot(fig, out_path, formats=formats, dpi=dpi, metadata=metadata)
 
 

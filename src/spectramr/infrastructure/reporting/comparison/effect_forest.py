@@ -17,7 +17,9 @@ import pandas as pd
 from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator
 
+from ..legend import reserve_legend_space
 from ..metadata import RunMetadata
+from ..palette import MUTED, REFERENCE
 from ..style import colour_for
 from ._grid import MAX_PANELS, new_grid, write_chunks
 from .metric_bars import _label
@@ -52,9 +54,9 @@ def _draw(chunk: list[str], paired: pd.DataFrame, arms: list[str], baseline: str
                 capsize=2,
                 lw=0.9,
             )
-        ax.axvline(0.0, color="#555555", lw=0.7)
+        ax.axvline(0.0, color=REFERENCE, lw=0.7)
         ax.set_yticks(range(len(rows)))
-        ax.set_yticklabels(rows, fontsize=6)
+        ax.set_yticklabels(rows)
         ax.set_ylim(-0.6, len(rows) - 0.4)
         ax.invert_yaxis()
         scale = one["scale"].iloc[0] if len(one) else "metric"
@@ -62,18 +64,18 @@ def _draw(chunk: list[str], paired: pd.DataFrame, arms: list[str], baseline: str
         ax.ticklabel_format(axis="x", style="sci", scilimits=(-2, 3), useMathText=True)
         ax.set_xlabel(_label(metric) + (" (1/N_eq)" if "1/N_eq" in scale else ""))
     handles = [
-        Line2D([], [], marker="o", ls="", color="#444444", label="validation"),
-        Line2D([], [], marker="s", ls="", color="#444444", label="inference"),
-        Line2D([], [], marker="o", ls="", color="#444444", label="filled: p < 0.05"),
-        Line2D([], [], marker="o", ls="", color="#444444", mfc="none", label="hollow: not"),
+        Line2D([], [], marker="o", ls="", color=MUTED, label="validation"),
+        Line2D([], [], marker="s", ls="", color=MUTED, label="inference"),
+        Line2D([], [], marker="o", ls="", color=MUTED, label="filled: p < 0.05"),
+        Line2D([], [], marker="o", ls="", color=MUTED, mfc="none", label="hollow: not"),
     ]
-    fig.legend(handles=handles, loc="lower center", ncol=4, frameon=False, fontsize="x-small")
+    fig.legend(handles=handles, loc="lower center", ncol=4, frameon=False, fontsize="small")
     fig.suptitle(
         f"difference = arm minus {baseline}; bars: bootstrap 95 % interval of the mean "
         "paired difference; p is Holm-adjusted within a declared family, else uncorrected",
-        fontsize="x-small",
+        fontsize="small",
     )
-    fig.tight_layout(rect=(0, 0.07, 1, 0.95))
+    fig.tight_layout(rect=(0, reserve_legend_space(fig), 1, 1))
     return fig
 
 

@@ -15,7 +15,9 @@ from typing import Any
 import numpy as np
 
 from spectramr.config.schemas.data import ModeOutputSchema, OutputChannelSchema
+from spectramr.data.plane.writers.dicom_series import write_prediction_series
 from spectramr.data.plane.writers.service import WRITER
+from spectramr.data.readers.dicom_volumes import DicomSource
 
 __all__ = ["OutputWriter", "write_output"]
 
@@ -74,6 +76,8 @@ class OutputWriter:
         self.config = config
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        #: ``format: dicom``: what the library reports per series (UID, quantisation), for provenance.
+        self.dicom_reports: list[dict[str, Any]] = []
 
     def write(
         self,
@@ -100,8 +104,12 @@ class OutputWriter:
         affine: np.ndarray | None = None,
         idx: int = 0,
         extra_placeholders: dict[str, Any] | None = None,
+        source: DicomSource | None = None,
     ) -> list[tuple[Path, np.ndarray]]:
-        """Write one prediction and return each path with the array it holds."""
+        """Write one prediction and return each path with the array it holds.
+
+        ``source`` is the DICOM volume the input came from; only a DICOM output reads it.
+        """
         volume = _to_numpy(tensor)
         if volume.ndim < 3:
             raise ValueError(f"OutputWriter expects at least 3D arrays; got shape {volume.shape}.")
@@ -133,11 +141,13 @@ class OutputWriter:
                 name = self._resolve_filename(
                     subject_id, file_id, channel.name, idx, extra_placeholders
                 )
-                paths_written.append((self._write_one(name, transformed, affine), transformed))
+                written = self._write_one(name, transformed, affine, channel.name, source)
+                paths_written.append((written, transformed))
         else:
             name = self._resolve_filename(subject_id, file_id, "pred", idx, extra_placeholders)
             transformed = WRITER.cast(volume, "float32")
-            paths_written.append((self._write_one(name, transformed, affine), transformed))
+            written = self._write_one(name, transformed, affine, "", source)
+            paths_written.append((written, transformed))
         return paths_written
 
     def _resolve_filename(
@@ -159,15 +169,32 @@ class OutputWriter:
         return self.config.filename_template.format(**placeholders)
 
     def _path(self, basename: str) -> Path:
-        return self.output_dir / f"{basename}{self._extension_for_format()}"
+        return self.output_dir / f"{basename}{self.extension}"
 
-    def _write_one(self, basename: str, volume: np.ndarray, affine: np.ndarray | None) -> Path:
+    def _write_one(
+        self,
+        basename: str,
+        volume: np.ndarray,
+        affine: np.ndarray | None,
+        channel: str,
+        source: DicomSource | None,
+    ) -> Path:
         path = self._path(basename)
+        if self.config.format == "dicom":
+            identity = self.config.dicom_identity
+            self.dicom_reports.append(
+                write_prediction_series(
+                    path, volume, affine, channel=channel, source=source, identity=identity
+                )
+            )
+            return path
         WRITER.write_volume(path, volume, affine)
         return path
 
-    def _extension_for_format(self) -> str:
-        return {"nifti": ".nii.gz", "h5": ".h5", "npy": ".npy"}[self.config.format]
+    @property
+    def extension(self) -> str:
+        """What the name of every output ends in; none for a DICOM folder."""
+        return {"nifti": ".nii.gz", "h5": ".h5", "npy": ".npy", "dicom": ""}[self.config.format]
 
 
 def write_output(

@@ -10,10 +10,9 @@ import torch
 from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.field_wiener_strategy import (
     FieldWienerStrategy,
-    compute_field_wiener_loss,
 )
 from spectramr.models.generators.field_wiener_net import FieldWienerNet
-from tests.utils.weight_table_stub import weight_table
+from tests.unit.infrastructure.training.strategies._inline_step import inline_step, inline_strategy
 
 
 def _net() -> FieldWienerNet:
@@ -28,10 +27,16 @@ def _batch() -> dict:
     }
 
 
+def _step(model, batch: dict, **attrs) -> dict:
+    """One production step at l1 weight 1.0."""
+    attrs = {"_fw_source_field": None, **attrs}
+    return inline_step(inline_strategy(FieldWienerStrategy, model, {"l1": 1.0}, **attrs), batch)
+
+
 def test_loss_keys_and_finite() -> None:
-    out = compute_field_wiener_loss(_net(), _batch())
-    assert {"loss_total", "loss_l1"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _step(_net(), _batch())
+    assert {"g_total_loss", "loss_l1"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_builder_image_losses_folded_via_seam() -> None:
@@ -41,27 +46,26 @@ def test_builder_image_losses_folded_via_seam() -> None:
     from spectramr.models.losses.charbonnier_loss import CharbonnierLoss
     from spectramr.models.losses.hfen_loss import HFENLoss
 
-    strat = object.__new__(FieldWienerStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(
-        generator=_net(), losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()})
-    strat.config = types.SimpleNamespace(losses=types.SimpleNamespace(
-        image_losses=[{"name": "l1", "weight": 1.0}, {"name": "hfen", "weight": 0.2}],
-        kspace_losses=[], complex_losses=[]))
-    strat._fw_lambda_l1 = 1.0
+    strat = inline_strategy(
+        FieldWienerStrategy,
+        _net(),
+        {"l1": 1.0, "hfen": 0.2},
+        losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()},
+        _fw_source_field=None,
+    )
 
     tb = BatchAdapter.from_dict(_batch())
     out = strat._compute_losses_impl(
         input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
     assert "loss_builder_aux" in out and "loss_hfen" in out
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
     assert "prediction" not in out and "target_image" not in out
 
 
 def test_loss_requires_field_strength() -> None:
     batch = {"input": torch.rand(2, 1, 32, 32), "target": torch.rand(2, 1, 32, 32)}
     with pytest.raises(ValueError, match="field_strength"):
-        compute_field_wiener_loss(_net(), batch)
+        _step(_net(), batch)
 
 
 def test_loss_reduces() -> None:
@@ -73,39 +77,22 @@ def test_loss_reduces() -> None:
     out = None
     for _ in range(40):
         opt.zero_grad(set_to_none=True)
-        out = compute_field_wiener_loss(m, batch)
-        out["loss_total"].backward()
+        out = _step(m, batch)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     from spectramr.data.batch_types import BatchAdapter
 
     tb = BatchAdapter.from_dict(_batch())
-    strat = object.__new__(FieldWienerStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._fw_lambda_l1 = 1.0
-    strat._loss_weight_table = weight_table({"l1": strat._fw_lambda_l1})
+    strat = inline_strategy(FieldWienerStrategy, _net(), {"l1": 1.0}, _fw_source_field=None)
     out = strat._compute_losses_impl(input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
-    assert torch.isfinite(out["loss_total"])
-
-
-def test_compute_losses_rejects_tensor_batch() -> None:
-    strat = object.__new__(FieldWienerStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._fw_lambda_l1 = 1.0
-    strat._loss_weight_table = weight_table({"l1": strat._fw_lambda_l1})
-    with pytest.raises(ValueError, match="mapping batch"):
-        strat._compute_losses_impl(
-            input_batch=torch.rand(2, 1, 16, 16), target_batch=torch.rand(2, 1, 16, 16),
-            epoch=0, batch=torch.rand(2, 1, 16, 16),
-        )
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_validation_forward_in_unit_range() -> None:
@@ -144,8 +131,8 @@ def test_loss_uses_declared_source_field_on_paired_route() -> None:
     # The paired ULF route stamps no per-sample field_strength; the declared 64 mT source
     # field supplies it, so the restorer runs at the stated field rather than raising.
     batch = {"input": torch.rand(2, 1, 32, 32), "target": torch.rand(2, 1, 32, 32)}
-    out = compute_field_wiener_loss(_net(), batch, source_field=0.064)
-    assert torch.isfinite(out["loss_total"])
+    out = _step(_net(), batch, _fw_source_field=0.064)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_validation_forward_uses_declared_source_field() -> None:
@@ -188,7 +175,7 @@ def test_target_conditioned_net_gets_the_batch_target_field() -> None:
             return x
 
     batch = {**_batch(), "field_strength_target": torch.tensor([7.0, 3.0])}
-    compute_field_wiener_loss(_Rec(), batch)
+    _step(_Rec(), batch)
     torch.testing.assert_close(seen[0], torch.tensor([7.0, 3.0]))
     with pytest.raises(ValueError, match="field_strength_target"):
-        compute_field_wiener_loss(_Rec(), _batch())
+        _step(_Rec(), _batch())

@@ -41,6 +41,7 @@ _HEAD_CLAMP_EXEMPT = frozenset(
         "experiment_cross_contrast_kspace_diffusion_noprior_flair.yaml",
         "experiment_cross_contrast_kspace_diffusion_refenc.yaml",
         "experiment_cross_contrast_kspace_diffusion_t2_to_flair.yaml",
+        "experiment_cross_contrast_kspace_diffusion_t2_to_flair_guide_gain.yaml",
     }
 )
 

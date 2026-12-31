@@ -59,6 +59,7 @@ import torch
 
 from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
+from spectramr.infrastructure.training.strategies.mixins.validation import ValidationMixin
 
 # ---------------------------------------------------------------------------
 # Test harness
@@ -128,6 +129,10 @@ class _FakeComputer:
         return current > best
 
 
+class _Host(MetricsMixin, ValidationMixin):
+    """The two mixins ``validation_step`` needs, as every strategy has them."""
+
+
 def _make_mixin(
     *,
     config: Any | None = None,
@@ -142,7 +147,7 @@ def _make_mixin(
     No call to ``MetricsMixin.__init__`` — we bypass it because the
     full strategy initializer requires a complete ``TrainingSettings``.
     """
-    s = MetricsMixin.__new__(MetricsMixin)
+    s: Any = _Host.__new__(_Host)
     s.config = config if config is not None else SimpleNamespace()
     s.device = device or torch.device("cpu")
     s.adapter_chains = {}
@@ -483,7 +488,7 @@ class TestValidateMetricsDomainConsistency:
 
     def test_no_logging_service_is_silent(self) -> None:
         """The method must not crash when no logging_service is wired."""
-        s = MetricsMixin.__new__(MetricsMixin)
+        s: Any = _Host.__new__(_Host)
         # No logging_service attribute — the method should early-return.
         config = SimpleNamespace(
             metrics=SimpleNamespace(domain="image"),

@@ -23,9 +23,11 @@ import pytest
 import torch
 
 from spectramr.config.settings import TrainingSettings
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.stargan_v2_strategy import (
     StarGANv2TrainingStrategy,
 )
+from tests.utils.weight_table_stub import declare
 
 pytestmark = pytest.mark.unit
 
@@ -47,7 +49,7 @@ def minimal_stargan_config() -> TrainingSettings:
     """Tiny frozen ``TrainingSettings`` carrying the four ``losses.gan`` weights the
     StarGAN-v2 strategy reads from the config SSOT (Task 5)."""
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+        data={"loader": {"batch_size": 2}},
         model={
             "model_type": "stargan_v2_generator",
             "in_channels": 1,
@@ -62,7 +64,8 @@ def minimal_stargan_config() -> TrainingSettings:
                 "lambda_cycle": 1.0,
                 "lambda_r1": 1.0,
                 "enable_r1": True,
-            }
+            },
+            "reconstruction": {"warmup_iterations": 0},
         },
     )
 
@@ -78,6 +81,7 @@ def _make_strategy(
     and folds the strategy-owned mapping-network + style-encoder into ``opt_g``.
     """
     strat = StarGANv2TrainingStrategy.__new__(StarGANv2TrainingStrategy)
+    strat.loop_state = LoopState()
     strat._owned_modules, strat._owned_wrappers = {}, {}
     strat.config = config
     gen = disc = opt_g = opt_d = None
@@ -101,7 +105,7 @@ def _make_strategy(
     )
     strat.device = torch.device("cpu")
     strat.setup_models()
-    return strat
+    return declare(strat, adversarial=1.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -248,6 +252,7 @@ def test_setup_models_amp_configures_owned_nets(
     """I2: the strategy-owned mapping-network + style-encoder (built after the base
     ``__init__`` AMP pass) must themselves be AMP-configured in ``setup_models``."""
     strat = StarGANv2TrainingStrategy.__new__(StarGANv2TrainingStrategy)
+    strat.loop_state = LoopState()
     strat._owned_modules, strat._owned_wrappers = {}, {}
     strat.config = minimal_stargan_config
     strat.env = types.SimpleNamespace(
@@ -388,7 +393,7 @@ def test_r1_disabled_when_enable_r1_false() -> None:
     even when ``lambda_r1`` is non-zero — the knob must be read, not silently
     ignored (CLAUDE.md pitfall #15)."""
     config = TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+        data={"loader": {"batch_size": 2}},
         model={"model_type": "stargan_v2_generator", "in_channels": 1, "out_channels": 1},
         optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
@@ -419,7 +424,7 @@ def test_r1_enabled_when_enable_r1_true() -> None:
     """With ``enable_r1: true`` and a positive ``lambda_r1``, the D-step's ``r1``
     metric must be strictly > 0 — the gradient penalty actually fires."""
     config = TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+        data={"loader": {"batch_size": 2}},
         model={"model_type": "stargan_v2_generator", "in_channels": 1, "out_channels": 1},
         optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
@@ -513,7 +518,7 @@ def test_the_lsgan_op_reads_losses_gan_label_smoothing(declared, expected) -> No
     if declared is not None:
         gan["label_smoothing"] = declared
     config = TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+        data={"loader": {"batch_size": 2}},
         model={"model_type": "stargan_v2_generator", "in_channels": 1, "out_channels": 1},
         optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
@@ -535,3 +540,20 @@ def test_entry_kwargs_on_a_block_owned_gan_term_are_refused(name):
 
     with pytest.raises(ConfigurationError, match="inline"):
         reject_kwargs_ignored_by_inline_strategy(StarGANv2TrainingStrategy, name, {"x": 1})
+
+
+def test_validation_is_not_conditioned_on_the_ground_truth(
+    minimal_stargan_config: TrainingSettings,
+) -> None:
+    """The graded image must not depend on the target it is graded against."""
+    strat = _make_strategy(minimal_stargan_config)
+    seen: list[torch.Tensor] = []
+    computer = types.SimpleNamespace(compute=lambda pred, target: (seen.append(pred), {})[1])
+    strat._get_validation_metrics_computer = lambda _config: computer  # ty: ignore[invalid-assignment]
+    batch = _batch()
+    for target in (batch["target"], 1.0 - batch["target"]):
+        strat.validation_step(
+            batch["input"], target, field_strength_target=batch["field_strength_target"],
+            batch={**batch, "target": target},
+        )
+    assert torch.equal(*seen)

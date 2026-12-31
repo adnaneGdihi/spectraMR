@@ -117,12 +117,7 @@ def audit_services(container: Any) -> ServiceAuditResult:
 
     result = ServiceAuditResult(timestamp=datetime.now().isoformat())
 
-    # Required services audited at startup. The list mirrors what
-    # ``bootstrap.build_container`` actually registers — see audit
-    # 15 F2: ``IManifestService`` / ``IModelManagementService`` /
-    # ``IErrorHandlingService`` / ``IModelCompilationService`` /
-    # ``IProfilingService`` used to live here but had no consumer in
-    # the training path, so their registrations were removed.
+    # Mirrors what ``bootstrap.build_container`` registers (audit 15 F2).
     required_services = [
         ("IDeviceService", IDeviceService, True),  # (name, interface, required)
         ("ILoggingService", ILoggingService, True),

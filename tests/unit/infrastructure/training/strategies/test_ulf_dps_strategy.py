@@ -8,25 +8,37 @@ import torch
 
 from spectramr.data.batch_types import BatchAdapter
 from spectramr.infrastructure.training.loop_state import LoopState
-from spectramr.infrastructure.training.strategies.field_guided_diffusion_strategy import (
+from spectramr.infrastructure.training.strategies.eps_matching import (
     make_alphas_cumprod,
 )
 from spectramr.infrastructure.training.strategies.ulf_dps_strategy import (
     UlfDpsStrategy,
-    compute_ulf_dps_loss,
     ulf_dps_sample,
 )
 from spectramr.infrastructure.training.strategies.ulf_lowpass_operator import UlfLowpassOperator
 from spectramr.infrastructure.training.strategies.ulf_map_strategy import ulf_degrade
 from spectramr.models.generators.field_guided_score_unet import FieldGuidedScoreUNet
+from tests.unit.infrastructure.training.strategies._inline_step import inline_step, inline_strategy
 from tests.utils.amp_helper_stub import amp_off_helper
 from tests.utils.config_block_stub import block_stub
 from tests.utils.host_reads import host_reads
+from tests.utils.weight_table_stub import weight_table
 
 
 def _net() -> FieldGuidedScoreUNet:
     # cond_channels=0: unconditional high-field prior (source enters only via DPS).
     return FieldGuidedScoreUNet(cond_channels=0, width=16, time_embedding_dim=16)
+
+
+def _train_strat(model, timesteps: int = 50) -> UlfDpsStrategy:
+    return inline_strategy(
+        UlfDpsStrategy,
+        model,
+        {"eps_matching": 1.0},
+        _dps_timesteps=timesteps,
+        _dps_schedule="cosine",
+        _acp_cache={},
+    )
 
 
 def _batch() -> dict:
@@ -39,15 +51,13 @@ def _batch() -> dict:
 
 
 def test_loss_keys_and_finite() -> None:
-    acp = make_alphas_cumprod(50, "cosine")
-    out = compute_ulf_dps_loss(_net(), _batch(), alphas_cumprod=acp)
-    assert {"loss_total", "loss_eps"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = inline_step(_train_strat(_net()), _batch())
+    assert {"g_total_loss", "loss_eps"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_loss_reduces() -> None:
     torch.manual_seed(0)
-    acp = make_alphas_cumprod(50, "cosine")
     m = _net()
     opt = torch.optim.Adam(m.parameters(), lr=2e-3)
     batch = _batch()
@@ -55,13 +65,13 @@ def test_loss_reduces() -> None:
     out = None
     for _ in range(80):
         opt.zero_grad(set_to_none=True)
-        out = compute_ulf_dps_loss(m, batch, alphas_cumprod=acp)
-        out["loss_total"].backward()
+        out = inline_step(_train_strat(m), batch)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_sample_shape_matches_source() -> None:
@@ -86,7 +96,7 @@ def test_likelihood_guidance_reduces_data_residual() -> None:
     batch = _batch()
     for _ in range(60):
         opt.zero_grad(set_to_none=True)
-        compute_ulf_dps_loss(m, batch, alphas_cumprod=acp)["loss_total"].backward()
+        inline_step(_train_strat(m, 40), batch)["g_total_loss"].backward()
         opt.step()
     m.eval()
     y = torch.rand(1, 1, 16, 16)
@@ -105,6 +115,8 @@ def test_validation_step_end_to_end_no_batch_context_collision() -> None:
     strat = object.__new__(UlfDpsStrategy)
     strat.env = types.SimpleNamespace(generator=m)
     strat.loop_state = LoopState()
+    strat._loss_weight_table = weight_table({"eps_matching": 1.0})
+    strat.device = torch.device("cpu")
     strat.amp_helper = amp_off_helper()
     strat._dps_timesteps = 30
     strat._dps_schedule = "cosine"
@@ -230,21 +242,11 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     # batch=<TrainingBatch>, which is NOT a dict. The original `isinstance(batch, dict)`
     # guard rejected it and crashed every MICCAI arm at step 0; the dict-only helper tests
     # never exercised this path. The guard must accept any mapping exposing .get.
-    import types
-
-    from spectramr.data.batch_types import BatchAdapter
-
     tb = BatchAdapter.from_dict(_batch())
-    strat = object.__new__(UlfDpsStrategy)
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._dps_timesteps = 10
-    strat._dps_schedule = "cosine"
-    strat._acp_cache = {}
-
-    out = strat._compute_losses_impl(
+    out = _train_strat(_net(), 10)._compute_losses_impl(
         input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
     )
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
 
 
 # --- Multi-contrast: contrast_id threaded to the score net (train + DPS sampler) ---
@@ -270,7 +272,7 @@ def test_contrast_id_threaded_train_and_sampling() -> None:
         "contrast_id": cid,
     }
     acp = make_alphas_cumprod(20, "cosine")
-    compute_ulf_dps_loss(spy, batch, alphas_cumprod=acp)
+    inline_step(_train_strat(spy, 20), batch)
     assert seen["cid"] is cid  # training eps-matching threads it
     seen.clear()
     ulf_dps_sample(
@@ -319,9 +321,17 @@ def test_setup_raises_without_ulf_lowpass_block() -> None:
 def test_the_sampler_reads_the_schedule_once_not_per_step() -> None:
     acp, m, y = make_alphas_cumprod(40, "cosine"), _net().eval(), torch.rand(1, 1, 16, 16)
 
-    def run(n: int) -> int:
+    def run(n: int, model=m) -> int:
         return host_reads(
-            lambda: ulf_dps_sample(m, y, torch.tensor([7.0]), alphas_cumprod=acp, n_steps=n)
+            lambda: ulf_dps_sample(model, y, torch.tensor([7.0]), alphas_cumprod=acp, n_steps=n)
         )
 
+    run(3)  # the low-pass filter of this grid is built, and its DC bin read, once per process
     assert run(12) == run(3)
+
+    class _ReadsPerStep(torch.nn.Module):
+        def forward(self, x, *args, **kwargs):
+            x.sum().item()
+            return m(x, *args, **kwargs)
+
+    assert run(12, _ReadsPerStep()) > run(3, _ReadsPerStep())  # planted: one read per step

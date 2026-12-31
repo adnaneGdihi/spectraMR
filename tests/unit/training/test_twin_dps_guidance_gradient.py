@@ -65,9 +65,9 @@ def _identity_tweedie(x_t: torch.Tensor) -> torch.Tensor:
     return x_t
 
 
-def _scaled_tweedie(x_t: torch.Tensor) -> torch.Tensor:
-    """A nonlinear Tweedie estimator (light smoothing) — keeps the chain rule active."""
-    return x_t * (1.0 + 0.1 * x_t.abs().mean())
+def _bending_tweedie(x_t: torch.Tensor) -> torch.Tensor:
+    """A nonlinear estimator that turns phases; a real positive factor would leave the marker loss unchanged."""
+    return x_t + 0.3 * x_t * x_t
 
 
 class TestComputeGuidanceGradient:
@@ -159,11 +159,18 @@ class TestComputeGuidanceGradient:
     ) -> None:
         """Autograd must trace through a nonlinear Tweedie estimator."""
         torch.manual_seed(11)
-        x_t = torch.randn(1, 1, 16, 16, dtype=torch.complex64)
+        x_t = torch.randn(1, 1, 16, 16, dtype=torch.complex128)
         grad_id = twin_dps_stub.compute_guidance_gradient(x_t, _identity_tweedie)
-        grad_scaled = twin_dps_stub.compute_guidance_gradient(x_t, _scaled_tweedie)
-        # The two gradients must differ (different functions of x_t).
-        assert not torch.allclose(grad_id, grad_scaled, atol=1e-4)
+        grad = twin_dps_stub.compute_guidance_gradient(x_t, _bending_tweedie)
+        assert not torch.allclose(grad_id, grad, rtol=1e-2)
+
+        # Along the gradient the marker NLL falls by its squared norm (lambda_M = 1).
+        step = 1e-6 * grad / grad.abs().max()
+        ahead, behind = (
+            twin_dps_stub.marker_score(_bending_tweedie(x_t + s * step)) for s in (1, -1)
+        )
+        expected = -(grad.conj() * step).real.sum()
+        assert ((ahead - behind) / 2).item() == pytest.approx(expected.item(), rel=1e-3)
 
 
 def test_the_marker_template_is_read_once_per_device(twin_dps_stub, monkeypatch) -> None:

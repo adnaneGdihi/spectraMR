@@ -467,6 +467,8 @@ class TestDeclaredKLWeight:
             vae={"enable_kl_annealing": True, "kl_anneal_start": 0.0, "kl_anneal_end": 1.0,
                  "kl_anneal_steps": 100},
             latent=None,
+            strategy_class=None,
+            training_mode=None,
         )
         return UnifiedVAELossComputer(config=cfg, losses=director_losses(cfg))
 

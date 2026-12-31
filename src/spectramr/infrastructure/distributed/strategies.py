@@ -283,7 +283,7 @@ def _wrap_with_distributed_samplers(
     replicas, rank = dp_world_size(), dp_rank()
     plan = require_plan()  # the shuffle must agree across data ranks, so the stream is rank-shared
     # Test is never split: ``final_eval.json`` is written from rank 0's cases.
-    unsharded = {"test"} if shard_val else {"test", "val"}
+    unsharded = {"test"} if shard_val else {"test", "val", "val_real"}
     for split, loader in loaders.items():
         if loader is None:
             continue

@@ -22,10 +22,12 @@ import types
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies import kspace_inr_strategy
 from spectramr.infrastructure.training.strategies.kspace_inr_strategy import (
     KSpaceINRStrategy,
 )
+from tests.utils.weight_table_stub import weight_table, weighted_computer
 
 
 def _make(generator) -> KSpaceINRStrategy:
@@ -36,6 +38,7 @@ def _make(generator) -> KSpaceINRStrategy:
     covered in ``test_kspace_inr_strategy.py``.
     """
     s = object.__new__(KSpaceINRStrategy)
+    s.loop_state, s._loss_weight_table = LoopState(), weight_table({})
     s.env = types.SimpleNamespace(
         generator=generator,
         losses={},
@@ -44,6 +47,7 @@ def _make(generator) -> KSpaceINRStrategy:
     s.device = torch.device("cpu")
     s.inner_steps, s.inner_lr, s.lambda_dc, s.first_order = 1, 1e-3, 1.0, True
     s._grids = {}
+    s.loss_computer = weighted_computer()
     return s
 
 

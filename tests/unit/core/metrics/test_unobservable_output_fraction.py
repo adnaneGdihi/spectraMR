@@ -105,10 +105,3 @@ def test_an_image_in_range_of_the_adjoint_reads_close_to_zero():
     t, e, mask, maps, _ = _problem()
     x_range = ifft2c(mask * fft2c(e))
     assert float(_nu(x_range, fft2c(t) * mask, mask, maps, _tiny_noise())[0]) < 0.05
-
-
-def test_clinical_trust_analyzer_method_name_states_it_is_a_dc_residual():
-    from spectramr.infrastructure.physics.clinical_trust_analyzer import ClinicalTrustAnalyzer
-
-    assert not hasattr(ClinicalTrustAnalyzer, "compute_null_space_residual")
-    assert hasattr(ClinicalTrustAnalyzer, "compute_data_consistency_residual")

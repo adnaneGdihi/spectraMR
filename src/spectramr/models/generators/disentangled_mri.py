@@ -13,12 +13,17 @@ This enables training on UNPAIRED data (T1 from Patient A, T2 from Patient B).
 """
 
 import logging
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.core.volume_layout import (
+    fold_depth_into_batch,
+    mean_over_depth,
+    unfold_depth_from_batch,
+)
 from spectramr.models.constants import (
     BIAS_FIELD_MAX_VALUE,
     BIAS_FIELD_MIN_VALUE,
@@ -117,16 +122,19 @@ class BiasFieldGenerator(nn.Module):
         kernel = kernel / kernel.sum()
         return kernel.view(1, 1, size, size)
 
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, features: torch.Tensor, output_size: tuple[int, int] | None = None
+    ) -> torch.Tensor:
         """Generate bias field from content features.
 
         Args:
             features: [B, C, H_feat, W_feat] content features from encoder
+            output_size: (H, W) of the image the field multiplies; ``output_resolution`` if absent
 
         Returns:
-            bias_field: [B, 1, H_out, W_out] multiplicative field ∈ [0.3, 3.0]"""
+            bias_field: [B, 1, h_out, w_out] multiplicative field ∈ [0.3, 3.0]"""
         B, H_feat, W_feat = features.shape[0], features.shape[2], features.shape[3]
-        H_out, W_out = self.output_resolution
+        h_out, w_out = output_size or self.output_resolution
         device = features.device
 
         if self.order == "polynomial_3":
@@ -134,9 +142,9 @@ class BiasFieldGenerator(nn.Module):
             coeffs = self.poly_head(features)  # [B, 10]
 
             # Create coordinate grids (normalized to [-1, 1])
-            y_coords = torch.linspace(-1, 1, H_out, device=device)
-            x_coords = torch.linspace(-1, 1, W_out, device=device)
-            yy, xx = torch.meshgrid(y_coords, x_coords, indexing="ij")  # [H_out, W_out]
+            y_coords = torch.linspace(-1, 1, h_out, device=device)
+            x_coords = torch.linspace(-1, 1, w_out, device=device)
+            yy, xx = torch.meshgrid(y_coords, x_coords, indexing="ij")  # [h_out, w_out]
 
             # Evaluate 3rd-order polynomial basis
             basis = torch.stack(
@@ -153,15 +161,16 @@ class BiasFieldGenerator(nn.Module):
                     yy**3,  # x³, x²y, xy², y³
                 ],
                 dim=0,
-            )  # [10, H_out, W_out]
+            )  # [10, h_out, w_out]
 
             # Weighted sum: bias_field = Σ coeff_i * basis_i
-            bias_field = torch.einsum("bi,ihw->bhw", coeffs, basis)  # [B, H_out, W_out]
-            bias_field = bias_field.unsqueeze(1)  # [B, 1, H_out, W_out]
+            bias_field = torch.einsum("bi,ihw->bhw", coeffs, basis)  # [B, h_out, w_out]
+            bias_field = bias_field.unsqueeze(1)  # [B, 1, h_out, w_out]
 
-            # Apply Gaussian smoothing to ensure low-frequency
-            padding = self.smoothing_kernel.shape[-1] // 2
-            bias_field = F.conv2d(bias_field, self.smoothing_kernel.to(device), padding=padding)
+            # Edge-replicated padding: zeros would pull the field towards its mid value at the border.
+            pad = self.smoothing_kernel.shape[-1] // 2
+            bias_field = F.pad(bias_field, (pad, pad, pad, pad), mode="replicate")  # ty: ignore[invalid-argument-type]
+            bias_field = F.conv2d(bias_field, self.smoothing_kernel.to(device))
 
             # Scale to realistic range [BIAS_FIELD_MIN_VALUE, BIAS_FIELD_MAX_VALUE]
             # (receive field variations from ~30% to ~300%)
@@ -174,15 +183,15 @@ class BiasFieldGenerator(nn.Module):
 
         elif self.order == "lowrank_unet":
             # Upsample features to output resolution if needed
-            if (H_feat, W_feat) != (H_out, W_out):
+            if (H_feat, W_feat) != (h_out, w_out):
                 features_up = F.interpolate(
-                    features, size=(H_out, W_out), mode="bilinear", align_corners=False
+                    features, size=(h_out, w_out), mode="bilinear", align_corners=False
                 )
             else:
                 features_up = features
 
             # Generate field via UNet
-            bias_field_01 = self.unet(features_up)  # [B, 1, H_out, W_out] ∈ [0, 1]
+            bias_field_01 = self.unet(features_up)  # [B, 1, h_out, w_out] ∈ [0, 1]
 
             # Scale to [BIAS_FIELD_MIN_VALUE, BIAS_FIELD_MAX_VALUE] (wider range for learned flexibility)
             bias_field = (
@@ -759,10 +768,7 @@ class DisentangledMRI(nn.Module, IGenerator):
             self.bias_field_generator = BiasFieldGenerator(
                 in_dim=self.enc_c.output_dim,
                 order=bias_field_order,
-                output_resolution=(
-                    256,
-                    256,
-                ),  # Default resolution, will adapt at runtime
+                output_resolution=(256, 256),  # ``decode_tissue`` passes the decoded size
             )
 
         # [PHYSICS] Bloch Regressor Head
@@ -908,8 +914,12 @@ class DisentangledMRI(nn.Module, IGenerator):
         x_style_source: torch.Tensor = None,
         class_idx: torch.Tensor = None,
         return_content: bool = False,
+        *,
+        pool_style_over_depth: bool = False,
     ) -> tuple[Any, ...]:
         """Forward pass for disentangled synthesis.
+
+        A 2-D model reads a ``[B, C, H, W, D]`` volume (depth last) slice by slice.
 
         Args:
             x_content_source: Image to extract anatomy from (e.g., T1)
@@ -917,12 +927,39 @@ class DisentangledMRI(nn.Module, IGenerator):
                            If None, uses same image (self-reconstruction)
             class_idx: Optional condition label tensor of shape [B]
             return_content: Append the content code the output was decoded from
+            pool_style_over_depth: Average a style volume's per-slice codes into one code
+                per volume, applied to every content slice (which may differ in depth)
+
+        Raises:
+            ValueError: Pooling without a depth-last content and style volume or with
+                use_vae, or unpooled volumes of different depths.
 
         Returns:
             Tuple of (output, mu, logvar) for VAE strategy compatibility.
             output: Either image tensor or dict of tissue params {rho, t1, t2, t2star, chi, adc}
             mu: Style encoding
             logvar: Style log-variance (zeros when use_vae is off)"""
+        volume_shape = None
+        style_depth = 0  # slices of a style volume, 0 without one
+        # shape[2] == 1 is the depth-second single slice, which the encoders squeeze.
+        if self._d_depth == 1 and x_content_source.ndim == 5 and x_content_source.shape[2] > 1:
+            volume_shape = x_content_source.shape
+            (x_content_source,), depth = fold_depth_into_batch(x_content_source)
+            if x_style_source is not None and x_style_source.ndim == 5:
+                (x_style_source,), style_depth = fold_depth_into_batch(x_style_source)
+            elif x_style_source is not None and x_style_source.ndim == 2:
+                x_style_source = x_style_source.repeat_interleave(depth, dim=0)
+            if class_idx is not None:
+                class_idx = class_idx.repeat_interleave(depth)
+        if pool_style_over_depth:
+            if not style_depth or self.use_vae:
+                raise ValueError(
+                    "pool_style_over_depth needs depth-last content and style volumes "
+                    "and use_vae false"
+                )
+        elif style_depth and style_depth != depth:
+            raise ValueError(f"style depth {style_depth} != content depth {depth}: not pooled")
+
         # Input validation
         if torch.isnan(x_content_source).any():
             logger = logging.getLogger(__name__)
@@ -975,6 +1012,9 @@ class DisentangledMRI(nn.Module, IGenerator):
         else:
             # Deterministic mode: style is the output directly
             style = style_output
+            if pool_style_over_depth:
+                codes = mean_over_depth(cast("torch.Tensor", style), style_depth)
+                style = codes.repeat_interleave(depth, dim=0)
             mu = style
             logvar = torch.zeros_like(style)
             self._check_nan(style, "StyleEncoder Output")
@@ -998,6 +1038,13 @@ class DisentangledMRI(nn.Module, IGenerator):
                     output.shape[2],
                     output.shape[3],
                 )
+
+        if volume_shape is not None:
+            content = unfold_depth_from_batch(content, volume_shape)
+            if isinstance(output, dict):
+                output = {k: unfold_depth_from_batch(v, volume_shape) for k, v in output.items()}
+            else:
+                output = unfold_depth_from_batch(output, volume_shape)
 
         # 5. Return VAE-compatible tuple (output, mu, logvar)
         return (output, mu, logvar, content) if return_content else (output, mu, logvar)
@@ -1090,7 +1137,8 @@ class DisentangledMRI(nn.Module, IGenerator):
             # Sequence params come from the style code, never from the tissue decoder.
             output.update(self.sequence_mlp(style))
         if self.enable_bias_field:
-            bias_field = self.bias_field_generator(content)
+            decoded = output["rho"] if isinstance(output, dict) else output
+            bias_field = self.bias_field_generator(content, tuple(decoded.shape[-2:]))
             self._check_nan(bias_field, "BiasFieldGenerator Output")
             if isinstance(output, dict):
                 output["bias_field"] = bias_field  # applied once, at render time
@@ -1108,19 +1156,15 @@ class DisentangledMRI(nn.Module, IGenerator):
             target_style: Style vector or image to extract style from
         """
         content = self.enc_c(x)
-
-        if target_style is None:
-            style = self.enc_s(x)
-        elif target_style.dim() == 1 or (
-            target_style.dim() == 2 and target_style.shape[-1] == self.enc_s.output_dim
+        if target_style is not None and (
+            target_style.dim() == 1
+            or (target_style.dim() == 2 and target_style.shape[-1] == self.enc_s.output_dim)
         ):
-            # Already a style vector
-            style = target_style
+            style = target_style  # already a style vector
         else:
-            # It's an image, encode it
-            style = self.enc_s(target_style)
-
-        return self.gen(content, style)
+            encoded = self.enc_s(x if target_style is None else target_style)
+            style = encoded[0] if self.use_vae else encoded
+        return self.decode_tissue(content, style)
 
     def predict_physics(self, style: torch.Tensor) -> torch.Tensor:
         """Predict physics parameters from style code (Bloch Regressor).

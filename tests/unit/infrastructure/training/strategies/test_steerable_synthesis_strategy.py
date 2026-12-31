@@ -9,14 +9,17 @@ import torch
 from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.steerable_synthesis_strategy import (
     SteerableSynthesisStrategy,
-    compute_steerable_synthesis_loss,
 )
 from spectramr.models.generators.steerable_field_unet import SteerableFieldUNet
-from tests.utils.weight_table_stub import weight_table
+from tests.unit.infrastructure.training.strategies._inline_step import inline_step, inline_strategy
 
 
 def _net() -> SteerableFieldUNet:
     return SteerableFieldUNet(base_width=8, num_blocks=2)
+
+
+def _strategy(model) -> SteerableSynthesisStrategy:
+    return inline_strategy(SteerableSynthesisStrategy, model, {"l1": 1.0})
 
 
 def _batch() -> dict:
@@ -29,9 +32,9 @@ def _batch() -> dict:
 
 
 def test_loss_keys_and_finite() -> None:
-    out = compute_steerable_synthesis_loss(_net(), _batch())
-    assert {"loss_total", "loss_l1"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = inline_step(_strategy(_net()), _batch())
+    assert {"g_total_loss", "loss_l1"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_loss_reduces() -> None:
@@ -43,46 +46,24 @@ def test_loss_reduces() -> None:
     out = None
     for _ in range(60):
         opt.zero_grad(set_to_none=True)
-        out = compute_steerable_synthesis_loss(m, batch)
-        out["loss_total"].backward()
+        out = inline_step(_strategy(m), batch)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_compute_losses_accepts_canonical_trainingbatch() -> None:
-    # REGRESSION (cohort guard): the canonical pipeline forwards a TrainingBatch, not a
-    # dict. The guard must accept any mapping exposing .get.
+    # REGRESSION (cohort guard): the pipeline forwards a TrainingBatch, not a dict.
     from spectramr.data.batch_types import BatchAdapter
 
     tb = BatchAdapter.from_dict(_batch())
-    strat = object.__new__(SteerableSynthesisStrategy)
-    strat.loop_state = LoopState()
-    strat._loss_weight_table = weight_table({"l1": 1.0})
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._ss_lambda_l1 = 1.0
-    out = strat._compute_losses_impl(input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
-    assert torch.isfinite(out["loss_total"])
-
-
-def test_compute_losses_rejects_tensor_batch() -> None:
-    import pytest
-
-    strat = object.__new__(SteerableSynthesisStrategy)
-    strat.loop_state = LoopState()
-
-    strat._loss_weight_table = weight_table({"l1": 1.0})
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._ss_lambda_l1 = 1.0
-    with pytest.raises(ValueError, match="mapping batch"):
-        strat._compute_losses_impl(
-            input_batch=torch.rand(2, 1, 16, 16),
-            target_batch=torch.rand(2, 1, 16, 16),
-            epoch=0,
-            batch=torch.rand(2, 1, 16, 16),
-        )
+    out = _strategy(_net())._compute_losses_impl(
+        input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
+    )
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_validation_forward_synthesises_at_source_field() -> None:
@@ -140,10 +121,6 @@ def test_strategy_registered_and_config_mounted() -> None:
 
 
 def test_contrast_id_threaded_to_model() -> None:
-    from spectramr.infrastructure.training.strategies.steerable_synthesis_strategy import (
-        compute_steerable_synthesis_loss,
-    )
-
     seen: dict = {}
 
     def spy(x, *, field_strength, contrast_id=None, **_):
@@ -157,5 +134,5 @@ def test_contrast_id_threaded_to_model() -> None:
         "field_strength": torch.tensor([0.1, 3.0]),
         "contrast_id": cid,
     }
-    compute_steerable_synthesis_loss(spy, batch)
+    inline_step(_strategy(spy), batch)
     assert seen["cid"] is cid

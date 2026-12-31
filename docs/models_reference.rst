@@ -38,11 +38,10 @@ Registration & Usage
 
 .. code-block:: python
 
-   from spectramr.models.factories.model_factory import ModelFactory
+   from spectramr.models.construction.construct import construct_generator
 
-   factory = ModelFactory()
-   model = factory.create_generator(
-       model_type="standard_unet",
+   model = construct_generator(
+       "standard_unet",
        in_channels=2, out_channels=2,
    )
 
@@ -120,6 +119,33 @@ as a single complex feature map:
 .. math::
 
    W * z = (W_{re} * z_{re} - W_{im} * z_{im}) + i(W_{re} * z_{im} + W_{im} * z_{re})
+
+
+Coil-gauge network
+------------------
+
+**Registry:** ``coil_gauge_net`` — **File:** ``coil_gauge_net.py``
+
+Interleaved coil k-space in and out. For every unitary :math:`U` acting on the
+coil index the network satisfies :math:`f(Uy) = U f(y)`: one complex
+convolution shared by all coils, a gate read from the coil-summed Gram matrix of
+the fields, and mixing by a polynomial in
+:math:`R = \sum_a X_a X_a^H / \mathrm{tr}`. The parameter count does not depend
+on the coil count.
+
+``model_kwargs``: ``fields`` (8), ``depth`` (4), ``kernel_size`` (3, odd),
+``mixing_degree`` (2; 0 disables coil mixing, which lost nothing on synthetic
+phantoms and trained over 3 times faster), ``mixing_window`` (5, odd; 0 uses
+one coil matrix per slice), ``residual`` (true). Unknown keys and out-of-range
+values raise. ``forward`` takes the k-space tensor only; ``timesteps`` raises.
+
+Each layer widens the receptive field by ``(kernel_size - 1) / 2 + 1 +
+mixing_window // 2`` pixels on each side (4 at the defaults, so 33 pixels square
+over 4 layers); only the input scale is image-wide, or the coil matrix when
+``mixing_window`` is 0. The mixing matrix holds
+:math:`B C^2 H W` complex values per layer, which grows with the square of the
+coil count. Equivariance holds with or without noise whitening; whitening is
+needed only to claim that a remixed scan is equally likely.
 
 
 U-Net 3D Variants
@@ -1081,19 +1107,6 @@ Architecture + parameter + gradient + training-stability analysis.
 ``run_full_analysis()`` returns a weighted composite score in [0, 100].
 Penalises models with no normalisation layers; rewards residual
 connections and sound gradient norms.
-
-
-Infrastructure: Training Helpers
-=================================
-
-GANLossHelper / ReconstructionLossHelper
-(``infrastructure.training.loss_computation_helpers``)
----------------------------------------------------------
-
-:class:`GANLossHelper` wraps R1 regularisation (disabled → zero tensor)
-and extracts per-component loss dicts.  :class:`ReconstructionLossHelper`
-wraps k-space consistency loss and deep-supervision loss with fall-through
-defaults for the no-FFT-transformer case.
 
 
 Infrastructure: Validation

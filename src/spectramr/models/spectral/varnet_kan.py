@@ -228,9 +228,3 @@ class VarNetKAN(nn.Module):
                 x = x_reg
 
         return x
-
-
-def create_varnet_kan(
-    in_channels: int = 2, hidden_channels: int = 32, num_cascades: int = 6
-) -> VarNetKAN:
-    return VarNetKAN(in_channels, num_cascades, hidden_channels)

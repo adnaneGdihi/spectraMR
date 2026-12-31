@@ -310,3 +310,26 @@ def test_planted_an_item_without_a_valid_voxel_carries_no_weight_in_val_loss():
     maps = torch.stack([torch.full((1, 4, 4), 3.0), torch.full((1, 4, 4), float("nan"))])
     loss = _fitting_strategy({})._validation_loss(None, torch.ones(2, 1, 4, 4), maps, {}, None)
     assert float(loss) == 2.0 and loss.known == 1.0
+
+
+def test_an_image_network_named_pinn_keeps_its_image_input() -> None:
+    """The name match alone replaced pinn_mri's zero-filled image with a coordinate grid."""
+    from spectramr.infrastructure.training.strategies.mixins.reconstruction import (
+        ReconstructionMixin,
+    )
+    from spectramr.models.experimental.implicit_kan import ImplicitMRIField
+    from spectramr.models.generators.siren_universal import SIRENUniversalGenerator
+    from spectramr.models.generators.vf_architectures import PINNMRIGenerator
+
+    host = ReconstructionMixin()
+    config = SimpleNamespace(model=SimpleNamespace(model_type="pinn_mri"))
+    verdicts = {}
+    for cls in (PINNMRIGenerator, SIRENUniversalGenerator, ImplicitMRIField):
+        host.env = SimpleNamespace(generator=cls.__new__(cls), config=config)  # ty: ignore[missing-attribute]
+        torch.nn.Module.__init__(host.env.generator)  # ty: ignore[missing-attribute]
+        verdicts[cls.__name__] = host._is_implicit_model()
+    assert verdicts == {
+        "PINNMRIGenerator": False,
+        "SIRENUniversalGenerator": False,
+        "ImplicitMRIField": True,
+    }

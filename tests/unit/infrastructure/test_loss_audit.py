@@ -32,7 +32,7 @@ def test_verify_startup_losses_raises_for_unregistered(monkeypatch):
     monkeypatch.setattr(
         LossRegistry, "is_registered", lambda name: name != "not_a_loss"
     )
-    monkeypatch.setattr(LossRegistry, "list_available", lambda: ["l1", "ssim"])
+    monkeypatch.setattr(LossRegistry, "list_selectable", lambda: ["l1", "ssim"])
     cfg = _loss_config_stub(image=("l1", "not_a_loss"))
     with pytest.raises(RuntimeError, match="Loss configuration validation failed"):
         verify_startup_losses(cfg)
@@ -49,3 +49,8 @@ def test_verify_startup_losses_does_not_build_losses(monkeypatch):
     monkeypatch.setattr(LossBuilder, "__init__", _boom)
     monkeypatch.setattr(LossRegistry, "is_registered", lambda name: True)
     assert verify_startup_losses(_loss_config_stub(image=("perceptual",))) is True
+
+
+def test_verify_startup_losses_refuses_a_strategys_own_term():
+    with pytest.raises(RuntimeError, match="weighted_mse: a term only its strategy can call"):
+        verify_startup_losses(_loss_config_stub(image=("weighted_mse",)))

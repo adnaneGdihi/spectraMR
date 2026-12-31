@@ -10,16 +10,17 @@ from __future__ import annotations
 import pytest
 import torch
 
+from spectramr.infrastructure.training.strategies import physics_equivariant_ssl_parts as parts
 from spectramr.infrastructure.training.strategies import (
     physics_equivariant_ssl_strategy as mod,
 )
 
 
 def test_default_operator_pool_only_advertises_implemented_ops() -> None:
-    pool = mod._make_operator_pool(torch.device("cpu"))
+    pool = parts._make_operator_pool(torch.device("cpu"))
     assert pool == ["fft_shift", "kspace_phase_shift", "rigid_rotation_small"]
     # Every advertised operator is in the dispatchable set.
-    assert set(pool) <= mod._SUPPORTED_OPERATORS
+    assert set(pool) <= parts._SUPPORTED_OPERATORS
 
 
 @pytest.mark.parametrize("op", ["fft_shift", "kspace_phase_shift"])
@@ -54,11 +55,11 @@ def test_unknown_operator_raises() -> None:
 
 def test_init_rejects_unknown_physics_eq_ssl_knob() -> None:
     """A typo'd knob must be rejected (extra='forbid'-equivalent), not silently
-    dropped by ``pe.get(..., default)`` — pitfall #15. The guard is in __init__
-    (which needs a built env), so assert the construct is present in source."""
+    dropped by ``pe.get(..., default)`` — pitfall #15. The guard is in the knob
+    reader ``__init__`` calls (which needs a built env), so assert the construct is present in source."""
     import inspect
 
-    src = inspect.getsource(mod.PhysicsEquivariantSSLStrategy.__init__)
+    src = inspect.getsource(parts._read_knobs)
     assert "Unknown physics_eq_ssl knob" in src
     assert "set(pe) - _known" in src
 

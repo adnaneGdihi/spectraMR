@@ -15,10 +15,12 @@ from torch.utils.data import Dataset
 from spectramr.config.data_config import DataConfig
 from spectramr.core.seeding import SeedPlan, plan_data_sample_root
 from spectramr.data.index.manifest_loader import ManifestLoader
+from spectramr.data.index.paired_partition import reads_paired_manifest, refuse_ignored_targets
 from spectramr.data.index.recorded_subjects import (
     RecordedSubjectsDataset,
     subject_file_records,
 )
+from spectramr.data.layout import layout_for
 from spectramr.data.plane_spec.chain_classes import PLANE
 from spectramr.data.plane_spec.coil_plan import CoilPlan, plan_without_chain
 from spectramr.data.plane_spec.errors import NOT_PORTED, PlaneRefused, unserved_dataset
@@ -44,6 +46,8 @@ from spectramr.data.builders.dataset_routes import (  # noqa: E402
     register_dataset,
 )
 from spectramr.data.builders.noncartesian_route import noncartesian_datasets  # noqa: E402
+from spectramr.data.builders.scanner_twin_route import scanner_twin_datasets  # noqa: E402
+from spectramr.data.builders.solver_items_route import solver_items_datasets  # noqa: E402
 
 
 def _unbuilt(*_args: Any, **_kwargs: Any) -> None:
@@ -216,6 +220,20 @@ class DatasetInstantiator:
                 "multicoil k-space off the grid with trajectory, density, coil maps and reference",
                 True,
             ),
+            (
+                "solver_items",
+                solver_items_datasets,
+                False,
+                "the named arrays, units and references of a spectramr_io solver's items",
+                True,
+            ),
+            (
+                "scanner_twin",
+                cls._create_scanner_twin,
+                False,
+                "SIMULATED patients scanned by a Pulseq spin echo, under a condition schedule",
+                True,
+            ),
         ]
         # Creators that take ``sides=`` and build only the requested split.
         one_sided = {"m4raw", "nifti", "nifti_paired", "dicom", "mrixfields", "contrast_aware_paired"}
@@ -251,6 +269,8 @@ class DatasetInstantiator:
             "pde_synthetic",
             "flow_synthetic",
             "noncartesian_samples",
+            "solver_items",
+            "scanner_twin",
             "oracle_bssfp",
             "npy_slice",
             "m4raw_triplet",
@@ -610,6 +630,8 @@ class DatasetInstantiator:
                 rec["target_path"],
                 rec["primary_path"],
             )
+            if "volume" in r:
+                r["volume"], r["target_volume"] = rec.get("target_volume"), rec["volume"]
             for a, b in (
                 ("input_field", "target_field"),
                 ("input_contrast", "target_contrast"),
@@ -652,13 +674,14 @@ class DatasetInstantiator:
                     )
                 r["primary_path"] = rec["target_path"]
                 for a, b in (
+                    ("volume", "target_volume"),
                     ("input_field", "target_field"),
                     ("input_contrast", "target_contrast"),
                 ):
                     if b in r:
                         r[a] = rec.get(b)
             r["target_path"] = None
-            for k in ("target_field", "target_contrast"):
+            for k in ("target_field", "target_contrast", "target_volume"):
                 r.pop(k, None)
             out.append(r)
         return out
@@ -672,7 +695,10 @@ class DatasetInstantiator:
             built=sides.built,
         )  # fmt: skip
         # Aliases are folded before dispatch, so only the canonical name reaches here.
-        paired_strategy = "nifti" if config.dataset_type == "nifti_paired" else None
+        route = config.dataset_type
+        paired_strategy = "nifti" if reads_paired_manifest(config) else None
+        if paired_strategy is None:
+            refuse_ignored_targets(route, train_index, val_index)
 
         # Honor ``bidirectional_mode`` for paired NIfTI (#15). Previously ONLY
         # the ``contrast_aware_paired`` path read this knob, so paired-NIfTI
@@ -737,7 +763,8 @@ class DatasetInstantiator:
             load_sensitivity=False,
             contrast_map=contrast_map,
             target_field_strength=target_field_strength,
-            route=config.dataset_type,
+            record_field_strength=config.expose.field_strength,
+            route=route,
         )
         val_ds = _built_or_refused(dataset_cls, sides.val)(
             index=val_index,
@@ -747,7 +774,8 @@ class DatasetInstantiator:
             load_sensitivity=False,
             contrast_map=contrast_map,
             target_field_strength=target_field_strength,
-            route=config.dataset_type,
+            record_field_strength=config.expose.field_strength,
+            route=route,
         )
         logger.info(f"[DATASET] NIFTI UniversalMRIDataset (paired={paired_strategy is not None})")
 
@@ -768,17 +796,21 @@ class DatasetInstantiator:
                 train_ds,
                 slab_depth=slab_depth,
                 cache_size=cache_size,
+                canonicalize_axes=layout_for(route).guesses_slice_axis,
                 redraw=bool(config.augmentation.enabled),
             )
             val_ds = _built_or_none(slab_cls, sides.val)(
-                val_ds, slab_depth=slab_depth, cache_size=cache_size
+                val_ds,
+                slab_depth=None if config.sampling.val_whole_volume else slab_depth,
+                min_depth=slab_depth,
+                cache_size=cache_size,
+                canonicalize_axes=layout_for(route).guesses_slice_axis,
             )
             logger.info(
                 "[DATASET] slice_2d=True → wrapped in SliceVolumeDataset "
-                "(slab_depth=%d from patch_size; depth-%d [C,H,W,%d] windows)",
+                "(slab_depth=%d from patch_size; validation %s)",
                 slab_depth,
-                slab_depth,
-                slab_depth,
+                "whole volumes" if config.sampling.val_whole_volume else "windows",
             )
 
         return train_ds, val_ds
@@ -1558,6 +1590,12 @@ class DatasetInstantiator:
         dataset_cls = PLANE.dataset("FlowSyntheticDataset")
         plan = DatasetInstantiator._require_seed_plan("flow_synthetic")
         return flow_synthetic_pair(dataset_cls, config, plan)
+
+    @staticmethod
+    def _create_scanner_twin(config, train_tfm, val_tfm):
+        """Scheduled training scans and the probe (or held-out) set of the scanner twin."""
+        del train_tfm, val_tfm  # they act on image subjects; the route refuses declared ones
+        return scanner_twin_datasets(config, DatasetInstantiator._require_seed_plan("scanner_twin"))
 
     @staticmethod
     def _require_seed_plan(route: str) -> SeedPlan:

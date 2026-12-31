@@ -413,6 +413,7 @@ class TestRegistrationFormat:
             "pinn",
             "reconstruction",
             "recoverability_vib",
+            "scan_world",
             "scattering_besov",
             "sparse_frame",
             "ssl",

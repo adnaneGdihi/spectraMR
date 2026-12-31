@@ -13,6 +13,8 @@ from typing import Any
 
 import torch
 
+from spectramr.data.gradient_files import parse_bval_file, parse_bvec_file
+from spectramr.data.index.scan_records import RECORD_SERIES
 from spectramr.data.readers.acquisition_metadata import (
     MissingAcquisitionMetadata,
     _coalesce,
@@ -72,10 +74,9 @@ def attach_acquisition_metadata(self, subject):
         image_path,
         dict(self.config.defaults),
     )
-    b_values = subject.get("b_values")
-    if b_values is not None:
-        # A quantitative record carries its own; ``defaults`` only stand in for a missing one.
-        parsed = {**parsed, "b_value": b_values.tolist()}
+    # A quantitative record carries its own; ``defaults`` only stand in for a missing one.
+    own = {s.field: subject.get(s.batch_key) for s in RECORD_SERIES.values()}
+    parsed = {**parsed, **{f: v.tolist() for f, v in own.items() if v is not None}}
     subject_id = subject.get("name") or (image_path.name if image_path is not None else None)
     metadata = _coalesce(
         parsed,
@@ -88,42 +89,6 @@ def attach_acquisition_metadata(self, subject):
     if self.publish_params:
         subject["acquisition_params"] = _acquisition_vector(metadata, subject_id)
     return subject
-
-
-def parse_bval_file(path: Path) -> list[float]:
-    """Read a BIDS .bval file → list of b-values (s/mm²).
-
-    The file is whitespace-separated; some vendors put all values on one
-    line, others split across lines.
-    """
-    text = path.read_text()
-    # Replace newlines with spaces, then split on any whitespace.
-    tokens = text.replace("\n", " ").split()
-    return [float(t) for t in tokens if t.strip()]
-
-
-def parse_bvec_file(path: Path) -> list[list[float]]:
-    """Read a BIDS .bvec file → list of [bx, by, bz] gradient vectors.
-
-    BIDS spec: 3 rows x N columns, whitespace-separated. We transpose to
-    a list of length N where each entry is [x, y, z].
-    """
-    text = path.read_text()
-    rows = [
-        [float(t) for t in line.split() if t.strip()] for line in text.split("\n") if line.strip()
-    ]
-    if len(rows) != 3:
-        raise ValueError(
-            f"Expected 3 rows in .bvec file {path}; got {len(rows)}. "
-            "BIDS spec: rows = (x, y, z), columns = N gradient directions."
-        )
-    n_directions = len(rows[0])
-    if any(len(r) != n_directions for r in rows):
-        raise ValueError(
-            f".bvec file {path} has inconsistent column counts across rows: "
-            f"{[len(r) for r in rows]}."
-        )
-    return [[rows[0][i], rows[1][i], rows[2][i]] for i in range(n_directions)]
 
 
 def _find_dwi_sidecars(image_path: Path) -> tuple[Path | None, Path | None]:

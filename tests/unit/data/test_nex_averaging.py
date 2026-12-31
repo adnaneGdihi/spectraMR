@@ -15,7 +15,7 @@ import pytest
 import torch
 
 from spectramr.data.index.m4raw_identity import parse_m4raw_file_id
-from spectramr.data.m4raw.nex import _average_reps
+from spectramr.data.nex_averaging import reduce_reps as _average_reps
 from spectramr.data.m4raw_registration import (
     group_shifts,
     registration_window,

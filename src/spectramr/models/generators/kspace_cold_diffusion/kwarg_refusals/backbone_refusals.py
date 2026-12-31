@@ -35,6 +35,7 @@ from spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.conditioni
     _conditioning_defects,
 )
 from spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.seat_facts import (
+    _network_log_scale_defects,
     _network_seat_defects,
     _output_residual_defects,
     built_geometry_planes,
@@ -259,6 +260,8 @@ def backbone_kwargs_refusals(model_kwargs: Mapping[str, Any] | None) -> list[Kwa
     for message in _output_residual_defects(backbone_type, force_pure_kspace, kw):
         refuse(("output_residual",), message)
     refuse_named(_network_seat_defects(kw))
+    for message in _network_log_scale_defects(kw):
+        refuse(("network_log_scale",), message)
     horizon = model_kwargs_horizon(kw)
     for message in legacy_timesteps_defects(kw.get(LEGACY_TIMESTEPS_KNOB), horizon):
         refuse((LEGACY_TIMESTEPS_KNOB,), message)

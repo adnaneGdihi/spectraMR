@@ -229,7 +229,7 @@ class StructuredVAEGenerator(nn.Module, IGenerator):
 
 @register_model(name="latent_diffusion_hierarchical", training_mode="diffusion")
 class LatentDiffusionHierarchical(nn.Module, IGenerator):
-    """Hierarchical latent diffusion: coarse-to-fine denoising in latent space."""
+    """Coarse-to-fine image-to-image network; despite its name it is not a diffusion model."""
 
     def __init__(self, in_channels: int = 2, out_channels: int = 2, base_features: int = 32):
         super().__init__()
@@ -252,6 +252,11 @@ class LatentDiffusionHierarchical(nn.Module, IGenerator):
         self.head = nn.Conv2d(bf, out_channels, 1)
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
+        if kwargs.get("timesteps") is not None:
+            raise ValueError(
+                "latent_diffusion_hierarchical has no time embedding and no latent space, so it "
+                "cannot denoise at a given step; use latent_diffusion with a stage-1 autoencoder."
+            )
         B, C, H, W = x.shape
         feat = self.encoder(x)
         coarse = self.coarse_denoiser(feat)

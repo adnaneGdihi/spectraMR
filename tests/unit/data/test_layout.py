@@ -55,6 +55,12 @@ def test_complex_layouts_are_the_two_the_data_layer_carries() -> None:
     assert carried == {ComplexLayout.NATIVE, ComplexLayout.CHANNEL_STACKED}
 
 
+def test_only_dict_item_routes_name_their_axes_and_the_stamp_is_unchanged() -> None:
+    named = {r for r, layout in ROUTE_LAYOUTS.items() if layout.names_its_axes}
+    assert named == {"solver_items", "scanner_twin"}
+    assert "names_its_axes" not in ROUTE_LAYOUTS["solver_items"].stamp()
+
+
 # --- conformance: the builders yield what the table says -------------------------------------
 
 
@@ -91,3 +97,11 @@ def test_the_route_stamp_carries_waivers_only_when_declared(monkeypatch) -> None
     assert waived == {**plain, "expected_mismatches": {"rank": "why"}}
     monkeypatch.setattr(layout, "ROUTE_LAYOUTS", {})
     assert dataset_route_stamp(route, {})["layout"] == "undeclared"
+
+
+def test_the_routes_that_serve_the_affine_of_the_file_and_guess_a_slice_axis():
+    from spectramr.data.layout import ROUTE_LAYOUTS
+
+    states = {r for r, row in ROUTE_LAYOUTS.items() if row.file_affine}
+    assert states == {"nifti", "nifti_paired", "dicom", "fmri"}
+    assert {r for r, row in ROUTE_LAYOUTS.items() if not row.guesses_slice_axis} == {"dicom"}

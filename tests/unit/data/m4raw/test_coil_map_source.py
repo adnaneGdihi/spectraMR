@@ -93,3 +93,12 @@ def test_refuse_absent_maps_passes_when_every_file_exists(tmp_path) -> None:
 
 def test_refuse_absent_maps_never_refuses_under_estimate(tmp_path) -> None:
     CoilMapSource(tmp_path, "estimate", _calibration()).refuse_absent_maps(["2022061001_T101"])
+
+
+def test_a_group_may_state_its_own_missing_policy(tmp_path) -> None:
+    source = CoilMapSource(tmp_path, "raise", _calibration())
+    assert source.maps_for("x_T101", _reps(), missing="estimate")[1] == "estimated"
+    with pytest.raises(FileNotFoundError):
+        source.maps_for("x_T101", _reps())
+    with pytest.raises(ValueError, match="missing="):
+        source.maps_for("x_T101", _reps(), missing="guess")

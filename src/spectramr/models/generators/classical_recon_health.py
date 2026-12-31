@@ -33,6 +33,16 @@ _FAILED = ("breakdown", "nonfinite", "diverged")
 
 def solver_record(model: Any, version: str) -> dict[str, Any]:
     """What ``model`` solves with the library at ``version``, for provenance."""
+    drift = {} if model.drift_order is None else {"drift_order": model.drift_order}
+    if model.items is not None:
+        return {
+            **drift,
+            "solver": model.method,
+            "library": f"spectramr_io {version}",
+            "parameters": model.resolved,
+            "data_scale": "the unit each item's record states",
+            "solver_items": model.items,
+        }
     basis, scale = model.basis, model.phase_scale
     weighted = "magnitude" in model.array_names
     weights = "the manifest's magnitude, squared" if weighted else "the mask alone"
@@ -46,6 +56,9 @@ def solver_record(model: Any, version: str) -> dict[str, Any]:
         if mask_is_region(model.meta)
         else "the arm's normalised linear k-space",
         **({} if basis is None else {"temporal_basis": basis.record}),
+        **({"nonnegative_signal": True} if model.nonnegative_signal else {}),
+        **({} if model.input_holds == "magnitude" else {"input_holds": model.input_holds}),
+        **drift,
         **({} if scale is None else {"phase_rad_per_ppm": scale}),
         **({"data_weights": weights} if "weights" in model.meta.get("optional", ()) else {}),
         **scored_map_record(model.meta),

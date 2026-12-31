@@ -12,11 +12,12 @@ from pydantic import (
     model_validator,
 )
 
+from spectramr.config.schemas.training.multi_param_universal import UniversalMappingSchema
 from spectramr.core.seeding import Determinism
 
 from ..enums import DIFFUSION_PARADIGM_ALIASES, NoiseSchedule
 from ..renames import reject_renamed_keys
-from ..strictness import CompatSchema, StrategySchema
+from ..strictness import StrategySchema, StrictSchema
 from .ambient import AmbientTrainingConfigSchema
 from .bloch_field import BlochFieldConfig, BlochSynthConfig
 from .brenier import BrenierSynthesisConfig
@@ -27,6 +28,7 @@ from .confluence import ConfluenceConfig
 from .cross_field import CrossFieldConfig, FieldCocycleConfig, FieldFlowConfig
 from .cross_modal import CrossModalConfig
 from .cycle_bloch import CycleBlochConfig
+from .degradation_policy import DegradationPolicyConfig
 from .disentangled import DisentangledConfigSchema
 from .disentangled_diffusion import DisentangledDiffusionConfigSchema
 from .disentangled_vae import DisentangledVAEConfig
@@ -62,8 +64,12 @@ from .phase_contrast import (
 from .pipeline import MultiTrainingConfigSchema, StageEnvironmentSchema
 from .quality_matching import QualityMatchingConfig
 from .recoverability_vib import RecoverabilityVIBConfig
+from .scan_agent import ScanAgentSchema
+from .scan_policy import ScanPolicySchema
+from .scan_world import ScanWorldTrainingConfigSchema
 from .scattering_besov import ScatteringBesovConfig
 from .scoring_ladder import ScoringLadderConfigSchema
+from .segmentation import SegmentationConfig
 from .sparse_frame import SparseFrameConfig
 from .ssdu import SSDUTrainingConfigSchema
 from .ssl_views import ContrastiveTrainingConfigSchema, DinoTrainingConfigSchema
@@ -179,11 +185,19 @@ class DiffusionTrainingConfigSchema(StrategySchema):
 
     # Conditioning
     cond_drop_prob: float | None = Field(
-        default=0.1, description="Conditioning dropout probability"
+        default=0.1,
+        description=(
+            "Per-sample probability of zeroing the condition in training. Read only when "
+            "declared and with `condition_on_input`; k-space and image cold diffusion have no "
+            "concatenated condition and ignore it"
+        ),
     )
     guidance_scale: float | None = Field(
         default=7.5,
-        description="Classifier-free guidance scale (SSOT in training schema)",
+        description=(
+            "Classifier-free guidance scale of the pixel reverse chain. Read only when "
+            "declared; with `condition_on_input` a value other than 1 needs `cond_drop_prob` > 0"
+        ),
     )
     condition_on_input: bool = Field(
         default=False,
@@ -195,6 +209,15 @@ class DiffusionTrainingConfigSchema(StrategySchema):
             "target + condition). Default False keeps the historical "
             "unconditional behaviour; skipped for cold/latent diffusion and when "
             "smaps were already concatenated."
+        ),
+    )
+    denoise_from_timestep: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Start the validation chain of an unconditional pixel-space arm at this step from "
+            "the noised input image, so the sample is a denoised input. None starts from pure "
+            "noise, whose sample is unrelated to the paired target"
         ),
     )
 
@@ -537,7 +560,7 @@ class MultiParameterTrainingConfigSchema(BaseModel):
     ``OneShotMultiParameterStrategy``.
     """
 
-    model_config = {"extra": "ignore", "frozen": True}
+    model_config = {"extra": "forbid", "frozen": True}
 
     parameters: list[str] = Field(
         default_factory=lambda: ["t1", "t2", "pd", "segmentation"],
@@ -552,6 +575,48 @@ class MultiParameterTrainingConfigSchema(BaseModel):
         ge=0.0,
         description="Weight on the Bloch signal-synthesis consistency loss.",
     )
+    contrast_weight: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Weight on the L1 between the network's own reconstructed contrasts and the "
+        "batch's reference_contrasts; needs a network that returns 'contrasts'.",
+    )
+    lesion_boost: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Lesion voxels count 1 + lesion_boost times in the map losses; needs a batch "
+        "with lesion_mask.",
+    )
+    likelihood: Literal["none", "gaussian", "laplace"] = Field(
+        default="none",
+        description="Likelihood of the log map error, scored with the network's <map>_log_var "
+        "(model_kwargs.uncertainty). none: the mean absolute log ratio.",
+    )
+    contrast_dropout: float = Field(
+        default=0.0,
+        ge=0.0,
+        lt=1.0,
+        description="Probability of withholding each contrast of a training session.",
+    )
+    withheld_acquisition: list[Literal["b_value", "echo_train"]] = Field(
+        default_factory=list,
+        description="Columns of acquisition_vector the network reads as 0: values that two sides "
+        "of a mixed run state differently for the same scan.",
+    )
+    scan_policy: ScanPolicySchema | None = Field(
+        default=None, description="Compare next-protocol policies in validation."
+    )
+    scan_agent: ScanAgentSchema | None = Field(
+        default=None, description="Learn which scan comes next (SIMULATED patients)."
+    )
+    partial_truth: bool = Field(
+        default=False,
+        description="Skip a term where the batch lacks its truth instead of refusing the batch. "
+        "An item's has_<name> flag is honoured either way.",
+    )
+    universal: UniversalMappingSchema | None = Field(
+        default=None, description="Further outputs of the universal mapping network."
+    )
     n_contrasts: int = Field(
         default=3,
         ge=1,
@@ -562,7 +627,7 @@ class MultiParameterTrainingConfigSchema(BaseModel):
 class PnPTrainingConfigSchema(BaseModel):
     """Plug-and-Play / RED training configuration (PR-9)."""
 
-    model_config = {"extra": "ignore", "frozen": True}
+    model_config = {"extra": "forbid", "frozen": True}
 
     enabled: bool = Field(default=False)
     iterations: int = Field(default=50, ge=1)
@@ -578,14 +643,14 @@ class PnPTrainingConfigSchema(BaseModel):
     )
 
 
-class GANSubConfigSchema(CompatSchema):
+class GANSubConfigSchema(StrictSchema):
     """GAN training sub-parameters nested under ``training.gan``.
 
     Currently carries the progressive-growing GAN controls read by
     ``ProgressiveGANStrategy``. Defined in this module (not ``gan.py``) to
     avoid a circular import: ``gan.py`` already imports from here.
 
-    CompatSchema (extra='ignore', frozen) — now immutable (was silently mutable).
+    StrictSchema (extra='forbid', frozen) — now immutable (was silently mutable).
     """
 
     phase_schedule: list[int] | None = Field(
@@ -842,7 +907,7 @@ class TrainingStrategyConfigSchema(BaseModel):
             "bitwise reproducible). warn: cudnn.deterministic, no autotuner and "
             "use_deterministic_algorithms(warn_only=True). strict: a non-deterministic op "
             "raises and CUBLAS_WORKSPACE_CONFIG=:4096:8 is required. Booleans are rejected; "
-            "quote \"off\" in YAML."
+            'quote "off" in YAML.'
         ),
     )
     output_dir: str | None = Field(None, description="Output directory")
@@ -1095,6 +1160,9 @@ class TrainingStrategyConfigSchema(BaseModel):
         default=None,
         description="Physics-axis source for DisentangledVAETrainingStrategy.",
     )
+    segmentation: SegmentationConfig | None = Field(
+        default=None, description="Input normalisation and class names for SegmentationStrategy."
+    )
     cycle_bloch: CycleBlochConfig | None = Field(
         default=None,
         description=(
@@ -1183,6 +1251,10 @@ class TrainingStrategyConfigSchema(BaseModel):
             "for QualityMatchingStrategy. Declared optional, so consumers MUST test "
             "`is not None` -- hasattr on a declared optional is always True."
         ),
+    )
+    degradation_policy: DegradationPolicyConfig | None = Field(
+        default=None,
+        description="Axes, descriptors and learning rule of the degradation picker (QualityMatchingStrategy).",
     )
     field_fno: FieldFNOConfig | None = Field(
         default=None,
@@ -1519,6 +1591,10 @@ class TrainingStrategyConfigSchema(BaseModel):
     mri_slam: MRISLAMTrainingConfigSchema | None = Field(
         default=None,
         description="MRI-SLAM loss weights + trajectory-delta optimizer LR.",
+    )
+    scan_world: ScanWorldTrainingConfigSchema | None = Field(
+        default=None,
+        description="Scan world model: the blocks it reads and the shares of its reading orders.",
     )
     dino: DinoTrainingConfigSchema | None = Field(
         default=None,

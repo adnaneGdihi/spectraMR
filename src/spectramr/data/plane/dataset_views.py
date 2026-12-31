@@ -16,10 +16,17 @@ from typing import Any, NamedTuple
 import torch
 
 from spectramr.core.native_extension import extension_for
+from spectramr.data.plane.project.volume_step import outlined_chain
 from spectramr.data.plane.transform import NativeStage, Transform
 from spectramr.data.plane_spec.queue_guards import KeptSubjects
 
-__all__ = ["CoilRecord", "DeferredCoilHead", "with_transform", "without_coil_head"]
+__all__ = [
+    "CoilRecord",
+    "DeferredCoilHead",
+    "shape_view",
+    "with_transform",
+    "without_coil_head",
+]
 
 
 class CoilRecord(NamedTuple):
@@ -63,6 +70,20 @@ def with_transform(dataset: Any, chain: Any, transform: Any) -> Any:
             return None
         view = copy.copy(one)
         view.transform = transform
+        return view
+
+    return _inside(dataset, change)
+
+
+def shape_view(dataset: Any) -> Any:
+    """A view of ``dataset`` whose items have the shapes and grids of its own, without the fits of
+    its volume steps; None when its chain holds none."""
+
+    def change(one: Any) -> Any:
+        if (chain := outlined_chain(getattr(one, "transform", None))) is None:
+            return None
+        view = copy.copy(one)
+        view.transform = chain
         return view
 
     return _inside(dataset, change)

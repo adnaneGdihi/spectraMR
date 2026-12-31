@@ -33,7 +33,7 @@ class TestSchemaDefaultsCountedAsDeclarations:
 
     def test_declared_list_weight_of_one_is_trained_at_one(self):
         root = _root(
-            output_domain="image", image_losses=[{"name": "l1", "weight": 1.0}]
+            policy={"output_domain": "image"}, image_losses=[{"name": "l1", "weight": 1.0}]
         )
         assert legacy_effective_weight(root, "l1", family="computer") == 1.0
         assert legacy_effective_weight(root, "l1", family="recon") == 1.0
@@ -41,7 +41,7 @@ class TestSchemaDefaultsCountedAsDeclarations:
     def test_hfen_default_of_zero_meant_it_never_computed(self):
         """349 declarations across the corpus resolved to 0.0 and never fired."""
         root = _root(
-            output_domain="image", image_losses=[{"name": "hfen", "weight": 0.1}]
+            policy={"output_domain": "image"}, image_losses=[{"name": "hfen", "weight": 0.1}]
         )
         assert legacy_effective_weight(root, "hfen", family="computer") == 0.0
 
@@ -86,7 +86,7 @@ class TestTheFamiliesDisagree:
 class TestFoldingFamily:
     def test_folding_read_the_list_weight_directly(self):
         root = _root(
-            output_domain="image", image_losses=[{"name": "hfen", "weight": 0.25}]
+            policy={"output_domain": "image"}, image_losses=[{"name": "hfen", "weight": 0.25}]
         )
         assert legacy_effective_weight(root, "hfen", family="folding") == 0.25
 

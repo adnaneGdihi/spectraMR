@@ -74,12 +74,12 @@ def test_the_same_config_yields_the_same_ledger_shape_on_both_surfaces():
     """Audit and train must not be able to disagree about the artifact."""
     ExecutionLedger.begin_run(source="audit")
     audit_payload = build_resolved_config_payload(
-        _settings({"undersampling": {"min_centre_fraction": 0.02}}),
+        _settings({"undersampling": {"profile_memory": True}}),
         ledger_source="audit",
     )
     ExecutionLedger.begin_run(source="train")
     train_payload = build_resolved_config_payload(
-        _settings({"undersampling": {"min_centre_fraction": 0.02}}),
+        _settings({"undersampling": {"profile_memory": True}}),
         ledger_source="run_training_pipeline",
     )
 
@@ -95,7 +95,7 @@ def test_the_audit_surface_records_the_drop_before_any_gpu_time():
     """The whole point: the pre-flight now leaves the evidence behind."""
     ExecutionLedger.begin_run(source="audit")
     payload = build_resolved_config_payload(
-        _settings({"undersampling": {"center_fraction": 0.08, "min_centre_fraction": 0.02}}),
+        _settings({"undersampling": {"center_fraction": 0.08, "profile_memory": True}}),
         ledger_source="audit",
     )
     dropped = [
@@ -103,7 +103,7 @@ def test_the_audit_surface_records_the_drop_before_any_gpu_time():
         for s in payload["_ledger"]["substitutions"]
         if s["class_id"] == SubstitutionClass.EXTRA_IGNORE_DROPPED.value
     ]
-    assert [s["path"] for s in dropped] == ["undersampling.min_centre_fraction"]
+    assert [s["path"] for s in dropped] == ["undersampling.profile_memory"]
 
 
 def test_clean_config_records_no_drop():

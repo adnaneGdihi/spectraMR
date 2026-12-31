@@ -16,6 +16,7 @@ import math
 import torch
 import torch.nn.functional as F
 
+from spectramr.core.metrics.physics_nr_metrics import _nr_foreground_mask, _nr_magnitude_2d
 from spectramr.core.metrics.registry import register_metric
 
 # Paired-product orientations (horizontal, vertical, two diagonals).
@@ -456,45 +457,6 @@ class BRISQUE:
 # ---------------------------------------------------------------------------
 
 
-def _nr_magnitude(prediction: torch.Tensor) -> torch.Tensor | None:
-    """Reduce an NR ``prediction`` to a real magnitude image ``[H, W]``.
-
-    Handles ``[B, C, H, W]`` (C even ⇒ interleaved real/imag, else channel
-    mean), ``[B, 1, H, W]``, ``[C, H, W]``, ``[H, W]`` and complex tensors;
-    averages over the batch so the metric returns one float. ``None`` on
-    un-handleable input.
-    """
-    x = prediction
-    if x.dim() == 2:
-        x = x[None, None]
-    elif x.dim() == 3:
-        x = x[None]
-    if x.dim() != 4:
-        return None
-    if x.is_complex():
-        mag = x.abs().mean(dim=1, keepdim=True)
-    elif x.shape[1] == 2:
-        mag = torch.sqrt(x[:, 0:1].float() ** 2 + x[:, 1:2].float() ** 2 + 1e-12)
-    elif x.shape[1] % 2 == 0 and x.shape[1] > 2:
-        xr = x.float().view(x.shape[0], x.shape[1] // 2, 2, x.shape[2], x.shape[3])
-        mag = torch.sqrt(xr[:, :, 0] ** 2 + xr[:, :, 1] ** 2 + 1e-12).mean(dim=1, keepdim=True)
-    else:
-        mag = x.float().mean(dim=1, keepdim=True)
-    return mag.mean(dim=0).squeeze(0)
-
-
-def _nr_fg_mask(mag2d: torch.Tensor, ctx_mask: torch.Tensor | None) -> torch.Tensor:
-    """Resolve a boolean foreground mask ``[H, W]`` from context or threshold."""
-    if ctx_mask is not None:
-        m = ctx_mask
-        while m.dim() > 2:
-            m = m[0] if m.shape[0] == 1 else m.mean(dim=0)
-        if m.shape == mag2d.shape:
-            return m > 0.5
-    thr = 0.05 * mag2d.abs().max()
-    return mag2d.abs() > thr
-
-
 @register_metric(
     "ecfd",
     requires_reference=False,
@@ -539,10 +501,10 @@ class EmpiricalCharacteristicFunctionRicianDeviation:
         from spectramr.core.metrics.context import resolve_context
 
         ctx = resolve_context(context, kwargs)  # type: ignore[arg-type]
-        mag = _nr_magnitude(prediction)
+        mag = _nr_magnitude_2d(prediction)
         if mag is None or mag.numel() < 16:
             return float("nan")
-        fg = _nr_fg_mask(mag, ctx.foreground_mask)
+        fg = _nr_foreground_mask(mag, ctx.foreground_mask)
         x = mag[fg].double()
         if x.numel() < 16:
             return float("nan")
@@ -645,10 +607,10 @@ class BackgroundNoiseAutocorrelationColour:
         from spectramr.core.metrics.context import resolve_context
 
         ctx = resolve_context(context, kwargs)  # type: ignore[arg-type]
-        mag = _nr_magnitude(prediction)
+        mag = _nr_magnitude_2d(prediction)
         if mag is None or mag.numel() < 64:
             return float("nan")
-        fg = _nr_fg_mask(mag, ctx.foreground_mask)
+        fg = _nr_foreground_mask(mag, ctx.foreground_mask)
         bg = ~fg  # background region Omega^c
 
         img = mag.double()

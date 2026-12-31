@@ -31,7 +31,7 @@ from spectramr.core.metrics.lipschitz_bound_metrics import (
     MaxLayerSpectralNorm,
 )
 from spectramr.models.capabilities import StrategyCapabilities
-from spectramr.models.losses.lipschitz_penalty import LipschitzSpectralPenalty
+from spectramr.models.losses.registry import create_loss
 
 from .adversarial_robustness_strategy import AdversarialRobustnessStrategy
 
@@ -59,8 +59,10 @@ class CertifiedRobustnessStrategy(AdversarialRobustnessStrategy):
         self._lambda_lipschitz = float(getattr(cfg, "lambda_lipschitz", 0.0)) if cfg else 0.0
         self._target_sigma = float(getattr(cfg, "target_sigma", 1.0)) if cfg else 1.0
         self._n_power_iters = int(getattr(cfg, "n_power_iterations", 1)) if cfg else 1
-        self._lip_penalty = LipschitzSpectralPenalty(
-            target_sigma=self._target_sigma, n_power_iterations=self._n_power_iters
+        self._lip_penalty = create_loss(
+            "lipschitz_spectral_penalty",
+            target_sigma=self._target_sigma,
+            n_power_iterations=self._n_power_iters,
         )
         self._bound_metric = ComposedSpectralNormBound()
         self._max_layer_metric = MaxLayerSpectralNorm()

@@ -15,7 +15,7 @@ built self-contained on the physics SSOT (``fft2c`` via ``_lowpass_otf``) rather
 than the k-space-specific machinery. Pure helpers hold the testable math.
 ``degradation: gaussian`` swaps ``D_t`` for isotropic Gaussian noising (the b24 comparator).
 
-SCOPE / LIMITATION: ``compute_field_cold_diffusion_loss`` trains the restorer to
+SCOPE / LIMITATION: the training step trains the restorer to
 invert a SYNTHETIC low-pass of the high-field **target** (it ignores ``batch['input']``).
 At validation ``cold_diffusion_sample`` starts the reverse chain from the REAL ULF
 ``batch['input']``, which is not exactly a synthetic low-pass of the target (different
@@ -33,12 +33,15 @@ import torch
 
 from spectramr.core.seed_lookup import stream_seed
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.field_cold_diffusion_gaussian import (
     _restore,
-    compute_gaussian_diffusion_loss,
+    gaussian_degrade,
     gaussian_diffusion_sample,
 )
 
+from .engine import LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
 from .reconstruction import ReconstructionTrainingStrategy
 from .ulf_map_strategy import _lowpass_otf
 
@@ -90,32 +93,7 @@ def field_degrade_delta(
     return ifft2c(h_diff * fft2c(x)).real
 
 
-def compute_field_cold_diffusion_loss(
-    restorer: Any,
-    target: torch.Tensor,
-    train_steps: int,
-    min_cutoff: float,
-    max_cutoff: float,
-    contrast_id: torch.Tensor | None = None,
-) -> dict[str, torch.Tensor]:
-    """Cold-diffusion training loss: restore a randomly-degraded target.
 
-    Samples ``t ~ U{1..train_steps}`` per batch, degrades the high-field target to
-    ``x_t = D_t(target)``, and regresses ``R(x_t, t) -> target`` (L1). The training
-    curriculum is parameterised by ``train_steps`` independently of the sampler step
-    count, so collapsing the sampler (the one-knob ablation) does NOT also change the
-    training degradation distribution or the FiLM time-conditioning exposure.
-
-    ``contrast_id`` is threaded to the restorer so a contrast-conditioned model
-    conditions the render on the acquisition contrast (T1w/T2w/FLAIR).
-    """
-    b = target.shape[0]
-    t = int(torch.randint(1, train_steps + 1, (1,)).item())
-    x_t = field_degrade(target, t, train_steps, min_cutoff, max_cutoff)
-    t_norm = torch.full((b,), t / train_steps, device=target.device, dtype=target.dtype)
-    pred = _restore(restorer, x_t, t_norm, contrast_id)
-    loss = torch.mean(torch.abs(pred - target))
-    return {"loss_total": loss, "loss_restore": loss}
 
 
 @torch.no_grad()
@@ -142,14 +120,14 @@ def cold_diffusion_sample(
 
 
 
-#: degradation -> (training loss, sampler). Both share the restorer, curriculum and objective.
+#: degradation -> (training degradation, sampler). Both share the restorer, curriculum and objective.
 _DEGRADATION_PATHS: dict[str, tuple[Any, Any]] = {
-    "field_lowpass": (compute_field_cold_diffusion_loss, cold_diffusion_sample),
-    "gaussian": (compute_gaussian_diffusion_loss, gaussian_diffusion_sample),
+    "field_lowpass": (field_degrade, cold_diffusion_sample),
+    "gaussian": (gaussian_degrade, gaussian_diffusion_sample),
 }
 
 
-class FieldColdDiffusionStrategy(ReconstructionTrainingStrategy):
+class FieldColdDiffusionStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train a field-down-conversion cold-diffusion restorer (B-2.4)."""
 
     reads_raw_batch_target = True
@@ -158,9 +136,11 @@ class FieldColdDiffusionStrategy(ReconstructionTrainingStrategy):
         ReconstructionTrainingStrategy.capabilities, paradigm="field_cold_diffusion", workflows=None
     )
 
-    #: Loss ownership (mrixfields review 2026-09-03): computes its objective inline and folds NOTHING else: any other declared image loss is a decoy.
+    #: Loss ownership: the objective is the declared image losses on the restored image.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
-    folds_image_losses: ClassVar[bool | None] = False
+    folds_image_losses: ClassVar[bool | None] = True
+    folded_total_column: ClassVar[str | None] = "loss_restore"
+    folded_loss_lists: ClassVar[frozenset[str] | None] = frozenset({"image_losses"})
 
     def _setup_strategy_specific_components(self) -> None:
         self._verify_strategy_config()
@@ -182,28 +162,40 @@ class FieldColdDiffusionStrategy(ReconstructionTrainingStrategy):
                 "sigma_min": float(cfg.noise_sigma_min),
                 "sigma_max": float(cfg.noise_sigma_max),
             }
-            self._fcd_sample_extra = {"seed": stream_seed("sampler")}
+            self._fcd_sample_extra = {
+                "seed": stream_seed("sampler"),
+                "train_steps": self._fcd_train_steps,
+            }
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "FieldColdDiffusionStrategy requires a mapping batch (dict/TrainingBatch) from the mrixfields "
-                f"dataset; got {type(batch)!r}."
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return ()
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """The target degraded to a step ``t ~ U{1..train_steps}``, one per batch.
+
+        ``train_steps`` is the training curriculum's own length: a shorter sampler changes
+        neither the degradations nor the times the restorer is trained at.
+        """
+        batch = mapping_batch(self, step)
+        target = batch["target"]
+        train_steps = getattr(self, "_fcd_train_steps", 10)
+        degrade, _ = _DEGRADATION_PATHS[self._degradation()]
+        t = int(torch.randint(1, train_steps + 1, (1,)))  # drawn on the host
+        x_t = degrade(target, t, train_steps, **self._schedule_kwargs())
+        t_norm = torch.full(
+            (target.shape[0],), t / train_steps, device=target.device, dtype=target.dtype
+        )
+        return PreparedInputs(
+            x_t,
+            batch_context={"target": target, "t": t_norm, "contrast_id": batch.get("contrast_id")},
+        )
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        context = prepared.batch_context
+        return Prediction(
+            _restore(
+                self.env.generator, prepared.model_input, context["t"], context["contrast_id"]
             )
-        loss_fn, _ = _DEGRADATION_PATHS[self._degradation()]
-        return loss_fn(
-            self.env.generator,
-            batch["target"],
-            train_steps=getattr(self, "_fcd_train_steps", 10),
-            contrast_id=batch.get("contrast_id"),
-            **self._schedule_kwargs(),
         )
 
     def _degradation(self) -> str:
@@ -218,25 +210,6 @@ class FieldColdDiffusionStrategy(ReconstructionTrainingStrategy):
             "min_cutoff": getattr(self, "_fcd_min", 0.25),
             "max_cutoff": getattr(self, "_fcd_max", 5.0),
         }
-
-    def validation_step(
-        self,
-        input_batch: Any,
-        target_batch: Any,
-        contrast_id: Any = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Fold the per-sample ``contrast_id`` into ``batch_context``.
-
-        The pipeline's gated validation seam forwards only the batch fields the
-        strategy's ``validation_step`` signature declares; declaring ``contrast_id``
-        makes it available to :meth:`_validation_forward` (mirrors how
-        :class:`FieldFlowStrategy` folds in the field strengths).
-        """
-        bc = kwargs.pop("batch_context", None) or {}
-        if contrast_id is not None:
-            bc["contrast_id"] = contrast_id
-        return super().validation_step(input_batch, target_batch, batch_context=bc, **kwargs)
 
     def _validation_forward(
         self, input_batch: Any, batch_context: dict[str, Any], **kwargs: Any

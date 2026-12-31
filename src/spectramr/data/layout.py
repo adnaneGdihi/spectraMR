@@ -53,6 +53,13 @@ class RouteLayout:
     complex: frozenset[ComplexLayout] = frozenset()
     #: Every item's ``input`` is complex-valued, so a channel-stacked ``C`` is always even.
     complex_always: bool = False
+    #: Each item names its own axes, so validation hands it on as loaded: no flatten, no pad.
+    names_its_axes: bool = False
+    #: Slice mode finds the slice axis by the sizes, for files stored with it in the plane. DICOM
+    #: states its slice axis.
+    guesses_slice_axis: bool = True
+    #: Every image carries the affine of its own file, which ``canonical_orientation`` turns by.
+    file_affine: bool = False
 
     def stamp(self) -> dict[str, object]:
         """The layout as JSON-able provenance."""
@@ -74,9 +81,9 @@ _SUBJECT = Container.SUBJECT
 
 
 def _subject(
-    lead: str, depth: Depth, *complex_: ComplexLayout, always: bool = False
+    lead: str, depth: Depth, *complex_: ComplexLayout, always: bool = False, **more: bool
 ) -> RouteLayout:
-    return RouteLayout(_SUBJECT, lead, _IMG, depth, frozenset(complex_), always)
+    return RouteLayout(_SUBJECT, lead, _IMG, depth, frozenset(complex_), always, **more)
 
 
 #: Route -> layout, for every registered route and the routes ``route_for`` resolves for
@@ -103,6 +110,24 @@ ROUTE_LAYOUTS: dict[str, RouteLayout] = {
     "noncartesian_samples": RouteLayout(
         Container.DICT, "coils", ("sample",), Depth.ABSENT, frozenset({_NATIVE})
     ),
+    # Each item's record names its own axes; the lead is the first of them.
+    "solver_items": RouteLayout(
+        Container.DICT,
+        "the record's first axis",
+        ("the record's other axes",),
+        Depth.ABSENT,
+        frozenset({_NATIVE}),
+        names_its_axes=True,
+    ),
+    # Magnitude images, the coil k-space of one simulated scan (domain.output), a session or a run.
+    "scanner_twin": RouteLayout(
+        Container.DICT,
+        "1 | coils | contrasts | volumes in time",
+        ("y", "x"),
+        Depth.ABSENT,
+        frozenset({_NATIVE}),
+        names_its_axes=True,
+    ),
     "oracle_bssfp": _subject(
         "2 x phase cycles (channel-stacked)", Depth.ONE, _STACKED, always=True
     ),
@@ -114,15 +139,17 @@ ROUTE_LAYOUTS: dict[str, RouteLayout] = {
     "pde_synthetic": _subject("1", Depth.ONE),
     # NIfTI family: a 3-D file is (1, X, Y, Z); a 4-D file's trailing axis is folded into the
     # channel slot (the time / coil / contrast meaning is dropped there).
-    "nifti": _subject("1, or the 4-D file's trailing axis", Depth.KNOB),
-    "dicom": _subject("1, or the 4-D file's trailing axis", Depth.KNOB),
-    "nifti_paired": _subject("1, or the 4-D file's trailing axis", Depth.VOLUME),
+    "nifti": _subject("1, or the 4-D file's trailing axis", Depth.KNOB, file_affine=True),
+    "dicom": _subject("1", Depth.KNOB, file_affine=True, guesses_slice_axis=False),
+    "nifti_paired": _subject(
+        "1, or the 4-D file's trailing axis", Depth.VOLUME, file_affine=True
+    ),
     "contrast_aware_paired": _subject("1", Depth.VOLUME),
     "bids_paired": _subject("1, or the 4-D file's trailing axis", Depth.VOLUME),
     "quantitative": _subject("contrasts (input) / maps (target)", Depth.VOLUME),
     "field_ref": _subject("1", Depth.VOLUME),
     "cine": _subject("frames", Depth.VOLUME),
-    "fmri": _subject("frames (BOLD volumes)", Depth.VOLUME),
+    "fmri": _subject("frames (BOLD volumes)", Depth.VOLUME, file_affine=True),
     "image_folder": _subject("1, or the file's trailing axis", Depth.KNOB),
     "npy_slice": _subject("1", Depth.ONE),
     "png_paired": _subject("1", Depth.ONE),

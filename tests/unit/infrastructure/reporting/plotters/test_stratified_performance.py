@@ -50,3 +50,25 @@ def test_stratified_performance_uses_student_t_helper(monkeypatch, tmp_path):
     mod.make(pd.DataFrame(), tmp_path / "strat.pdf", stratified_df=_stratified(),
              metric="psnr", group_col="subgroup", formats=("pdf",), dpi=150)
     assert calls["n"] >= 1
+
+
+def _capture(monkeypatch, module, name="save_figure"):
+    figs = []
+    real = getattr(module, name)
+    monkeypatch.setattr(module, name, lambda fig, *a, **k: (figs.append(fig), real(fig, *a, **k))[1])
+    return figs
+
+
+def test_scores_are_markers_on_an_axis_fitted_to_them(tmp_path, monkeypatch):
+    figs = _capture(monkeypatch, stratified_performance)
+    df = pd.DataFrame(
+        {"method": m, "subgroup": g, "metric": "psnr", "value": 30.0 + i}
+        for m in "ab" for g in ("x", "y") for i in range(4)
+    )
+    stratified_performance.make(
+        pd.DataFrame(), tmp_path / "s.pdf", stratified_df=df, group_col="subgroup",
+        formats=("pdf",), dpi=72,
+    )
+    ax = figs[0].axes[0]
+    assert not ax.patches and ax.get_ylim()[0] > 20
+    assert ax.get_ylabel() == "PSNR (dB)" and ax.get_legend() is None and figs[0].legends

@@ -179,7 +179,56 @@ OWNER_TABLE = {
 
 #: Registrants the plane added; the owner never had them.
 PLANE_ONLY = {
+    "canonical_orientation": row(
+        "CanonicalOrientation", "none", "head_augmentation", (), ("input",), ("input", "target")
+    ),
+    "brain_extraction": row(
+        "BrainExtraction", "none", "head_augmentation", ("brain_mask",), ("input",),
+        ("input", "target"),
+    ),
+    "deface": row(
+        "Deface", "none", "head_augmentation", (), ("input",),
+        ("input", "target"),
+    ),
+    "diffusion_motion_correction": row(
+        "DiffusionMotionCorrection", "none", "head_augmentation", (), ("input", "b_values", "b_vectors"),
+        ("input", "target", "b_vectors"),
+    ),
+    "gibbs_unringing": row(
+        "GibbsUnringing", "none", "head_augmentation", (), ("input",),
+        ("input", "target"),
+    ),
+    "n4_bias_correction": row(
+        "N4BiasFieldCorrection", "none", "head_augmentation", (), ("input",),
+        ("input", "target"),
+    ),
+    "normalise_to_template": row(
+        "NormaliseToTemplate", "none", "head_augmentation", (), ("input",),
+        ("input", "target"),
+    ),
+    "register_to_reference": row(
+        "RegisterToReference", "none", "head_augmentation", (), ("input", "target"), ("input",)
+    ),
     "resize": row("Resize", "none", "geometry", (), ("input",), ("input", "target")),
+    "series_motion_correction": row(
+        "SeriesMotionCorrection", "none", "head_augmentation", ("motion_parameters", "motion_covered"), ("input",),
+        ("input", "target"),
+    ),
+    "slice_timing_correction": row(
+        "SliceTimingCorrection", "none", "head_augmentation", (), ("input",),
+        ("input", "target"),
+    ),
+    "spatial_smoothing": row(
+        "SpatialSmoothing", "none", "head_augmentation", (), ("input",),
+        ("input", "target"),
+    ),
+    "susceptibility_unwarp": row(
+        "SusceptibilityUnwarp", "none", "head_augmentation", ("susceptibility_field",), ("input", "target"),
+        ("input", "target"),
+    ),
+    "target_scanner": row(
+        "TargetScanner", "per_sample_seeded", "declared", (), ("target", "file_id"), ("input",)
+    ),
 }
 
 #: Declared kwargs a name needs to build; the rest take none.

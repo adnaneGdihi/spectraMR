@@ -84,6 +84,15 @@ def test_parseval_penalty_zero_is_a_conv_parseval_frame() -> None:
     assert float(model.parseval_penalty()) > 1.0
 
 
+def test_the_initial_frame_does_not_amplify_the_image() -> None:
+    torch.manual_seed(0)
+    model = TightFrameLearner(num_atoms=64, kernel_size=7)
+    x = torch.randn(2, 1, 64, 64)
+    with torch.no_grad():
+        gain = model.synthesize(model.analyze(x)).norm() / x.norm()
+    assert 0.5 < float(gain) < 2.0
+
+
 # --------------------------------------------------------------------------- #
 # THE LOAD-BEARING ORACLE: the coherence penalty actually lowers the learned
 # mutual coherence vs an un-penalised control AT MATCHED RECONSTRUCTION.

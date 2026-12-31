@@ -18,10 +18,12 @@ import inspect
 import json
 import random
 import shutil
+import sys
 import textwrap
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from bend_toolchain import BEND_ROOT, REPO
@@ -244,24 +246,55 @@ _INLINE_READERS = {"_live_loss_weight", "_live_or_static_weight", "_term_weight"
 _DOUBLE_COUNTED: set[str] = set()
 
 
-def _inline_weighed(cls: type) -> set[str]:
-    """Literal term names the class's own code (MRO) passes to an inline weight reader."""
+def _literal(node: ast.AST | None) -> set[str]:
+    is_name = isinstance(node, ast.Constant) and isinstance(node.value, str)
+    return {node.value} if is_name else set()
+
+
+def _weighed_names(tree: ast.AST) -> set[str]:
+    """Literal loss names ``tree`` passes to a weight reader or gives an engine ``Term``."""
     found: set[str] = set()
+    for node in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+        if isinstance(node.func, ast.Attribute) and node.func.attr in _INLINE_READERS:
+            found |= _literal(node.args[0] if node.args else None)
+        elif isinstance(node.func, ast.Name) and node.func.id == "Term":
+            named = next((k.value for k in node.keywords if k.arg == "weight"), None)
+            found |= _literal(node.args[2] if len(node.args) > 2 else named)
+    return found
+
+
+def _step_helpers(tree: ast.AST, module: Any) -> list[Any]:
+    """The ``*_step(s)`` module functions that ``tree`` names: a strategy's split-out terms."""
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    helpers = (getattr(module, name, None) for name in sorted(names))
+    return [
+        h for h in helpers if inspect.isfunction(h) and h.__module__.endswith(("_step", "_steps", "listed_loss_build"))
+    ]
+
+
+def _inline_weighed(cls: type) -> set[str]:
+    """Literal term names the code ``cls`` runs weighs inline; an overridden method is skipped."""
+    found: set[str] = set()
+    plan = getattr(cls, "_plan_step", None)
+    # A ``_plan_step`` that builds its own terms never reaches the default ``_own_terms``.
+    reaches = plan is None or {"_own_terms", "super"} & set(plan.__code__.co_names)
+    replaced: set[str] = set() if reaches else {"_own_terms"}
     for klass in cls.__mro__[:-1]:
         try:
-            tree = ast.parse(textwrap.dedent(inspect.getsource(klass)))
+            body = ast.parse(textwrap.dedent(inspect.getsource(klass))).body[0].body
         except (OSError, TypeError):
             continue
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in _INLINE_READERS
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-            ):
-                found.add(node.args[0].value)
+        for node in body:
+            bound = node.targets[0] if isinstance(node, ast.Assign) else node
+            name = getattr(bound, "name", None) or getattr(bound, "id", None)
+            if name in replaced:
+                continue
+            found |= _weighed_names(node)
+            for helper in _step_helpers(node, sys.modules[klass.__module__]):
+                found |= _weighed_names(ast.parse(inspect.getsource(helper)))
+            calls_super = any(isinstance(n, ast.Name) and n.id == "super" for n in ast.walk(node))
+            if name and not calls_super:
+                replaced.add(name)
     return found
 
 
@@ -279,6 +312,9 @@ def _folding_readers() -> dict[str, tuple[frozenset[str], list[str]]]:
 
 
 def test_the_reader_scan_sees_the_inline_terms() -> None:
+    """One class per shape: a reader call, a ``Term`` key, a split-out step, an assigned one."""
+    assert "marker_corruption" in _folding_readers()["IBVFTrainingStrategy"][1]
+    assert _folding_readers()["ConcreteVFADMMStrategy"][1] == ["marker_corruption"]
     assert {"l1", "ssim", "hfen"} <= set(_folding_readers()["ConcreteDistillationStrategy"][1])
     assert {"MRSQuantificationStrategy", "PerfusionKineticMappingStrategy"} <= set(
         _folding_readers()

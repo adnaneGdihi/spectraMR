@@ -11,7 +11,6 @@ metadata:
 
 data:
   dataset_type: synthetic
-  field_strength: 0.3
 
   loader:
     batch_size: 2
@@ -59,11 +58,12 @@ optimization:
     type: adamw
     learning_rate: 1.0e-4
     weight_decay: 1.0e-5
-losses:
-  complex:
-    - structured_gaussian_nll
-  image:
-    - pushforward_mmd
+losses:  # the strategy computes its own objective
+  policy:
+    output_domain: image
+  complex_losses:
+    - name: structured_gaussian_nll
+      weight: 1.0
 
 metrics:
   compute_psnr: false

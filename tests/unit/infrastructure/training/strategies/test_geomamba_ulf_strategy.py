@@ -29,6 +29,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("numpy")
 pytest.importorskip("scipy")
 
+from spectramr.core.metrics.computer import create_validation_metrics_computer  # noqa: E402
 from spectramr.core.volume_layout import to_depth_second  # noqa: E402
 from spectramr.domain.exceptions import ConfigurationError  # noqa: E402
 from spectramr.infrastructure.training.loop_state import LoopState  # noqa: E402
@@ -125,13 +126,13 @@ def test_get_ph_loss_raises_when_topology_deps_missing(monkeypatch) -> None:
     """A non-zero cubical_ph_w2 weight with gudhi/POT absent must RAISE, not
     warn-and-skip. Skipping silently degrades the PH arm to plain L1 while it
     smoke-PASSes (pitfalls #9/#16). The strategy's whole method claim is PH."""
-    import spectramr.models.losses.cubical_ph_w2_loss as ph_mod
+    from spectramr.models.losses.registry import LossRegistry
 
     class _NoDeps:
         def __init__(self, *a, **k):
             raise ImportError("gudhi/POT not installed")
 
-    monkeypatch.setattr(ph_mod, "CubicalPHWassersteinLoss", _NoDeps)
+    monkeypatch.setitem(LossRegistry._custom_losses, "cubical_ph_w2", _NoDeps)
 
     s = GeoMambaULFStrategy.__new__(GeoMambaULFStrategy)
     s._ph_loss = None
@@ -142,7 +143,7 @@ def test_get_ph_loss_raises_when_topology_deps_missing(monkeypatch) -> None:
 
 def test_get_ph_loss_caches_constructed_module(monkeypatch) -> None:
     """When deps are present the module is built once and cached."""
-    import spectramr.models.losses.cubical_ph_w2_loss as ph_mod
+    from spectramr.models.losses.registry import LossRegistry
 
     calls = {"n": 0}
 
@@ -153,7 +154,7 @@ def test_get_ph_loss_caches_constructed_module(monkeypatch) -> None:
             self.wasserstein_p = k.get("wasserstein_p", 2)
             self.stratify_subvolumes = k.get("stratify_subvolumes", 1)
 
-    monkeypatch.setattr(ph_mod, "CubicalPHWassersteinLoss", _FakePH)
+    monkeypatch.setitem(LossRegistry._custom_losses, "cubical_ph_w2", _FakePH)
 
     s = GeoMambaULFStrategy.__new__(GeoMambaULFStrategy)
     s._ph_loss = None
@@ -304,8 +305,8 @@ def test_the_default_filled_block_on_a_model_without_one_stays_silent() -> None:
 
 def test_get_ph_loss_builds_from_topology_config(monkeypatch) -> None:
     """The declared topology knobs reach the loss, and the applied values are stamped."""
-    import spectramr.models.losses.cubical_ph_w2_loss as ph_mod
     from spectramr.config.schemas.training.geomamba_ulf import TopologyConfig
+    from spectramr.models.losses.registry import LossRegistry
 
     seen: dict[str, Any] = {}
 
@@ -320,7 +321,7 @@ def test_get_ph_loss_builds_from_topology_config(monkeypatch) -> None:
             self.wasserstein_p = wasserstein_p
             self.stratify_subvolumes = stratify_subvolumes
 
-    monkeypatch.setattr(ph_mod, "CubicalPHWassersteinLoss", _RecordingPH)
+    monkeypatch.setitem(LossRegistry._custom_losses, "cubical_ph_w2", _RecordingPH)
     s = GeoMambaULFStrategy.__new__(GeoMambaULFStrategy)
     s._ph_loss = None
     s._topology_cfg = TopologyConfig(ph_dimensions=[0], wasserstein_p=1)
@@ -515,6 +516,29 @@ def test_validation_without_film_needs_no_contrast_key(monkeypatch) -> None:
     assert gen.calls[0]["mask"] is None
 
 
+def test_validation_windows_a_volume_larger_than_the_training_patch(monkeypatch) -> None:
+    s, gen, scored = _validation_strategy(monkeypatch, n_contrasts=3)
+    s.config = SimpleNamespace(
+        data=SimpleNamespace(
+            sampling=SimpleNamespace(patch_size=[8, 8, 4]), loader=SimpleNamespace(batch_size=1)
+        ),
+        validation=None,
+        model=None,
+    )
+    mask = torch.zeros(1, 1, 16, 16, 8)
+    mask[:, :, :8] = 1.0
+    s.validation_step(
+        torch.rand(1, 1, 16, 16, 8),
+        torch.zeros(1, 1, 16, 16, 8),
+        batch_data={"contrast_idx": torch.tensor([2]), "foreground_mask": mask},
+    )
+    assert len(gen.calls) > 1
+    assert all(c["mask"].shape[2:] == (4, 8, 8) for c in gen.calls)  # depth-second windows
+    assert {float(c["mask"].mean()) for c in gen.calls} >= {0.0, 1.0}  # each window's own mask
+    assert all(c["contrast_id"].tolist() == [2] for c in gen.calls)
+    assert scored == [(torch.Size([1, 1, 16, 16, 8]), torch.Size([1, 1, 16, 16, 8]))]
+
+
 def test_validation_feeds_the_unwarped_input(monkeypatch) -> None:
     s, _gen, _ = _validation_strategy(monkeypatch, n_contrasts=1)
     seen = []
@@ -570,6 +594,25 @@ def test_the_p3_arm_scores_topology_w2_through_validation(monkeypatch) -> None:
     assert s.validation_step(target.clone(), target, batch_data=batch)[key] == pytest.approx(
         0.0, abs=1e-6
     )
+
+
+def test_validation_scores_slices_like_the_baselines(monkeypatch) -> None:
+    """PSNR is the mean over depth slices, not one value of the volume."""
+    s, _gen, _ = _validation_strategy(monkeypatch, n_contrasts=1)
+    monkeypatch.undo()  # keep the bare instance, restore the real computer and scorer
+    s._validation_computer = create_validation_metrics_computer(["psnr", "mse"], data_range=1.0)
+    monkeypatch.setattr(
+        GeoMambaULFStrategy,
+        "validation_metrics_computer",
+        property(lambda self: self._validation_computer),
+    )
+    target = torch.zeros(1, 1, 16, 16, 2)
+    pred = target.clone()
+    pred[..., 0], pred[..., 1] = 0.1, 0.01  # 20 dB and 40 dB
+    metrics = s.validation_step(pred, target, batch_data={})
+    assert metrics["psnr"] == pytest.approx(30.0, abs=1e-3)
+    assert metrics["mse"] == pytest.approx((0.01 + 0.0001) / 2)
+    assert s._last_visual_pred.shape == s._last_visual_target.shape == (2, 1, 16, 16)
 
 
 def _uncertainty_strategy(lr: float) -> tuple[GeoMambaULFStrategy, object]:

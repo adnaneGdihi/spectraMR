@@ -144,29 +144,3 @@ class EfficientUNet(nn.Module):
             F.interpolate(e2, scale_factor=2, mode="bilinear", align_corners=False),
         )
         return self.final(d1)
-
-
-def create_efficient_architecture(
-    input_channels: int = 1,
-    output_channels: int = 1,
-    base_channels: int = 64,
-    use_depthwise: bool = False,
-) -> nn.Module:
-    """Create an efficient architecture with optional depthwise separable convolutions.
-
-    Args:
-        input_channels: Number of input channels
-        output_channels: Number of output channels
-        base_channels: Base number of channels
-        use_depthwise: Whether to use depthwise separable convolutions
-
-    Returns:
-        Efficient model architecture
-
-    """
-    return EfficientUNet(
-        input_channels=input_channels,
-        output_channels=output_channels,
-        base_channels=base_channels,
-        use_depthwise=use_depthwise,
-    )

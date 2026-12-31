@@ -757,6 +757,39 @@ This strategy **requires a discriminator**: declare ``model.discriminator``, or
 use ``CycleConsistencyStrategy`` if you do not want an adversarial term.
 
 
+CycleBlochDigitalTwinStrategy
+-----------------------------
+
+**File:** ``cycle_bloch_digital_twin_strategy.py``. **Bases:** ``CycleBlochStrategy``
+
+Takes a second lap through the physics. With :math:`\hat{\theta}` the maps of the
+generated image and :math:`\hat{y}` their render, the maps are re-estimated as
+:math:`\hat{\theta}' = E(\hat{y})` and re-rendered at the sample's contrast. Two terms
+join the parent's generator objective:
+
+.. math::
+
+   \mathcal{L}_{image} = w_i \, c(R(\hat{\theta}'), y), \qquad
+   \mathcal{L}_{param} = w_p \, \mathrm{mean}
+   \left( |\hat{\theta} - \hat{\theta}'| / s \right)
+
+where :math:`c` is ``cycle_criterion`` and :math:`s` is the estimator's range of PD, T1
+and T2 (1, 3900 ms, 290 ms). The batch needs no key beyond ``contrast_idx``, which
+selects the sequence when ``sequences`` is declared.
+
+.. code-block:: yaml
+
+   training:
+     strategy_class: ...strategies.cycle_bloch_digital_twin_strategy.CycleBlochDigitalTwinStrategy
+     cycle_bloch:
+       backward_model: ulf_forward   # or epg_tse; bloch_fixed is refused
+       image_cycle_weight: 1.0       # both required, not both 0
+       param_cycle_weight: 0.5
+
+It needs ``model.discriminator_component`` and a 1-channel generator output. The plain
+``CycleBlochStrategy`` refuses the two weights.
+
+
 CycleGANTrainingStrategy
 ------------------------
 
@@ -995,20 +1028,10 @@ DomainAdaptationTrainingStrategy
 
 **Purpose:** Cross-field-strength domain adaptation for MRI (e.g., 0.3T → 3T).
 
-**Training Objective (DANN-style):**
-
-.. math::
-
-   \mathcal{L} = \mathcal{L}_{task}(f \circ g; x_s, y_s) - \lambda_{da} \mathcal{L}_{domain}(d \circ g; x_s, x_t)
-
-where :math:`g` is a shared feature extractor, :math:`f` is the task head,
-:math:`d` is the domain discriminator, and the negative sign implements
-gradient reversal.
-
-**Key Methods:**
-
-- ``initialize_domain_adaptation()`` — Sets up domain discriminator
-- ``compute_domain_loss()`` — GRL-based domain confusion
+The strategy trains the generator on paired source-domain batches and has no
+domain head: ``losses.gan.lambda_domain > 0`` raises. For gradient-reversal
+domain alignment use the ``cyclegan`` strategy with
+``losses.gan.domain_grl.enabled: true``.
 
 
 DisentangledTrainingStrategy
@@ -1252,15 +1275,6 @@ TRELLISTrainingStrategy
 volumetric reconstruction.
 
 
-StandardTrainingStrategy
-------------------------
-
-**File:** ``standard_strategy.py`` — **Bases:** ``BaseTrainingStrategy``
-
-**Purpose:** Minimal supervised training with user-defined loss. Useful as a
-fallback or for quick prototyping.
-
-
 ---
 
 Frontier & Specialized Strategies
@@ -1380,8 +1394,10 @@ disentanglement. A subset of HF slices act as a style reference:
    \mathcal{L} = \mathcal{L}_{recon}(\hat{x}, x_{HF})
    + \mathcal{L}_{adv} + \lambda_{ref} \mathcal{L}_{ref\_consistency}
 
-At inference time, style comes from the patient's actual partial HF scan,
-enabling zero-shot adaptation to scanner-specific characteristics.
+Training reconstruction losses skip the reference slices, whose ground truth is in the
+input. Validation takes the style from one central slab of each scan, scores the other slices, and
+needs ``data.sampling.val_whole_volume: true``. ``spectramr infer`` does not feed the HF
+reference yet.
 
 
 ConcreteTTOStrategy
@@ -1721,10 +1737,12 @@ acquisition parameters. With both networks spectral-normalised,
 
 .. math::
 
-   \bigl\|f_{h_\psi(\varphi)}(\mathbf x) - f_{h_\psi(\varphi^\ast)}(\mathbf x)\bigr\|
-   \;\le\; L_w L_h\,\lVert\varphi-\varphi^\ast\rVert ,
+   \mathrm{rms}\bigl(f_{h_\psi(\varphi)}(\mathbf x) - f_{h_\psi(\varphi^\ast)}(\mathbf x)\bigr)
+   \;\le\; L_{\rm post}\sqrt{1+(L_{\rm pre}R+\|b\|)^2}\,L_h\,\lVert\varphi-\varphi^\ast\rVert
 
-so the certified extrapolation radius at an unseen protocol is reportable at
+for every image of per-pixel RMS at most :math:`R` (:math:`L` are layer operator norms,
+:math:`b` the first convolution's bias). Validation takes :math:`R` from the images it grades
+and reports it as ``val_lcah_certified_input_rms``. The certified extrapolation radius at an unseen protocol is reportable at
 inference at no training cost, via
 :meth:`AcquisitionHypernetworkStrategy.certified_radius_for`.
 
@@ -1821,7 +1839,7 @@ Strategy Selection Quick Reference
      - PINN with PDE constraints + data consistency
    * - ``domain_adaptation``
      - ``DomainAdaptationTrainingStrategy``
-     - Cross-domain transfer (GRL + domain discriminator)
+     - Cross-field transfer on paired source-domain batches
    * - ``mae``
      - ``MAEPretrainingStrategy``
      - Masked Autoencoder self-supervised pretraining

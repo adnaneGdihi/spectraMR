@@ -295,64 +295,16 @@ class TestBuildTransformChain:
         transform = chain_steps._build_spatial_consistency_transform()
         assert isinstance(transform, tio.Transform)
 
-    def test_transform_pipeline_order_train(self):
-        """Test that training transforms maintain correct order.
-
-        Order should be:
-        1. Spatial consistency (first)
-        2. Geometry (if enabled)
-        3. Physics sync after geometry
-        4. Augmentations (if enabled)
-        5. Physics sync after augmentation
-        6. Physics dispatch
-        7. Normalization
-        8. Spatial consistency (last)
-        """
+    @pytest.mark.parametrize("role", ["train", "val"])
+    def test_positions_are_read_before_they_are_dropped(self, role):
+        """The scans are laid over each other first; the reset to one affine follows, and is again
+        the last step that touches data (``_SyncSubjectAttributes`` only re-binds the subject)."""
         config = TransformChainConfig(
-            augmentation_config=None,
-            normalize_kspace=False,
-            normalize_images=False,
+            augmentation_config=None, normalize_kspace=False, normalize_images=False
         )
-        transforms = build_transform_chain(config, "train")
-
-        # Should have at least: spatial consistency (first) + geometry + physics sync +
-        # physics dispatch + spatial consistency (last)
-        assert len(transforms.transforms) >= 5
-
-        # First should be EnsureSpatialConsistency
-        from spectramr.data.plane.project.geometric import EnsureSpatialConsistency
-
-        first_transform = transforms.transforms[0]
-        assert isinstance(first_transform, EnsureSpatialConsistency)
-
-        # The chain TERMINATES in _SyncSubjectAttributes (#1213) — a bookkeeping
-        # no-op that mutates no tensor and adds no key, it only re-binds
-        # ``Subject.__dict__`` so the patch sampler crops what the chain produced.
-        # EnsureSpatialConsistency is still last among the transforms that touch
-        # data, which is what this ordering contract is about.
-        assert type(transforms.transforms[-1]).__name__ == "_SyncSubjectAttributes"
-        last_transform = transforms.transforms[-2]
-        assert isinstance(last_transform, EnsureSpatialConsistency)
-
-    def test_transform_pipeline_order_val(self):
-        """Test that validation transforms maintain correct order."""
-        config = TransformChainConfig(
-            augmentation_config=None,
-            normalize_kspace=False,
-            normalize_images=False,
-        )
-        transforms = build_transform_chain(config, "val")
-
-        # First and last should be spatial consistency
-        from spectramr.data.plane.project.geometric import EnsureSpatialConsistency
-
-        first_transform = transforms.transforms[0]
-        assert isinstance(first_transform, EnsureSpatialConsistency)
-
-        # Terminal member is the __dict__ re-bind (#1213); see the train sibling.
-        assert type(transforms.transforms[-1]).__name__ == "_SyncSubjectAttributes"
-        last_transform = transforms.transforms[-2]
-        assert isinstance(last_transform, EnsureSpatialConsistency)
+        names = [type(t).__name__ for t in build_transform_chain(config, role).transforms]
+        assert names[:2] == ["_ResampleToReferenceTransform", "EnsureSpatialConsistency"]
+        assert names[-2:] == ["EnsureSpatialConsistency", "_SyncSubjectAttributes"]
 
     def test_multiple_trajectory_types(self):
         """Test building transforms for multiple trajectory types."""
@@ -540,7 +492,7 @@ class TestKSpaceScaleDomainWiring:
 
         base = dict(patch_size=(16, 16, 1), normalize_kspace=True, log_scaling=True)
         base.update(kw)
-        return TransformChainConfig(**base)
+        return TransformChainConfig(**base)  # ty: ignore[invalid-argument-type]
 
     @staticmethod
     def _kspace_norm(pipeline):
@@ -631,7 +583,7 @@ class TestUnknownNormalizationTypeRaises:
 
     @staticmethod
     def _cfg(**kw):
-        return TransformChainConfig(**{"patch_size": (16, 16, 1), **kw})
+        return TransformChainConfig(**{"patch_size": (16, 16, 1), **kw})  # ty: ignore[invalid-argument-type]
 
     def test_train_path_raises(self):
         with pytest.raises(ValueError, match="Unknown normalization_type"):
@@ -751,7 +703,7 @@ class TestNormalizationTypeSchemaBuilderBridge:
         accepted = set(
             get_args(DataProcessingConfigSchema.model_fields["normalization_type"].annotation)
         )
-        assert accepted - set(IMPLEMENTED_NORMALIZATION_TYPES) == {"robust_percentile"}, (
+        assert accepted - set(IMPLEMENTED_NORMALIZATION_TYPES) == {"robust_percentile", "as_stored"}, (
             "a schema-accepted normalization_type has no dispatch branch and no "
             "fold -- declaring it would now raise at transform-build time"
         )
@@ -1542,7 +1494,7 @@ class TestValKSpaceNormalizationPrecedesMasking:
             "mask_direction": "y",
         }
         base.update(kw)
-        return TransformChainConfig(**base)
+        return TransformChainConfig(**base)  # ty: ignore[invalid-argument-type]
 
     @staticmethod
     def _segment(chain: tio.Compose) -> list[type]:

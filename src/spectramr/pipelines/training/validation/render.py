@@ -55,6 +55,25 @@ def _percentile_window(img: "torch.Tensor") -> "torch.Tensor":
     return torch.where(black, torch.zeros_like(windowed), windowed)
 
 
+def _slices_to_show(target_mag: torch.Tensor, max_images: int) -> list[int]:
+    """Rows of ``[N, C, H, W]`` magnitudes to preview: at most ``max_images``, evenly spaced.
+
+    A volume folded into rows starts and ends in air, so its first rows are blank. Only rows whose
+    foreground is at least half that of the fullest row are candidates; the choice reads the target
+    alone, so every pass and every arm shows the same slices.
+    """
+    n = target_mag.shape[0]
+    if n <= max_images:
+        return list(range(n))
+    rows = torch.nan_to_num(target_mag.float()).reshape(n, -1)
+    foreground = (rows > 0.1 * rows.max()).sum(dim=1)
+    shown = (foreground >= 0.5 * foreground.max()).nonzero()[:, 0].tolist()
+    if len(shown) <= max_images:
+        return shown
+    step = len(shown) / max_images
+    return [shown[int((i + 0.5) * step)] for i in range(max_images)]
+
+
 def _ensure_4d(t: torch.Tensor) -> torch.Tensor:
     """Ensure tensor is 4D BCHW format for TensorBoard logging.
 

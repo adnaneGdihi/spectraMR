@@ -31,6 +31,9 @@ from spectramr.data.plane.device_checks import FinishedBatch, check_batch, take_
 from spectramr.data.plane.device_placement import NEEDS, USER, ChainPlacement
 from spectramr.data.plane.device_probe import refused_item
 from spectramr.data.plane.device_queue import DeviceQueue, queue_refusal
+from spectramr.data.plane.device_steps import is_torch_step, run_with_steps
+from spectramr.data.plane.image_names import MetadataHead
+from spectramr.data.plane.mixed_loader import MixedLoader
 from spectramr.data.precision import active_precision
 
 logger = logging.getLogger(__name__)
@@ -72,7 +75,7 @@ def mount_chain(
         return placed.refused(role, "a meta-learning loader's task collate")
     head = [t for s in steps if s.placement is StagePlacement.METADATA for t in s.transforms]
     members = Compose(chain.transforms[len(head) :])
-    view = with_transform(dataset, chain, Compose(head) if head else None)
+    view = with_transform(dataset, chain, MetadataHead(head) if head else None)
     if view is None:
         return placed.refused(role, f"the {type(dataset).__name__} dataset")
     collate = DeviceCollate(options, active_precision(), pin=loader.pin_memory)
@@ -172,6 +175,8 @@ class DeviceChain:
         ext = extension_submodule(USER, "gpu_chain", NEEDS)
         batch = ext.chain_input(part, source)
         batch.update({k: source[k] for k in HOST_KEYS if k in source})
+        if any(map(is_torch_step, members := self.chain.transforms)):
+            return run_with_steps(ext, members, batch, source, key, on_stage)
         scope = ext.PlaneKey(key[0], key[1], list(key[2]))
         return ext.run_chain(self.chain, batch, key=scope, on_stage=on_stage)
 
@@ -288,8 +293,8 @@ def chain_on_device(loader: Any) -> bool:
 
 
 def served_batches(loader: Any) -> Iterator[Any]:
-    """A pass of ``loader`` for the device feed: raw batches when its chain runs on the device, else
-    ``iter(loader)``."""
-    if chain_on_device(loader):
+    """A pass of ``loader`` for the device feed: raw batches when its chain runs on the device, the
+    two sides of a mixed run's epoch, else ``iter(loader)``."""
+    if chain_on_device(loader) or isinstance(loader, MixedLoader):
         return loader.device_pass()
     return iter(loader)

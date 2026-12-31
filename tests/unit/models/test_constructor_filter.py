@@ -76,17 +76,3 @@ def test_the_distillation_teacher_gets_only_the_declared_subset(monkeypatch):
     )
     _build_teacher(cfg)
     assert seen == {"in_channels": 2, "embed_dim": 8}
-
-
-def test_the_registered_model_helper_drops_an_undeclared_key():
-    from spectramr.models.factories.model_factory import ModelFactory
-
-    _, built = ModelFactory._create_registered_model(
-        SimpleNamespace(),
-        "encoder",
-        "x",
-        lambda _: True,
-        lambda _: Strict,
-        {"a": 3, "stray": 1},
-    )
-    assert built.a == 3

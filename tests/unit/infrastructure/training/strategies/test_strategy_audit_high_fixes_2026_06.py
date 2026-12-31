@@ -136,21 +136,6 @@ def test_n2n_reads_iteration_kwarg_not_step() -> None:
     assert 'kwargs.get("step"' not in src
 
 
-# ---------------------------------------------------------------------------
-# standard_strategy
-# ---------------------------------------------------------------------------
-
-
-def test_standard_strategy_requires_env() -> None:
-    from spectramr.infrastructure.training.strategies.standard_strategy import (
-        StandardTrainingStrategy,
-    )
-
-    criterion = torch.nn.MSELoss()
-    # base raises TypeError on a None env; the previous env=None default could
-    # only ever crash at construction.
-    with pytest.raises(TypeError):
-        StandardTrainingStrategy(criterion=criterion, env=None)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------

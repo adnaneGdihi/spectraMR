@@ -17,7 +17,9 @@ import pandas as pd
 from matplotlib.patches import Patch
 from matplotlib.ticker import MaxNLocator
 
+from ..legend import reserve_legend_space
 from ..metadata import RunMetadata
+from ..palette import MUTED, REFERENCE
 from ._bars import (
     GAP,
     HATCH,
@@ -85,21 +87,21 @@ def _draw(chunk, paired_df, paired, arms, groups, baseline):
         ax.set_ylabel(wrap_label(label) + "\narm - baseline")
     fig.legend(
         handles=[
-            Patch(facecolor="#888888", edgecolor="#555555", label="validation"),
-            Patch(facecolor="#888888", edgecolor="#555555", hatch=HATCH, label="inference"),
-            Patch(facecolor="#888888", edgecolor="#555555", alpha=0.4, label="p >= 0.05"),
+            Patch(facecolor=REFERENCE, edgecolor=MUTED, label="validation"),
+            Patch(facecolor=REFERENCE, edgecolor=MUTED, hatch=HATCH, label="inference"),
+            Patch(facecolor=REFERENCE, edgecolor=MUTED, alpha=0.4, label="p >= 0.05"),
         ],
         loc="lower center",
         ncol=3,
         frameon=False,
-        fontsize="x-small",
+        fontsize="small",
     )
     fig.suptitle(
         f"difference = arm minus {baseline}; whisker: bootstrap 95 % interval; points: subjects "
         "(inference: cases); faded: p >= 0.05 (Holm-adjusted within a declared family)",
-        fontsize="x-small",
+        fontsize="small",
     )
-    fig.tight_layout(rect=(0, 0.07, 1, 0.93))
+    fig.tight_layout(rect=(0, reserve_legend_space(fig), 1, 1))
     return fig
 
 

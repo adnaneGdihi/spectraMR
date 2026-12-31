@@ -151,6 +151,9 @@ class DiffusionTrainingStrategy(BaseTrainingStrategy, DiffusionStrategyMixin, Ad
         device: Torch device for computation
     """
 
+    #: Undeclared ``training:`` keys this class reads; the audit reports any other. Not inherited.
+    read_training_extras: ClassVar[frozenset[str]] = frozenset()
+
     validation_skips_input_preparation = "validation conditions on the loaded measurement through _prepare_validation_data, which applies the chains and k-space scaling but not the gate's model-domain conversion"
 
     reports_loss_terms: ClassVar[bool] = True
@@ -680,6 +683,7 @@ class DiffusionTrainingStrategy(BaseTrainingStrategy, DiffusionStrategyMixin, Ad
     _held_out_acceleration_points = _facts._held_out_acceleration_points
 
     _posterior_sampler_declared = _facts._posterior_sampler_declared
+    _validates_through_pixel_chain = _facts._validates_through_pixel_chain
 
     _resolve_validation_sampling_steps = _vsamp._resolve_validation_sampling_steps
 
@@ -890,6 +894,8 @@ class DiffusionTrainingStrategy(BaseTrainingStrategy, DiffusionStrategyMixin, Ad
     #: (``ring_input_noise_gain_*``), stashed and cleared beside ``_rung_mask``. ``None`` = no
     #: gain name is declared, or the prediction was not a scored rung (the t=0 probe).
     _rung_gain_proposals: tuple[torch.Tensor, torch.Tensor] | None = None
+    #: The pre-DC proposals under the guide and the placebo guide (``ring_guide_gain_*``).
+    _rung_guide_proposals: tuple[torch.Tensor, torch.Tensor] | None = None
 
     _written_support_of = staticmethod(_coil._written_support_of)
 

@@ -80,7 +80,7 @@ def _settings(losses: dict):
             "logging": {},
             # ``lambda_reconstruction`` declared so the 5.0 stand-in below trains (#2280).
             "losses": {
-                "output_domain": "image",
+                "policy": {"output_domain": "image"},
                 "reconstruction": {"lambda_reconstruction": 1.0},
                 **losses,
             },

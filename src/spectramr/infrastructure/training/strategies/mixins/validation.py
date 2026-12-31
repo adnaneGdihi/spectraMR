@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 from spectramr.core.device_backend import current_accelerator_backend
 
 if TYPE_CHECKING:
+    import torch
+
     from spectramr.domain.interfaces.service_interfaces import ILoggingService
 
 
@@ -88,6 +90,23 @@ class ValidationMixin:
 
         # Fail-fast: re-raise the exception
         raise error
+
+    def _observe_condition(
+        self,
+        prediction: "torch.Tensor",
+        input_batch: "torch.Tensor",
+        target: "torch.Tensor",
+        batch_data: Any,
+        batch_index: int | None,
+        maps: "dict[str, dict[str, torch.Tensor]] | None" = None,
+    ) -> None:
+        """Hand a validation batch to the condition probe, which the loop attaches when a condition
+        controller scores the pass per cell. ``maps``: ``ConditionProbe.observe``."""
+        if (probe := getattr(self, "_condition_probe", None)) is not None:
+            probe.observe(
+                prediction=prediction, input_batch=input_batch, target=target,
+                batch_data=batch_data, batch_index=batch_index, maps=maps,
+            )  # fmt: skip
 
     def _log_config_features(self, logger: Any) -> None:
         """Log active configuration feature flags once per strategy.

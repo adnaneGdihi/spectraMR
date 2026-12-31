@@ -17,7 +17,7 @@ import pytest
 import torch
 
 from spectramr.infrastructure.physics.trajectories import TrajectoryFactory
-from spectramr.infrastructure.physics.trajectory_dispatch import get_trajectory
+from spectramr_io.masks import trajectory
 
 
 # ── Radial ─────────────────────────────────────────────────────────
@@ -218,7 +218,7 @@ class TestDispatcher:
             extra = {"num_spokes": 8, "samples_per_spoke": 32}
         else:
             extra = {}
-        traj, dcf = get_trajectory(trajectory_type=kind, im_size=(32, 32), **extra)
+        traj, dcf = trajectory(kind, (32, 32), extra)
         # Trajectory always (2, N), DCF (N,).
         assert traj.shape[0] == 2
         assert dcf.shape == (traj.shape[1],)
@@ -228,13 +228,13 @@ class TestDispatcher:
 
     def test_unknown_kind_raises_value_error(self) -> None:
         with pytest.raises(ValueError, match="Unknown trajectory type"):
-            get_trajectory(trajectory_type="not_a_thing")  # type: ignore[arg-type]
+            trajectory("not_a_thing", (32, 32))
 
 
 def test_spiral_readout_times_restart_on_every_interleave():
     from spectramr.infrastructure.physics.trajectories import SPIRAL_DWELL_S, spiral_readout_times
 
-    traj, _ = get_trajectory("spiral", im_size=(16, 16), num_arms=3)
+    traj, _ = trajectory("spiral", (16, 16), {"num_arms": 3})
     times = spiral_readout_times((16, 16), traj.shape[-1])
     assert times.shape == (traj.shape[-1],)
     assert times[0] == 0 and times[32] == 0

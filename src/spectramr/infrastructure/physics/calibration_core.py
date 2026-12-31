@@ -22,6 +22,7 @@ from typing import Any
 import torch
 
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.physics.calibration_box import core_extent, core_rows, rows_defect
 from spectramr.infrastructure.physics.coil_sensitivity import (
     _read,
     estimate_smaps,
@@ -42,6 +43,7 @@ __all__ = [
     "calibration_admission",
     "calibration_record",
     "calibration_region",
+    "calibration_rows",
     "core_extent",
     "declared_calibration_region",
     "effective_estimation",
@@ -65,6 +67,12 @@ def effective_estimation(config: object) -> tuple[str, int, int]:
     acs = int(kwargs.get("acs_size", _DEFAULTS["acs_size"].default))  # type: ignore[call-overload]
     kernel = int(kwargs.get("kernel_size", _DEFAULTS["kernel_size"].default))  # type: ignore[call-overload]
     return method, acs, kernel
+
+
+def calibration_rows(config: object) -> int | None:
+    """The declared ``acs_rows``, or None for the square ``acs_size`` box."""
+    rows = resolve_estimation_settings(config)[1].get("acs_rows")
+    return None if rows is None else int(rows)  # type: ignore[call-overload]
 
 
 def declared_calibration_region(config: object) -> object | None:
@@ -91,22 +99,6 @@ def calibration_region(config: object) -> str:
     return region
 
 
-def _largest_centred_square(core: torch.Tensor) -> int:
-    """Side of the largest centred square, centred as the ACS block is, inside ``core``."""
-    h, w = core.shape
-    for side in range(min(h, w), 0, -1):
-        h0, w0 = h // 2 - side // 2, w // 2 - side // 2
-        if bool(core[h0 : h0 + side, w0 : w0 + side].all()):
-            return side
-    return 0
-
-
-def core_extent(core: torch.Tensor) -> tuple[int, int, int]:
-    """``(height, width, side)`` of the bool ``core``: side of its largest centred square."""
-    h, w = core.shape
-    return int(h), int(w), _largest_centred_square(core)
-
-
 def box_defect(method: str, acs_size: int, h: int, w: int, side: int) -> str | None:
     """Why a centred ``acs_size`` box reaches outside a core of ``side`` at ``h`` x ``w``, or None."""
     if min(acs_size, h) > side or min(acs_size, w) > side:
@@ -129,7 +121,8 @@ CORE_STATUSES = ("kept", "no_ladder", "unbuildable", "no_core", "no_axis")
 class CoreReading:
     """The ladder's guaranteed core as read for the audit.
 
-    ``kept``: a core of ``height`` x ``width`` whose largest centred square has ``side``.
+    ``kept``: a core of ``height`` x ``width`` whose largest centred square has ``side``,
+    and which keeps ``rows`` centred rows of those ``side`` columns.
     ``no_ladder``: the forward process is no mask cascade. ``unbuildable``, ``no_core``
     and ``no_axis``: the process does not build, its family declares no core, or no
     rung keeps the declared core whole; ``why`` says which.
@@ -140,6 +133,7 @@ class CoreReading:
     height: int = 0
     width: int = 0
     side: int = 0
+    rows: int = 0
 
 
 def read_core(process: Any, shape: tuple[int, int], device: Any) -> tuple[CoreReading, Any]:
@@ -160,8 +154,10 @@ def read_core(process: Any, shape: tuple[int, int], device: Any) -> tuple[CoreRe
         return CoreReading("no_core", why), None
     except ValueError as exc:  # a declared core that no rung keeps whole, or no line axis
         return CoreReading("no_axis", str(exc)), None
-    h, w, side = core_extent(plane[0, 0].detach().cpu() > 0)
-    return CoreReading("kept", height=h, width=w, side=side), plane
+    core = plane[0, 0].detach().cpu() > 0
+    h, w, side = core_extent(core)
+    rows = core_rows(core, side)
+    return CoreReading("kept", height=h, width=w, side=side, rows=rows), plane
 
 
 def historical_region_notice(region: object | None, method: str, acs_size: int) -> str:
@@ -195,6 +191,7 @@ def calibration_admission(
     region: object | None,
     estimation: Callable[[], tuple[str, int]],
     read_core: Callable[[], CoreReading],
+    rows: int | None = None,
 ) -> CalibrationAdmission:
     """Whether the audit admits the region an arm's conditioning coil maps calibrate from.
 
@@ -202,6 +199,7 @@ def calibration_admission(
     ``(method, acs_size)`` and ``read_core`` the ladder's core. Only a declared
     ``guaranteed_core`` is checked; ``full_input_acs``, no declaration and a model without
     coil maps are not, and neither is a core the audit cannot read against the box.
+    ``rows`` is the box's declared ``acs_rows``.
     """
     if not takes_maps:
         return CalibrationAdmission(NOT_CHECKED)
@@ -224,6 +222,7 @@ def calibration_admission(
     if core.status != "kept":
         return CalibrationAdmission(REFUSED, core.why)
     defect = box_defect(method, acs, core.height, core.width, core.side)
+    defect = defect or rows_defect(rows, core.height, core.rows)
     return CalibrationAdmission(ADMITTED if defect is None else REFUSED, defect)
 
 
@@ -256,6 +255,7 @@ def _admitted_core(process: Any, measurement: torch.Tensor, config: object) -> t
         declared_calibration_region(config),
         lambda: effective_estimation(config)[:2],
         lambda: reading()[0],
+        calibration_rows(config),
     )
     if admission.outcome != ADMITTED:
         raise ConfigurationError(admission.reason or admission.outcome)
@@ -292,9 +292,7 @@ def estimate_conditioning_smaps(
 def calibration_record(config: object) -> dict[str, Any]:
     """The provenance block of the calibration as configured: region, method, box and kernel."""
     method, acs, kernel = effective_estimation(config)
-    return {
-        "region": calibration_region(config),
-        "method": method,
-        "acs_size": acs,
-        "kernel_size": kernel,
-    }
+    record = {"region": calibration_region(config), "method": method}
+    record |= {"acs_size": acs, "kernel_size": kernel}
+    rows = calibration_rows(config)
+    return record if rows is None else record | {"acs_rows": rows}

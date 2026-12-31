@@ -16,16 +16,18 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import spectramr.infrastructure.training.strategies.qsm_pipeline_strategy as qsm_mod
+from spectramr.models.losses.registry import create_loss
 from spectramr.infrastructure.training.strategies.multi_contrast_contrastive_strategy import (
     MultiContrastContrastiveStrategy,
 )
 from spectramr.infrastructure.training.strategies.qsm_pipeline_strategy import (
     QSMPipelineStrategy,
 )
-import spectramr.infrastructure.training.strategies.qsm_pipeline_strategy as qsm_mod
 from spectramr.infrastructure.training.strategies.synthetic_pathology_aug_strategy import (
     SyntheticPathologyAugStrategy,
 )
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 
 
 def test_info_nce_positive_offset_for_gathered_block():
@@ -33,8 +35,8 @@ def test_info_nce_positive_offset_for_gathered_block():
     z1 = torch.randn(B, D)
     # z2 has z1's positives at rows B:2B (simulating local block at rank 1).
     z2 = torch.cat([torch.randn(B, D), z1.clone()], dim=0)
-    loss_correct = MultiContrastContrastiveStrategy._info_nce(z1, z2, 0.07, pos_offset=B)
-    loss_wrong = MultiContrastContrastiveStrategy._info_nce(z1, z2, 0.07, pos_offset=0)
+    loss_correct = create_loss("cross_view_infonce")(z1, z2, 0.07, pos_offset=B)
+    loss_wrong = create_loss("cross_view_infonce")(z1, z2, 0.07, pos_offset=0)
     # With the right offset the positive is the self-match -> much lower loss.
     assert loss_correct < loss_wrong
 
@@ -42,6 +44,9 @@ def test_info_nce_positive_offset_for_gathered_block():
 def test_synthetic_pathology_forwards_composited_tensors(monkeypatch):
     s = object.__new__(SyntheticPathologyAugStrategy)
     s.p_augment = 1.0  # always apply -> patched == lesion
+    s.lambda_lesion_cls = 0.0
+    s.lambda_lesion_l1 = 1.0
+    s._last_prediction = s._last_target = torch.zeros(2, 1, 4, 4)
     # deterministic sampler: lesion = ones, mask = ones
     monkeypatch.setattr(
         SyntheticPathologyAugStrategy,
@@ -55,10 +60,12 @@ def test_synthetic_pathology_forwards_composited_tensors(monkeypatch):
     monkeypatch.setattr(
         parent,
         "_compute_losses_impl",
-        lambda self, input_batch=None, target_batch=None, epoch=0, **kw: captured.update(
-            inp=input_batch
-        )
-        or {"loss_total": torch.zeros(())},
+        shared_step_stub(
+            lambda self, input_batch=None, target_batch=None, epoch=0, **kw: captured.update(
+                inp=input_batch
+            )
+            or {"loss_total": torch.zeros(())}
+        ),
         raising=False,
     )
     batch = {"input": torch.zeros(2, 1, 4, 4), "target": torch.zeros(2, 1, 4, 4)}

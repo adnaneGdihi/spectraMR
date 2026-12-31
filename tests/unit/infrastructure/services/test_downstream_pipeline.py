@@ -81,3 +81,28 @@ def test_protocol_compatibility() -> None:
     clf = BrainClassificationAdapter(_IdentityClassifier(), num_classes=3)
     assert isinstance(seg, IDownstreamModelService)
     assert isinstance(clf, IDownstreamModelService)
+
+
+class _FixedClassifier(nn.Module):
+    logits: torch.Tensor
+
+    def __init__(self, classes: list[int]) -> None:
+        super().__init__()
+        self.register_buffer("logits", torch.eye(3)[classes])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.logits
+
+
+def test_a_class_absent_from_the_labels_does_not_lower_the_macro_average() -> None:
+    adapter = BrainClassificationAdapter(_FixedClassifier([0, 1, 0]), num_classes=3)
+    m = adapter.compute_metric(torch.zeros(3, 1, 4, 4), torch.tensor([0, 1, 0]))
+    assert (m["sensitivity"], m["specificity"]) == (1.0, 1.0)
+
+
+def test_pipeline_refuses_streams_of_different_length() -> None:
+    import pytest
+
+    pipe = DownstreamEvaluationPipeline([BrainSegmentationAdapter(_IdentitySegmenter())])
+    with pytest.raises(ValueError, match="shorter"):
+        pipe.evaluate([torch.zeros(1, 1, 8, 8)] * 2, [torch.zeros(1, 8, 8).long()])

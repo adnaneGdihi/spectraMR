@@ -54,13 +54,18 @@ _OWNER = {
     "patch_16_16_1": "05bcde3755ccf163b4ab865104bb636d86d89fa643daa737090dce26bc25b495",
     "patch_auto": "1db13c86548974e326e278737b49dc2970a02accffddf89b8aca52aeabb5b75a",
     "digital_twin": "a07ffa93665b23c8d95c2f96c02481ef3362a402a05d22e4361ad70a2c31ce20",
-    "resample_isotropic": "7fce6daba627aa7ffa3741666b4ef2e537594120c4cbb30bdc293a2e8fd47b38",
 }
+#: Of the owner, whose resample ran after the positions were dropped and so left the input alone.
+_ISOTROPIC_WITHOUT_EFFECT = "7fce6daba627aa7ffa3741666b4ef2e537594120c4cbb30bdc293a2e8fd47b38"
 
 
-@pytest.mark.parametrize("name", FIXTURES)
+@pytest.mark.parametrize("name", _OWNER)
 def test_plane_signature_equals_the_recorded_owner_signature(name):
     assert compute_infer_signature(FIXTURES[name]()) == _OWNER[name]
+
+
+def test_a_checkpoint_from_an_isotropic_resample_without_effect_is_not_taken_for_a_new_one():
+    assert compute_infer_signature(_resample()) != _ISOTROPIC_WITHOUT_EFFECT
 
 
 def test_the_signature_walk_asks_the_plane(monkeypatch):

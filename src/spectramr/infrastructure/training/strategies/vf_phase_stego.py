@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.infrastructure.physics.phase_steganography import PhaseSteganographicMarker
 
 
@@ -43,8 +44,9 @@ class PhaseStegoHook:
     def scores(self, clean_complex: torch.Tensor) -> dict[str, float]:
         """``marker_residual_after_magnitude``: mean |  |marked| - |clean|  | (0 if invisible)."""
         marker = self._get(clean_complex.shape)
-        residual = (marker.erase(marker.inject(clean_complex)) - clean_complex.abs()).abs()
-        return {"val_marker_residual_after_magnitude": float(residual.mean())}
+        erased = marker.erase(marker.inject(clean_complex))
+        residual = shared_metric("mae", erased.device)(erased, clean_complex.abs())
+        return {"val_marker_residual_after_magnitude": float(residual)}
 
     def displacement_rmse_px(
         self,
@@ -86,5 +88,6 @@ class PhaseStegoHook:
         dphi = torch.angle((corrupted * joint_clean.conj()).mean(dim=1))  # [B, H, W]
         est = dphi / gnorm.clamp_min(1e-12)
         true = (displacement_px[:, 0] * gx + displacement_px[:, 1] * gy) / gnorm.clamp_min(1e-12)
-        err = (est - true)[:, usable]
-        return {"val_stego_displacement_rmse_px": float(err.pow(2).mean().sqrt())}
+        error = (est - true)[:, usable]
+        rmse = shared_metric("rmse", error.device)(error, torch.zeros_like(error))
+        return {"val_stego_displacement_rmse_px": float(rmse)}

@@ -25,10 +25,10 @@ def test_registry_builds_it_with_the_encoder_frozen() -> None:
     populate_model_registry()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
-        from spectramr.models.factories.model_factory import ModelFactory
+        from spectramr.models.construction.construct import construct_generator
 
     kw = {**_ENC, "embedding_dim": 8, "head": _HEAD}
-    model = ModelFactory().create_generator(
+    model = construct_generator(
         model_type="frozen_backbone_with_head",
         in_channels=1,
         out_channels=1,

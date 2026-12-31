@@ -21,6 +21,7 @@ back before scoring.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, ClassVar
 
@@ -29,14 +30,18 @@ import torch
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.complex_kspace_diffusion_steps import (
-    complex_kspace_losses,
+    complex_kspace_inputs,
     flat_rows,
     measurement_scale,
 )
 from spectramr.infrastructure.training.strategies.input_noise_gain_seam import gain_declared
 
 from .diffusion import DiffusionTrainingStrategy
+from .engine import LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin
+from .listed_loss_build import pair_term
 from .mixins.utils import _callable_accepts_kwarg
 from .validation_chunking import forward_in_chunks
 
@@ -44,7 +49,7 @@ from .validation_chunking import forward_in_chunks
 SUPPORTED_DC_METHODS: frozenset[str] = frozenset({"hard"})
 
 
-class ComplexKspaceDiffusionStrategy(DiffusionTrainingStrategy):
+class ComplexKspaceDiffusionStrategy(InlineObjectiveMixin, DiffusionTrainingStrategy):
     """Epsilon-prediction DDPM on complex k-space with hard DC in the reverse chain."""
 
     validation_skips_input_preparation = (
@@ -58,6 +63,10 @@ class ComplexKspaceDiffusionStrategy(DiffusionTrainingStrategy):
 
     #: Loss ownership (issue #1918). The epsilon MSE is the whole objective, computed inline.
     #: A builder image loss has no clean image to meet here, so none is folded.
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "eps_matching": "image_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"eps_matching"})
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = False
     empty_loss_stack_is_design: ClassVar[bool] = True
@@ -140,14 +149,15 @@ class ComplexKspaceDiffusionStrategy(DiffusionTrainingStrategy):
             )
         return out
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        return complex_kspace_losses(self, input_batch, target_batch, epoch, **kwargs)
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (pair_term(self, "loss_eps_kspace", "eps_matching"),)
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        return complex_kspace_inputs(self, step)
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        ctx = prepared.batch_context
+        return Prediction(self._call_generator(ctx["gen"], prepared.model_input, ctx["t"]))
 
     @torch.no_grad()
     def sample_with_dc(self, gen: Any, y: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:

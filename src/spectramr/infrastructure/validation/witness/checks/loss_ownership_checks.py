@@ -85,14 +85,16 @@ def declared_image_loss_names(settings: object) -> list[str]:
     return declared_list_entries(settings, "image_losses")
 
 
-def loss_ownership_defect(names: list[str], strategy_cls: type | None) -> tuple[str | None, bool]:
+def loss_ownership_defect(
+    names: list[str], strategy_cls: type | None, settings: object = None
+) -> tuple[str | None, bool]:
     """``(message, declared)``: the finding or None, and whether the strategy declared.
 
     ``declared`` False means the strategy has not stated its ownership, which the
     caller reports as UNVERIFIED rather than as a pass.
     """
     from spectramr.infrastructure.training.strategies.loss_folding import (
-        declared_inline_losses,
+        inline_losses_for,
         list_folding,
         unreachable_image_losses,
     )
@@ -103,7 +105,7 @@ def loss_ownership_defect(names: list[str], strategy_cls: type | None) -> tuple[
 
     if strategy_cls is None:
         return None, False
-    inline = declared_inline_losses(strategy_cls)
+    inline = inline_losses_for(strategy_cls, settings)
     folds = list_folding(strategy_cls)["image_losses"]
     if inline is None or folds is None:
         return None, False
@@ -111,7 +113,7 @@ def loss_ownership_defect(names: list[str], strategy_cls: type | None) -> tuple[
     def _reaches_when_folded(name: str) -> bool:
         if name.lower() in ADVERSARIAL_REGULARIZATION_LOSSES:
             return False  # built, then skipped by the unified computer
-        return LossRegistry.is_registered(name)
+        return LossRegistry.is_selectable(name)
 
     lost = unreachable_image_losses(names, inline, folds, _reaches_when_folded)
     if not lost:
@@ -153,7 +155,7 @@ def image_losses_reach_the_objective(subject: WitnessSubject) -> WitnessVerdict:
             tier=Tier.T1,
         )
     strategy_cls = _resolve_strategy(settings)
-    message, declared = loss_ownership_defect(names, strategy_cls)
+    message, declared = loss_ownership_defect(names, strategy_cls, settings)
     if not declared:
         who = strategy_cls.__name__ if strategy_cls is not None else "an unresolved strategy"
         return WitnessVerdict(
@@ -225,7 +227,7 @@ def _domain_verdict(passed: bool, message: str, severity: Severity) -> WitnessVe
 def domain_losses_reach_the_objective(subject: WitnessSubject) -> WitnessVerdict:
     """Error on a built entry the strategy drops; UNVERIFIED where folding is undeclared."""
     from spectramr.infrastructure.training.strategies.loss_folding import (
-        declared_inline_losses,
+        inline_losses_for,
         list_folding,
         unreachable_losses,
     )
@@ -242,11 +244,11 @@ def domain_losses_reach_the_objective(subject: WitnessSubject) -> WitnessVerdict
             "losses reach the objective is not known, and unknown is not a pass",
             Severity.ERROR,
         )
-    inline = declared_inline_losses(strategy_cls) or frozenset()
+    inline = inline_losses_for(strategy_cls, settings) or frozenset()
     from spectramr.models.losses.registry import LossRegistry
 
     lost, unverified = unreachable_losses(
-        entries, inline, list_folding(strategy_cls), LossRegistry.is_registered
+        entries, inline, list_folding(strategy_cls), LossRegistry.is_selectable
     )
     who = strategy_cls.__name__
     severity = ownership_outcome(bool(lost), bool(unverified), _on_baseline(strategy_cls))

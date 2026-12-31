@@ -7,6 +7,7 @@ batch unpacking, prediction generation, and metric computation.
 import functools
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from types import MappingProxyType
 from typing import Any, ClassVar
 
@@ -39,11 +40,12 @@ from .test_time_refinement import (
     resolve_test_time_optimization,
 )
 from .utils import interleave_complex_channels, pick_present
-from .validation_context import SUPPLIED_FIELDS, context_metric_names, fold_depth
+from .validation_context import SUPPLIED_FIELDS, context_metric_names, fold_depth, unfold_depth
 from .validation_context_metrics import compute_context_metrics
-from .validation_measurement import project_prediction, with_measurement
+from .validation_measurement import project_prediction, simulates_scans, with_measurement
 from .validation_noise import metrics_needing_noise_cov, validation_noise_covariance
 from .validation_objective import validation_objective
+from .validation_support import coil_support_scores
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +68,7 @@ class ModelValidationMixin(ABC):
     #: ``validation.scoring.recorrupted_inference``, resolved on the first step:
     #: ``False`` until then, ``None`` when the knob is off.
     _recorrupted_inference: RecorruptedInference | TestTimeRefinement | bool | None = False
+    _observe_condition: Callable[..., None]  #: of ``ValidationMixin``
 
     # Overwritten per instance by BaseTrainingStrategy; the empty default keeps bare stubs valid.
     adapter_chains: Any = MappingProxyType({})
@@ -375,7 +378,7 @@ class ModelValidationMixin(ABC):
 
         # Depth folds into the batch once, here, so the projection, the context
         # metrics and the image metrics all see the (B, C, H, W) layout.
-        hr_fakes, _ = fold_depth(hr_fakes)
+        hr_fakes, depth = fold_depth(hr_fakes)
         input_batch, _ = fold_depth(input_batch)
         measured, _ = fold_depth(measured)
         loaded_input, _ = fold_depth(loaded_input)
@@ -406,6 +409,11 @@ class ModelValidationMixin(ABC):
                     "certificate, which reads the raw one.",
                     maps_key,
                 )
+
+        if target_batch is not None and getattr(self, "_condition_probe", None) is not None:
+            # One condition_index per item, so a volume is scored whole, not per slice.
+            volumes = (unfold_depth(x, depth) for x in (hr_fakes, measured, target_batch))
+            self._observe_condition(*volumes, batch_data, kwargs.get("batch_idx"))
 
         # Attached by the held-out test pass only: every test slice is rendered and guarded.
         test_writer = getattr(self, "_test_slice_writer", None)
@@ -461,6 +469,10 @@ class ModelValidationMixin(ABC):
                             config.model,
                             _graded_forward,
                             loaded_input=loaded_input,
+                            simulated_scan=simulates_scans(config),
+                            change_probe=val_config.scoring.change_probe if val_config else None,
+                            reads_kspace=config.model.input_type == "kspace"
+                            or self.validation_reads_context_measurement,
                             projected=projector,
                             signal_domain=domain,
                             image_prediction=(
@@ -496,6 +508,7 @@ class ModelValidationMixin(ABC):
                 for k, v in computed.items():
                     metrics[f"val_{k}"] = v
 
+                transform = functools.partial(self._apply_metric_transforms, batch_data=batch_data)
                 # Zero-filled / identity baseline (cohort review 2026-09-02,
                 # T0.7): the INPUT, graded exactly like the prediction on the
                 # cheap full-reference metrics the arm already computes. A
@@ -509,12 +522,15 @@ class ModelValidationMixin(ABC):
                             measured,
                             target_batch,
                             computer,
-                            functools.partial(
-                                self._apply_metric_transforms, batch_data=batch_data
-                            ),
+                            transform,
                             val_config,
                         )
                     )
+
+                if val_config is not None and val_config.scoring.coil_support_metrics:
+                    zero_filled = transform(measured, target_batch, val_config)
+                    pairs = {"val_support_": views[:2], "val_zf_support_": zero_filled}
+                    metrics.update(coil_support_scores(pairs, batch_data, computer))
 
         if isinstance(estimator, TestTimeRefinement):
             metrics.update(estimator.metrics())

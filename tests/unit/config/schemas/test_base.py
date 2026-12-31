@@ -49,7 +49,7 @@ _UNSUPPORTED = "5.0"
 def _base_sections() -> dict:
     """The always-required sections, mirroring ``tests/unit/config/test_settings.py``."""
     return {
-        "data": {"train_path": "/tmp/train", "val_path": "/tmp/val", "loader": {"batch_size": 2}},
+        "data": {"loader": {"batch_size": 2}},
         "optimization": {"optimizer": {"learning_rate": 1e-4}},
         "logging": {},
         "model": {"model_type": "unet"},

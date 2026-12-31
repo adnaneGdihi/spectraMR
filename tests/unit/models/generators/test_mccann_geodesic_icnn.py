@@ -120,7 +120,7 @@ def test_registered() -> None:
 def test_probe_skip_includes_dead_loss() -> None:
     """McCann is the identity when source field == target field (the probe's
     synthetic case), so the configured placeholder l1 is ~0; the real objective
-    is the strategy's compute_mccann_loss. The model must opt the dead_loss gate
+    is the strategy's own L1 term. The model must opt the dead_loss gate
     out to avoid a Tier-2 false positive (cluster g_total_loss=0.0758)."""
     assert McCannGeodesicICNN.synthetic_forward_probe_skip >= {
         "identity_collapse",

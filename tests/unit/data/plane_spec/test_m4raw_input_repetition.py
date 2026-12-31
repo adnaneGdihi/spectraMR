@@ -14,7 +14,7 @@ import pytest
 import torch
 
 from spectramr.data.index.m4raw_identity import parse_m4raw_file_id
-from spectramr.data.m4raw.nex import _average_reps
+from spectramr.data.nex_averaging import reduce_reps as _average_reps
 from spectramr.data.plane.datasets.m4raw import M4RawRepetitionDataset
 from spectramr.data.plane_spec.m4raw_input_repetition import (
     VALID_INPUT_REPETITIONS,

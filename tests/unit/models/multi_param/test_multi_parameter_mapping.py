@@ -29,7 +29,6 @@ from spectramr.models.multi_param.multi_parameter_mapping import (
     UncertaintyWeightedMultiTaskLoss,
 )
 
-
 # ---------------------------------------------------------------------------
 # MultiParameterHead — construction
 # ---------------------------------------------------------------------------
@@ -158,7 +157,7 @@ def test_loss_empty_losses_dict_rejected() -> None:
 
 
 def test_loss_kendall_closed_form_at_zero_log_var() -> None:
-    r"""When σ = 0, the loss is ``0.5 · L_1 + 0.5 · L_2 + ... = 0.5 · sum``."""
+    r"""When sigma = 0, the loss is ``0.5 * L_1 + 0.5 * L_2 + ... = 0.5 * sum``."""
     loss = UncertaintyWeightedMultiTaskLoss(
         task_names=["t1", "t2"], init_log_var=0.0
     )
@@ -193,3 +192,12 @@ def test_loss_unknown_task_silently_skipped() -> None:
     out = loss({"t1": torch.tensor(1.0), "unrelated": torch.tensor(99.0)}).item()
     expected = 0.5 * 1.0 + 0.0  # only t1 counted
     assert pytest.approx(out) == expected
+
+
+def test_the_perfusion_head_is_built_only_with_a_scale():
+    features = torch.ones(1, 4, 8, 8)
+    assert "perfusion" not in MultiParameterHead(4)(features)
+    out = MultiParameterHead(4, perfusion_scale=5e-3)(features)
+    assert torch.allclose(out["perfusion"], torch.full((1, 1, 8, 8), 5e-3 * 0.693147))
+    with pytest.raises(ValueError, match="perfusion_scale"):
+        MultiParameterHead(4, perfusion_scale=-1.0)

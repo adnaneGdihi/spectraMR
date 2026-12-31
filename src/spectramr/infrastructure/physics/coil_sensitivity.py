@@ -32,6 +32,7 @@ import torch.nn.functional as F
 
 from spectramr.core.tensor_memo import TensorMemo
 from spectramr.infrastructure.physics import coil_native
+from spectramr.infrastructure.physics.calibration_box import window_to_box
 from spectramr.infrastructure.physics.native_csm import (
     ESPIRiTSubspace,
     calibrated_maps,
@@ -45,23 +46,17 @@ from spectramr.infrastructure.physics.native_linalg import hermitian_eigh
 
 logger = logging.getLogger(__name__)
 
-def estimate_csm_rss(
-    kspace: torch.Tensor,
-    num_coils: int,
-    kernel_size: int = 7,
-    threshold: float = 0.05,
-) -> torch.Tensor:
-    """Estimate coil sensitivity maps using Root-Sum-Squares (RSS) normalization.
+def estimate_csm_rss(kspace: torch.Tensor, num_coils: int, acs_size: int = 24) -> torch.Tensor:
+    """Each coil's low-resolution image over the root sum of squares of all of them.
 
-    NOTE: This is NOT the ESPIRiT method. It uses simple RSS normalization
-    which is not robust to signal voids or aliasing. Use for testing or
-    simple baselines only.
+    The images come from the centred ``acs_size`` square of k-space under a Hann window, zero
+    elsewhere, so the maps keep the geometry of the full grid and no undersampled line enters.
+    Where the object has no signal the maps are noise. Simpler than ESPIRiT, and less exact.
 
     Args:
-        kspace: Complex k-space data (B, num_coils, H, W)
+        kspace: Complex k-space data (B, num_coils, H, W), DC centred
         num_coils: Number of coils (should match kspace.shape[1])
-        kernel_size: Size of the calibration kernel (used for center crop)
-        threshold: Unused in RSS method (kept for API compatibility)
+        acs_size: Side of the calibration square, at most the matrix size
 
     Returns:
         Complex sensitivity maps (B, num_coils, H, W)
@@ -69,53 +64,11 @@ def estimate_csm_rss(
     """
     if kspace.dim() != 4:
         raise ValueError(f"Expected 4D kspace (B, C, H, W), got {kspace.dim()}D")
-
-    batch_size, n_coils, height, width = kspace.shape
-
+    n_coils = kspace.shape[1]
     if n_coils != num_coils:
         raise ValueError(f"kspace has {n_coils} coils but num_coils={num_coils}")
 
-    # For simplicity, implement a basic ESPIRiT-like estimation
-    # In practice, this would use more sophisticated calibration
-
-    # Convert to image domain for estimation
-    from .fft_ops import ifft2c
-
-    images = ifft2c(kspace)  # (B, num_coils, H, W)
-
-    # Use center region for calibration (assuming fully sampled center)
-    cal_size = min(kernel_size * 4, min(height, width) // 2)
-    center_h = height // 2
-    center_w = width // 2
-
-    cal_images = images[
-        :,
-        :,
-        center_h - cal_size // 2 : center_h + cal_size // 2,
-        center_w - cal_size // 2 : center_w + cal_size // 2,
-    ]
-
-    # Estimate sensitivities as normalized coil images
-    # This is a simplified version - real ESPIRiT uses eigenvalue decomposition
-    rss = torch.sqrt(torch.sum(torch.abs(cal_images) ** 2, dim=1, keepdim=True))
-    smaps = cal_images / (rss + 1e-8)
-
-    # Interpolate back to full size (handle complex tensors)
-    smaps_real = F.interpolate(
-        smaps.real,
-        size=(height, width),
-        mode="bilinear",
-        align_corners=False,
-    )
-    smaps_imag = F.interpolate(
-        smaps.imag,
-        size=(height, width),
-        mode="bilinear",
-        align_corners=False,
-    )
-    smaps_full = torch.complex(smaps_real, smaps_imag)
-
-    return smaps_full
+    return calibrated_maps(kspace, log_scaled=False, method="rss", acs_size=acs_size)  # type: ignore[return-value]
 
 
 def estimate_csm_power_iter(
@@ -123,18 +76,18 @@ def estimate_csm_power_iter(
     num_coils: int,
     kernel_size: int = 7,
     num_iter: int = 10,
-    seed: int = 0,
 ) -> torch.Tensor:
-    """Power-iteration coil maps ``(B, C, H, W)`` (or 5-D, depth folded), run by spectramr_io.
+    """Coil maps ``(B, C, H, W)`` (or 5-D, depth folded) by power iteration on the local coil
+    covariance (Walsh et al. 2000), run by spectramr_io.
 
     Args:
         kspace: Complex k-space; the device picks the backend (CPU, or CUDA complex64).
             A tensor that requires grad raises.
         num_coils: Number of coils
-        kernel_size: Size of calibration kernel (default: 7)
+        kernel_size: Side of the window the covariance is averaged over, in pixels (default: 7)
         num_iter: Number of power iterations (default: 10)
     """
-    return power_iter_maps(kspace, num_coils, kernel_size, num_iter, seed)
+    return power_iter_maps(kspace, num_coils, kernel_size, num_iter)
 
 
 def load_csm_from_file(
@@ -143,6 +96,8 @@ def load_csm_from_file(
 ) -> torch.Tensor:
     """Load complex coil maps from ``.pt``/``.pth``/``.npy``/``.nii``/``.nii.gz`` (spectramr_io's readers)."""
     smaps = torch.from_numpy(read_maps(file_path))
+    if not torch.isfinite(smaps).all():
+        raise ValueError(f"CSM in {file_path!r} has NaN or inf values")
     if expected_shape is not None and tuple(smaps.shape) != tuple(expected_shape):
         raise ValueError(
             f"Loaded CSM shape {tuple(smaps.shape)} != expected {tuple(expected_shape)} "
@@ -355,64 +310,12 @@ def coil_support(smaps: torch.Tensor, min_support_frac: float = 1e-2) -> torch.T
     return denominator >= floor
 
 
-def estimate_acs_hanning_csm(
-    kspace: torch.Tensor,
-    center_fraction: float = 0.03,
-) -> torch.Tensor:
-    """Estimate coil sensitivity maps using center ACS region with 2D Hanning window.
-
-    This captures the low-frequency phase and magnitude profile of each coil,
-    useful for SENSE-based validation and cross-contrast applications.
-
-    Args:
-        kspace: Complex k-space data (B, num_coils, H, W).
-                Must be centered (low frequencies in the middle).
-        center_fraction: Fraction of k-space center to extract (default 0.03 -> 3%).
-
-    Returns:
-        Complex sensitivity maps (B, num_coils, H, W).
-    """
-    from .fft_ops import ifft2c
-
-    if kspace.dim() != 4:
-        raise ValueError(f"Expected 4D kspace (B, C, H, W), got {kspace.dim()}D")
-
-    B, C, H, W = kspace.shape
-
-    # 1. Define ACS region size
-    acs_h = max(1, int(H * center_fraction))
-    acs_w = max(1, int(W * center_fraction))
-
-    # 2. Extract ACS region (center crop)
-    center_h, center_w = H // 2, W // 2
-    h_start = center_h - acs_h // 2
-    h_end = h_start + acs_h
-    w_start = center_w - acs_w // 2
-    w_end = w_start + acs_w
-
-    kspace_acs = torch.zeros_like(kspace)
-    kspace_acs[:, :, h_start:h_end, w_start:w_end] = kspace[:, :, h_start:h_end, w_start:w_end]
-
-    # 3. Apply 2D Hanning window to avoid ringing artifacts
-    # Create 1D Hanning windows and use outer product for 2D
-    window_h = torch.hann_window(acs_h, device=kspace.device, dtype=kspace.real.dtype)
-    window_w = torch.hann_window(acs_w, device=kspace.device, dtype=kspace.real.dtype)
-    hanning_2d = torch.outer(window_h, window_w)  # (acs_h, acs_w)
-
-    # Broadcast to (B, C, acs_h, acs_w) and apply the window
-    kspace_acs[:, :, h_start:h_end, w_start:w_end] *= hanning_2d.unsqueeze(0).unsqueeze(0)
-
-    # 4. Transform to image domain to retrieve low-res coil images
-    low_res_coil_images = ifft2c(kspace_acs)  # (B, C, H, W) complex
-
-    # 5. Calculate Root-Sum-Square (RSS) magnitude across coils to represent Anatomy
-    rss_mag = torch.sqrt(torch.sum(torch.abs(low_res_coil_images) ** 2, dim=1, keepdim=True))
-
-    # 6. Normalize per-coil images by the RSS magnitude to isolate Coil Phase/Bias (S_c)
-    # Adding small epsilon to prevent division by zero in the background air region
-    smaps = low_res_coil_images / (rss_mag + 1e-8)
-
-    return smaps
+def coil_power_and_support(
+    smaps: torch.Tensor, min_support_frac: float = 1e-2
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`sense_denominator` and :func:`coil_support` from one pass over the maps."""
+    denominator, floor = _support_floor(smaps, min_support_frac)
+    return denominator.clamp(min=floor), denominator >= floor
 
 
 def espirit_acs_window(
@@ -1043,7 +946,7 @@ def estimate_smaps(
         method: One of ``none``, ``power_iter``, ``espirit``, ``pinn``, ``rss``,
             ``file``.
         kernel_size: Calibration kernel size (power_iter / espirit).
-        acs_size: Autocalibration-region size (espirit).
+        acs_size: Autocalibration-region size (espirit / rss).
         eigen_threshold: ESPIRiT eigenvalue threshold.
         maps_path: Required when ``method == "file"``.
         acs_only: Pre-crop to the central ``acs_size`` block before dispatch so
@@ -1074,7 +977,7 @@ def estimate_smaps(
             eigen_threshold=eigen_threshold,
         )
     if method == "rss":
-        return estimate_csm_rss(kspace, n_coils)
+        return estimate_csm_rss(kspace, n_coils, acs_size=acs_size)
     if method == "pinn":
         return estimate_csm_pinn(kspace, n_coils)
     if method == "file":
@@ -1100,8 +1003,8 @@ def estimate_smaps_calibrated(
 
     The one owner (non-negotiable 17) of the sequence every runtime consumer needs, reached through
     :func:`estimate_smaps_from_measurement` by training, validation and sampling alike: confine the
-    calibration to the ACS, estimate (``spectramr_io`` for ``power_iter`` and ``espirit``, which
-    returns at input resolution), and normalise so ``sum_c |s_c|^2 == 1``.
+    calibration to the ACS, estimate (``spectramr_io``, but torch for ``pinn``; all return at input
+    resolution), and normalise so ``sum_c |s_c|^2 == 1``.
 
     **The normalisation runs last.** Interpolating ``real`` and ``imag`` of an already normalised map
     returns the chord between two unit-modulus phases and collapses the modulus between grid nodes
@@ -1122,15 +1025,23 @@ def estimate_smaps_calibrated(
         method: Any :func:`estimate_smaps` method. ``"none"`` returns ``None``.
         out_size: ``(H, W)`` to resize onto when the maps do not already match.
         eps: Floor inside the RSS divide.
-        **estimation_kwargs: ``kernel_size`` / ``acs_size`` / ``eigen_threshold``
-            / ``maps_path``, as :func:`resolve_estimation_settings` returns them.
+        **estimation_kwargs: ``kernel_size`` / ``acs_size`` / ``acs_rows`` (the box's rows
+            when it is taller than ``acs_size``) / ``eigen_threshold`` / ``maps_path``,
+            as :func:`resolve_estimation_settings` returns them.
 
     Returns:
         ``(B, C, H, W)`` complex maps with unit coil-RSS, or ``None`` for
         ``method="none"``.
     """
+    if (rows := estimation_kwargs.pop("acs_rows", None)) is not None:
+        if method != "power_iter":
+            raise ValueError(f"acs_rows needs method='power_iter', got {method!r}.")
+        rows = int(rows)  # type: ignore[call-overload]
+        cols = int(estimation_kwargs.get("acs_size", 24))  # type: ignore[call-overload]
+        kspace = window_to_box(kspace, rows, cols)
+        estimation_kwargs["acs_size"] = max(rows, cols)
     if method == "pinn":  # the SIREN fit runs autograd, which spectramr_io does not port
-        return _pinn_calibrated(kspace, log_scaled, out_size, eps, estimation_kwargs)
+        return _pinn_calibrated(kspace, log_scaled, out_size, eps)
     grid = tuple(kspace.shape[-2:])
     resize = out_size is not None and method not in ("none", "file") and tuple(out_size) != grid
     maps = calibrated_maps(
@@ -1149,13 +1060,12 @@ def _pinn_calibrated(
     log_scaled: bool,
     out_size: tuple[int, int] | None,
     eps: float,
-    estimation_kwargs: dict[str, object],
 ) -> torch.Tensor:
     if log_scaled:
         from spectramr.data.normalization.kspace_log import decompress_kspace_log
 
         kspace = decompress_kspace_log(kspace)
-    smaps = estimate_smaps(kspace, method="pinn", acs_only=False, **estimation_kwargs).detach()  # type: ignore[arg-type,union-attr]
+    smaps = estimate_csm_pinn(kspace.detach(), kspace.shape[1]).detach()
     return _resized_unit_rss(smaps, out_size, eps)
 
 
@@ -1171,7 +1081,7 @@ def _resized_unit_rss(
     return smaps / torch.sqrt((smaps.abs() ** 2).sum(dim=1, keepdim=True) + eps)
 
 
-_ESTIMATION_SUB_KNOBS = ("kernel_size", "acs_size", "eigen_threshold", "maps_path")
+_ESTIMATION_SUB_KNOBS = ("kernel_size", "acs_size", "acs_rows", "eigen_threshold", "maps_path")
 
 
 def _read(container: object, key: str) -> object | None:
@@ -1559,11 +1469,11 @@ __all__ = [
     "SMAP_KSPACE_PEAK_RATIO",
     "clear_smaps_spectrum_memo",
     "coil_combine_sense",
+    "coil_power_and_support",
     "coil_support",
     "create_synthetic_csm",
     "espirit_acs_window",
     "espirit_min_acs_size",
-    "estimate_acs_hanning_csm",
     "estimate_csm_espirit",
     "estimate_csm_pinn",
     "estimate_csm_power_iter",

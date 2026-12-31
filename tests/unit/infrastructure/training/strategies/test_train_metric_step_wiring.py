@@ -41,6 +41,10 @@ import pytest
 
 from spectramr.infrastructure.training.strategies import reconstruction as _recon_mod
 from spectramr.infrastructure.training.strategies import vae as _vae_mod
+from spectramr.infrastructure.training.strategies.column_report import graded_metrics_report
+from spectramr.infrastructure.training.strategies.engine.reconstruction_parts import (
+    TrainingMetricsReporter,
+)
 from spectramr.infrastructure.training.utils.metric_views import MetricViews
 
 
@@ -54,7 +58,7 @@ def _loss_impl_sources(module: object) -> list[tuple[str, str]]:
     for _name, obj in inspect.getmembers(module, inspect.isclass):
         if obj.__module__ != module.__name__:
             continue
-        fn = obj.__dict__.get("_compute_losses_impl")
+        fn = obj.__dict__.get("_compute_losses_impl") or obj.__dict__.get("_step_reporters")
         if fn is not None:
             found.append(
                 (f"{module.__name__.rsplit('.', 1)[-1]}.{obj.__name__}", inspect.getsource(fn))
@@ -92,13 +96,14 @@ def test_hook_count_matches_the_source() -> None:
     for mod in (_recon_mod, _vae_mod):
         path = pathlib.Path(inspect.getfile(mod))
         tree = ast.parse(path.read_text(encoding="utf-8"))
+        hooks = ("_compute_losses_impl", "_step_reporters")
         static = [
             cls.name
             for cls in tree.body
             if isinstance(cls, ast.ClassDef)
             and any(
-                isinstance(m, ast.FunctionDef | ast.AsyncFunctionDef)
-                and m.name == "_compute_losses_impl"
+                (isinstance(m, ast.FunctionDef) and m.name in hooks)
+                or (isinstance(m, ast.Assign) and getattr(m.targets[0], "id", None) in hooks)
                 for m in cls.body
             )
         ]
@@ -111,9 +116,17 @@ def test_hook_count_matches_the_source() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize(("qualname", "src"), _HOOKS, ids=[n for n, _ in _HOOKS])
 def test_train_metrics_fed_live_iteration(qualname: str, src: str) -> None:
+    if "self._step_engine(terms).run(step)" in src:  # a composed hook: the reporter makes the call
+        assert 'iteration=resolve_loop_iteration(self, kwargs.get("iteration"))' in src
+        assert "current_step=ctx.step.iteration" in inspect.getsource(TrainingMetricsReporter.report)
+        engine = inspect.getsource(_recon_mod.ReconstructionStepMixin._step_engine)
+        assert "self._compute_training_metrics," in engine
+        return
+    if "graded_metrics_report(self)" in src:
+        src = inspect.getsource(graded_metrics_report)
     call = re.search(r"_compute_training_metrics\((.*?)\)", src, re.DOTALL)
     assert call is not None, f"{qualname}: no _compute_training_metrics call site found"
-    assert "current_step=iteration" in call.group(1), (
+    assert re.search(r"current_step=(iteration|resolve_loop_iteration\((self|strategy))", call.group(1)), (
         f"{qualname}: the train-metric throttle is not fed the live loop iteration "
         f"(got `{' '.join(call.group(1).split())}`). A frozen step recomputes "
         "SSIM/PSNR/MAE every step (pitfall #16, #1937)."

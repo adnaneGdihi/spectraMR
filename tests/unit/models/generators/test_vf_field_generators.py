@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from spectramr.infrastructure.physics.mrf_fingerprint import ir_fisp_fingerprint, physical_t2
 from spectramr.models.init_registry import populate_model_registry
 
 populate_model_registry()
@@ -132,14 +133,27 @@ class TestTask3SpecificPhysics:
 
     def test_mrf_dict_matching(self) -> None:
         """MRF matcher: different inputs should produce different outputs."""
-        model = MRFDictMatcher(in_channels=2, out_channels=2, dict_size=50)
+        # Sixteen time points: the first two of the train do not separate the tissues.
+        model = MRFDictMatcher(in_channels=16, out_channels=2, dict_size=50)
         model.eval()
-        x1 = torch.randn(1, 2, 16, 16)
-        x2 = torch.randn(1, 2, 16, 16) * 5.0
+        x1 = torch.randn(1, 16, 16, 16)
+        x2 = torch.randn(1, 16, 16, 16) * 5.0
         with torch.no_grad():
             y1 = model(x1)
             y2 = model(x2)
         assert (y1 - y2).abs().mean() > 0.001
+
+    def test_mrf_matcher_estimates_t1_and_t2_before_training(self) -> None:
+        """The atom table maps a fingerprint to its own (T1, T2), each on its own channel."""
+        generator = torch.Generator().manual_seed(0)
+        f = torch.rand(2, 256, generator=generator)
+        f = torch.stack([f[0], physical_t2(f[0], f[1])])
+        stack = ir_fisp_fingerprint(f[0], f[1], 16).T.reshape(1, 16, 16, 16)
+        model = MRFDictMatcher(in_channels=16, out_channels=16, dict_size=500)
+        y = model(stack)
+        assert (y[0, :2].reshape(2, -1) - f).abs().mean(dim=1).max() < 0.03
+        y.square().mean().backward()
+        assert model.dictionary.grad.abs().sum() > 0  # ty: ignore[missing-union-attribute]
 
     def test_reciprocity_gaussian_smooth(self) -> None:
         """Reciprocity: output should be smoother than input."""
@@ -220,3 +234,42 @@ class TestGraphCutUnwrapCapabilityContract:
 
         assert get_model_capabilities("graph_cut_unwrap").output_field_units is None
         assert get_model_capabilities("bssfp_b0_regressor").output_field_units == "Hz"
+
+
+def test_dam_trigfit_iterations_converge_to_the_flip_angle() -> None:
+    """On ideal double-angle signals the unrolled fit returns the flip angle, not a runaway."""
+    alpha = torch.linspace(0.6, 1.4, 9).view(1, 1, 1, 9)
+    x = torch.cat([torch.sin(alpha), torch.sin(2 * alpha)], dim=1)
+    model = DAMTrigFitGenerator(in_channels=2, out_channels=2, num_iters=8)
+    torch.nn.init.ones_(model.output_proj.weight)
+    with torch.no_grad():
+        estimate = (model(x) - x)[:, :1]
+    assert torch.allclose(estimate, alpha, atol=1e-2)
+
+
+@pytest.mark.parametrize("shift", [0, 3, -5])
+def test_siamese_tracker_correlation_returns_the_signed_shift(shift: int) -> None:
+    ref = torch.zeros(1, 2, 32, 32)
+    ref[:, :, 10:14] = 1.0
+    est = SiameseEPITracker()._ncc_shift(ref.roll(shift, dims=2), ref)
+    assert est.item() * 16 == pytest.approx(shift)  # [-1, 1] spans H = 32 pixels
+
+
+def test_phase_tracking_lstm_reads_the_marker_phase() -> None:
+    model = PhaseTrackingLSTM()
+    torch.nn.init.ones_(model.head.weight)
+    x = torch.randn(1, 2, 16, 16)
+    a = model(x, marker_prior=torch.ones(1, 1, 16, 16, dtype=torch.complex64))
+    b = model(x, marker_prior=1j * torch.ones(1, 1, 16, 16, dtype=torch.complex64))
+    assert not torch.allclose(a, b)
+
+
+def test_bssfp_peak_finder_correction_follows_the_input_not_only_the_prior() -> None:
+    model = BSSFPPeakFinder()
+    torch.nn.init.ones_(model.spec_net[-1].weight)  # ty: ignore[invalid-argument-type]
+    marker = torch.zeros(1, 1, 16, 16, dtype=torch.complex64)
+    marker[..., 4:8, 4:8] = 1.0
+    x, y = torch.randn(2, 1, 2, 16, 16).unbind(0)
+    a = model(x, marker_prior=marker) - x
+    b = model(y, marker_prior=marker) - y
+    assert not torch.allclose(a, b, atol=1e-4)

@@ -285,7 +285,8 @@ WORKFLOW_PROFILES: dict[Regime, WorkflowProfile] = {
         signal_domains=frozenset({"spectrum"}),
         forward_operator=None,
         signal_model="mrs_lorentzian",
-        supported_tasks=frozenset({Task.PARAMETER_MAPPING}),
+        # Reconstruction: a method that returns the decay itself, denoised (cadzow).
+        supported_tasks=frozenset({Task.PARAMETER_MAPPING, Task.RECONSTRUCTION}),
     ),
     Regime.FLOW: WorkflowProfile(
         name=Regime.FLOW,

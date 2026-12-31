@@ -116,6 +116,8 @@ def test_stage_losses_resolve_through_the_state_key_to_stage_mapping() -> None:
     fake = SimpleNamespace(
         device="cpu",
         _stage_optimizers={},
+        _global_params=list,
+        _replicas=M._replicas,
         _state_stage={"output": "coarse"},
         _stage_losses={"coarse": {"l1": torch.nn.L1Loss()}},
         _stage_live_weight=lambda stage, name: 10.0,
@@ -141,6 +143,8 @@ def test_no_stage_loss_raises_instead_of_an_implicit_l1_mse() -> None:
     fake = SimpleNamespace(
         device="cpu",
         _stage_optimizers={},
+        _global_params=list,
+        _replicas=M._replicas,
         _state_stage={},
         _stage_losses={},
         _step_stage_optimizers=lambda *a: {},
@@ -185,6 +189,8 @@ def test_a_stage_writing_two_image_state_keys_is_counted_once() -> None:
     fake = SimpleNamespace(
         device="cpu",
         _stage_optimizers={},
+        _global_params=list,
+        _replicas=M._replicas,
         _state_stage={"out_a": "coarse", "out_b": "coarse"},
         _stage_losses={"coarse": {"l1": torch.nn.L1Loss()}},
         _stage_live_weight=lambda stage, name: 10.0,
@@ -210,7 +216,7 @@ def _registry():
     ("model_type", "key", "why"),
     [
         ("dummy", "not_a_parameter", "does not declare it"),  # a signature without **kwargs
-        ("enhanced_deep_unet", "time_dim", "ParameterMapper filter list"),  # the mapper strips it
+        ("enhanced_deep_unet", "time_dim", "map_generator_params drops it"),  # the mapper strips it
         ("kspace_cold_diffusion", "dropout", "never reaches"),  # the closed key set refuses it
     ],
 )

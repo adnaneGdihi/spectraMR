@@ -16,6 +16,7 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch.nn as nn
@@ -72,6 +73,41 @@ _DELIBERATELY_WITHOUT_DC = frozenset(
         "inprogress/pillars/exp_pillar_02_control_kspace_mask.yaml",
         "inprogress/pillars/exp_pillar_02_control_no_focal.yaml",
         "inprogress/pillars/exp_pillar_02_rician_cold_diffusion.yaml",
+        # The unrolled network applies its own data consistency, or the solver in its place.
+        "inprogress/change_sensitivity/earlier_given_m4raw_r4.yaml",
+        "inprogress/change_sensitivity/earlier_given_two_m4raw_r4.yaml",
+        "inprogress/change_sensitivity/earlier_given_unchanged_m4raw_r4.yaml",
+        "inprogress/change_sensitivity/earlier_none_m4raw_r4.yaml",
+        "inprogress/reconstruction/solver_seats_cg_sense_front_m4raw_r2.yaml",
+        "inprogress/reconstruction/solver_seats_cg_sense_slot_learned_m4raw_r2.yaml",
+        "inprogress/reconstruction/solver_seats_cg_sense_slot_m4raw_r2.yaml",
+        "inprogress/reconstruction/solver_seats_grappa_fill_m4raw_r2.yaml",
+        "inprogress/reconstruction/solver_seats_network_m4raw_r2.yaml",
+        "inprogress/reconstruction/solver_seats_nlinv_maps_m4raw_r2.yaml",
+        "inprogress/scanner_twin/scanner_twin_abdomen.yaml",
+        "inprogress/scanner_twin/scanner_twin_averages.yaml",
+        "inprogress/scanner_twin/scanner_twin_cest_unrolled.yaml",
+        "inprogress/scanner_twin/scanner_twin_cest_unrolled_joint.yaml",
+        "inprogress/scanner_twin/scanner_twin_curve_m4raw.yaml",
+        "inprogress/scanner_twin/scanner_twin_curve_real0.yaml",
+        "inprogress/scanner_twin/scanner_twin_curve_real100.yaml",
+        "inprogress/scanner_twin/scanner_twin_curve_real25.yaml",
+        "inprogress/scanner_twin/scanner_twin_heart.yaml",
+        "inprogress/scanner_twin/scanner_twin_heart_flow.yaml",
+        "inprogress/scanner_twin/scanner_twin_heart_gate.yaml",
+        "inprogress/scanner_twin/scanner_twin_heldout_scanner.yaml",
+        "inprogress/scanner_twin/scanner_twin_inserted_lesions.yaml",
+        "inprogress/scanner_twin/scanner_twin_layout_cambridge.yaml",
+        "inprogress/scanner_twin/scanner_twin_layout_zenodo.yaml",
+        "inprogress/scanner_twin/scanner_twin_measured_adaptive.yaml",
+        "inprogress/scanner_twin/scanner_twin_measured_uniform.yaml",
+        "inprogress/scanner_twin/scanner_twin_mixed_m4raw.yaml",
+        "inprogress/scanner_twin/scanner_twin_mixed_m4raw_one_scale.yaml",
+        "inprogress/scanner_twin/scanner_twin_prostate.yaml",
+        "inprogress/scanner_twin/scanner_twin_scan_frozen_fastmri.yaml",
+        "inprogress/scanner_twin/scanner_twin_scan_labels_m4raw.yaml",
+        "inprogress/scanner_twin/scanner_twin_unrolled_adaptive.yaml",
+        "inprogress/scanner_twin/scanner_twin_unrolled_uniform.yaml",
         "inprogress/self_supervised/ei_unrolled_m4raw_r4.yaml",
         "inprogress/self_supervised/robust_ssdu_m4raw_r4.yaml",
         "inprogress/self_supervised/robust_ssdu_selfcal_m4raw_r4.yaml",
@@ -130,12 +166,10 @@ def _class_mentions_dc(cls: type) -> bool:
 def _corpus_facts() -> tuple[ArmFacts, ...]:
     from spectramr.config.settings import TrainingSettings
     from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
-    from spectramr.models.factories.model_factory import ModelFactory
+    from spectramr.models.construction.lookup import generator_class
     from spectramr.models.init_registry import populate_model_registry
 
     populate_model_registry()
-    # The factory's own registry: it overrides some names the bare registry resolves differently.
-    registry = ModelFactory()._registry
     factory = TrainingStrategyFactory()
     owns: dict[str, bool] = {}
     facts = []
@@ -153,7 +187,7 @@ def _corpus_facts() -> tuple[ArmFacts, ...]:
                     continue
                 model_type = str(config.model.model_type)
                 if model_type not in owns:
-                    generator = registry.get_generator_class(model_type)
+                    generator = generator_class(model_type)
                     owns[model_type] = generator is not None and _class_mentions_dc(generator)
                 mro = tuple(k.__name__ for k in strategy.__mro__)
                 facts.append(
@@ -190,7 +224,7 @@ def _family(mro_names: tuple[str, ...]) -> str:
 
 
 def _arm(**overrides) -> ArmFacts:
-    base = {
+    base: dict[str, Any] = {
         "name": "planted.yaml",
         "enabled": True,
         "family": "reconstruction",

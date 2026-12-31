@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
-from spectramr.infrastructure.reporting.metric_names import annotate_frame
+from spectramr.infrastructure.reporting.metric_names import annotate_frame, quality_metrics
 from spectramr.infrastructure.reporting.per_case import per_case_rows
 from spectramr.infrastructure.reporting.plotters._stats import bootstrap_ci
 from spectramr.infrastructure.reporting.style import (
@@ -31,8 +31,6 @@ from spectramr.infrastructure.reporting.style import (
     use_default_style,
 )
 from spectramr.infrastructure.reporting.views import checkpoint_steps, snapshot
-
-_PREFERRED = ("psnr", "ssim", "nmse", "hfen")
 
 
 def _from_per_call(df, per_call_df, view, checkpoint_step=None) -> pd.DataFrame:
@@ -77,7 +75,7 @@ def _pick_metric(rows: pd.DataFrame, metric: str | None) -> str | None:
     available = set(rows["base_metric"])
     if metric is not None:
         return metric if metric in available else None
-    return next((m for m in _PREFERRED if m in available), None)
+    return next(iter(quality_metrics(available)), None)
 
 
 def make(
@@ -151,7 +149,7 @@ def make(
     absent = [m for m in (expected_methods or []) if m not in set(sub["method"].astype(str))]
     if absent:
         note += "; no per-case rows: " + ", ".join(absent)
-    ax.set_title(note, fontsize="x-small", loc="left")
+    ax.set_title(note, fontsize="small", loc="left")
     if sub["method"].nunique() > 1:
         ax.legend(loc="best")
     fig.tight_layout()

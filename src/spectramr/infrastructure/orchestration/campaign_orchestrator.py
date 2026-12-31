@@ -39,6 +39,9 @@ from spectramr.infrastructure.checkpointing.select import (
 from spectramr.infrastructure.orchestration.ablation_config_generator import (
     AblationConfigGenerator,
 )
+from spectramr.infrastructure.orchestration.campaign_inference_checks import (
+    summary_reports_finished,
+)
 from spectramr.infrastructure.orchestration.campaign_state import CampaignState
 from spectramr.infrastructure.orchestration.campaign_status import ExperimentStatus
 from spectramr.infrastructure.orchestration.lifecycle_preflight import (
@@ -410,7 +413,7 @@ class CampaignOrchestrator:
                 failed += 1
 
             # Small delay to avoid overwhelming the scheduler
-            time.sleep(0.3)
+            time.sleep(0 if self.dry_run else 0.3)
 
         # Save state
         state.save()
@@ -816,11 +819,7 @@ class CampaignOrchestrator:
             summary = json.loads((Path(exp.output_dir) / "run_summary.json").read_text())
         except (OSError, ValueError):
             summary = None
-        finished = (
-            isinstance(summary, dict)
-            and summary.get("success") is True
-            and not summary.get("wall_clock_yield")
-        )
+        finished = summary_reports_finished(summary)
         if not finished:
             logger.warning(
                 f"  {exp.name}: checkpoints exist but run_summary.json does not report a "
@@ -1222,7 +1221,7 @@ class CampaignOrchestrator:
                     failed += 1
                     group_had_failure = True
 
-                time.sleep(0.3)
+                time.sleep(0 if self.dry_run else 0.3)
 
             group_job_ids[group.name] = current_group_jobs
             if group_had_failure:

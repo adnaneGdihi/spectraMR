@@ -31,6 +31,14 @@ def test_hutchinson_trace_recovers_identity_trace() -> None:
     assert tr.item() > 0
 
 
+def test_hutchinson_trace_matches_a_linear_score() -> None:
+    torch.manual_seed(0)
+    jac = torch.randn(12, 12)
+    jac = jac + jac.T
+    tr = hutchinson_fisher_trace(lambda x: x @ jac, torch.randn(1, 12), n_probes=2000)
+    assert tr.item() == pytest.approx(jac.square().sum().item(), rel=0.05)
+
+
 def test_posterior_covariance_woodbury_update_is_sym_psd() -> None:
     d = 8
     sigma_inv = torch.eye(d)

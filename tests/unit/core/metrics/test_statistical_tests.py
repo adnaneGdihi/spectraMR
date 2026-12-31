@@ -138,3 +138,15 @@ def test_bootstrap_percentiles_are_numpys() -> None:
     stats = np.random.default_rng(0).standard_normal(1000)
     got = spectramr_io.percentile_numpy(stats, (2.5, 97.5))
     assert got == [float(np.percentile(stats, q)) for q in (2.5, 97.5)]
+
+
+@pytest.mark.parametrize("statistic", ["mean_diff", "median_diff"])
+def test_blockwise_bootstrap_matches_one_resample_at_a_time(statistic):
+    """Drawing resamples in blocks keeps the published intervals: same seed, same stream."""
+    n, reps = 900, 700  # more than one block
+    diff = np.random.default_rng(0).normal(size=n)
+    rng = np.random.default_rng(42)
+    fn = np.mean if statistic == "mean_diff" else np.median
+    loop = [fn(diff[rng.integers(0, n, size=n)]) for _ in range(reps)]
+    ci = StatisticalTests.bootstrap_ci(diff, np.zeros(n), n_bootstrap=reps, statistic=statistic)
+    assert [ci["ci_lower"], ci["ci_upper"]] == pytest.approx(np.percentile(loop, [2.5, 97.5]), rel=1e-12)

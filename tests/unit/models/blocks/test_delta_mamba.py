@@ -129,3 +129,15 @@ def test_freeze_dt_bias_stops_the_bias_gradient_only():
     layer = stack.layers[0]
     assert layer.dt_proj.bias.grad is None
     assert layer.dt_proj.weight.grad is not None
+
+
+def test_every_stacked_layer_sees_normalised_tokens():
+    """A mostly empty slice reaches the stack with huge tokens; un-normalised they overflowed."""
+    torch.manual_seed(0)
+    stack = DeltaMambaStack(D, num_layers=3, d_state=4, backend="reference")
+    peaks: list[float] = []
+    for layer in stack.layers:
+        layer.register_forward_pre_hook(lambda _, args: peaks.append(float(args[0].abs().max())))
+    stack(_input() * 1e4)
+    assert len(peaks) == 3
+    assert max(peaks) <= D**0.5  # the bound LayerNorm puts on one token's largest entry

@@ -7,6 +7,8 @@ including TrainingStepStrategy and BaseTrainingStrategy implementing the Templat
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -73,6 +75,9 @@ from spectramr.infrastructure.training.strategies.base_support.results import ( 
 from spectramr.infrastructure.training.strategies.base_support.training_step_strategy import (
     TrainingStepStrategy,
 )
+from spectramr.infrastructure.training.strategies.mixins.batch_preparation import (
+    BatchPreparationMixin,
+)
 from spectramr.infrastructure.training.strategies.mixins.conditioning_mixin import (
     ConditioningMixin,
 )
@@ -87,6 +92,7 @@ from spectramr.infrastructure.training.strategies.mixins.utils import (  # noqa:
     pick_present,
     reduce_on_device,
 )
+from spectramr.infrastructure.training.strategies.mixins.validation import ValidationMixin
 from spectramr.infrastructure.training.utils.transform_ops import ComplexTensorHandler
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.weights import (
@@ -124,7 +130,13 @@ def _feeds_loaded_input(cls: type) -> bool:
 
 
 class BaseTrainingStrategy(
-    KspaceMixin, EMAMixin, ConditioningMixin, TrainingStepStrategy
+    KspaceMixin,
+    EMAMixin,
+    ConditioningMixin,
+    TrainingStepStrategy,
+    MetricsMixin,
+    BatchPreparationMixin,
+    ValidationMixin,
 ):
     """Base training strategy implementing the Template Method pattern.
 
@@ -213,6 +225,10 @@ class BaseTrainingStrategy(
     #: (``loss_folding_apply.fold_builder_image_losses``) skips exactly this set, so a
     #: declared inline term is never counted twice (mrixfields review 2026-09-03).
     inline_losses: ClassVar[frozenset[str] | None] = None
+
+    #: The losses this strategy trains on, ``name -> loss list``. An arm that declares one of
+    #: them nowhere is refused by the audit and ``LossBuilder`` (``required_losses.py``).
+    required_losses: ClassVar[Mapping[str, str]] = MappingProxyType({})
 
     #: Loss names whose list-entry ``kwargs:`` this strategy builds through
     #: ``build_listed_losses``/``resolve_entry_kwargs``. A name in ``inline_losses`` and not

@@ -26,8 +26,8 @@ BASE: dict[str, Any] = {
     "config_version": "1.0",
     "model": {"model_type": "standard_unet", "in_channels": 1, "out_channels": 1},
     "training": {"training_mode": "reconstruction", "epochs": 1},
-    "optimization": {"optimizer_type": "adam", "learning_rate": 0.001},
-    "logging": {"log_dir": "/tmp/logs", "tensorboard_enabled": False},
+    "optimization": {"optimizer": {"type": "adam", "learning_rate": 0.001}},
+    "logging": {"sinks": {"dir": "/tmp/logs"}},
     "data": {
         "dataset_type": "synthetic",
         "loader": {"batch_size": 2, "num_workers": 0},
@@ -83,15 +83,20 @@ def settings_from(overrides: Mapping[str, Any], workdir) -> TrainingSettings:
 
 
 def _loader_facts(loader, prefix: str) -> dict[str, Any]:
-    ctx = getattr(loader, "multiprocessing_context", None)
     return {
         f"{prefix}batch_size": loader.batch_size,
         f"{prefix}num_workers": loader.num_workers,
         f"{prefix}prefetch_factor": loader.prefetch_factor,
-        f"{prefix}persistent_workers": loader.persistent_workers,
         f"{prefix}pin_memory": loader.pin_memory,
-        f"{prefix}multiprocessing_context": None if ctx is None else ctx.get_start_method(),
-        f"{prefix}timeout": loader.timeout,
+    }
+
+
+def _process_facts(stamp: Mapping[str, Any]) -> dict[str, Any]:
+    """What the plane records for the knobs of worker processes, which its threads do not read."""
+    return {
+        "persistent_workers": stamp["persistent_workers"]["applied"],
+        "multiprocessing_context": stamp["multiprocessing_context"],
+        "timeout": stamp["worker_timeout_s"],
     }
 
 
@@ -100,9 +105,6 @@ def _queue_facts(queue) -> dict[str, Any]:
     return {
         "num_workers": queue.num_workers,
         "prefetch_factor": queue.subject_prefetch,
-        "multiprocessing_context": queue.worker_options.multiprocessing_context,
-        "timeout": queue.worker_options.worker_timeout_s,
-        "persistent_workers": queue.persistent_workers,
         "queue_length": queue.max_length,
         "samples_per_volume": queue.samples_per_volume,
         "sampler": type(sampler).__name__,
@@ -153,6 +155,7 @@ def production_build(
         observed.update({k: v for k, v in _loader_facts(train, "").items() if k != "batch_size"})
         observed["shuffle_subjects"] = not isinstance(train.sampler, SequentialSampler)
     observed.update(_loader_facts(val, "val_"))
+    observed.update(_process_facts(builder.split_provenance.plane["loader"]))
     provenance = {
         "data": {"train": describe_dataloader(train), "val": describe_dataloader(val)},
         "train_sampler_overrides": builder.sampler_overrides,

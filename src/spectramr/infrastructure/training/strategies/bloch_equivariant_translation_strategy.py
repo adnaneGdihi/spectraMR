@@ -19,22 +19,19 @@ from contextlib import nullcontext
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.physics.differentiable_bloch import DifferentiableBlochLayer
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
-from spectramr.infrastructure.training.strategies.loss_folding import (
-    declared_loss_weights,
-    scheduled_overrides,
-)
-from spectramr.infrastructure.training.strategies.loss_folding_apply import (
-    fold_builder_image_losses,
-)
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 from spectramr.models.losses.registry import create_loss
+
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term, graded_loss
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +64,7 @@ class _TissueAtlas:
         return samples.to(self.device, non_blocking=True)
 
 
-class BlochEquivariantTranslationStrategy(BaseTrainingStrategy):
+class BlochEquivariantTranslationStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Cross-field translator with a Bloch-equivariance unpaired branch."""
 
     capabilities = StrategyCapabilities(
@@ -148,9 +145,11 @@ class BlochEquivariantTranslationStrategy(BaseTrainingStrategy):
                 b1_map=None,
             )
 
+        # T2 cannot exceed T1 at either field; the two scales alone put CSF past it.
+        t1_ulf = T1 * self.t1_scale_ulf
         ulf_img = _forward(
-            (T1 * self.t1_scale_ulf).contiguous(),
-            (T2 * self.t2_scale_ulf).contiguous(),
+            t1_ulf.contiguous(),
+            torch.minimum(T2 * self.t2_scale_ulf, t1_ulf).contiguous(),
             self.tr_ulf,
             self.te_ulf,
         )
@@ -159,49 +158,32 @@ class BlochEquivariantTranslationStrategy(BaseTrainingStrategy):
             hf_img.real if torch.is_complex(hf_img) else hf_img
         )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch
-        # Supervised paired branch.
-        hf_pred = self.generator_model(input_batch)
-        supervised = F.l1_loss(hf_pred, target_batch)
-        # Unpaired Bloch-equivariant branch.
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """The paired forward, the unpaired Bloch-simulated one, and the cycle one."""
+        x, target_batch = prepared.model_input, prepared.batch_context["target"]
+        hf_pred = self.generator_model(x)
         with torch.no_grad():
             ulf_sim, hf_sim = self._simulate_pair(self.unpaired_patch**2)
-        hf_predicted_from_sim = self.generator_model(ulf_sim.to(input_batch.device))
-        bloch_eq = self.bloch_eq_loss(hf_predicted_from_sim, hf_sim.to(input_batch.device))[
-            "bloch_equivariance_residual"
-        ]
+        from_sim = self.generator_model(ulf_sim.to(x.device))
         # Downweighted cycle branch (placeholder: identity through the same model).
         # At weight 0 it is only logged, so it needs no backward.
         with nullcontext() if self.lambda_cycle else torch.no_grad():
-            cycle = F.l1_loss(self.generator_model(target_batch), target_batch)
-        out = {
-            "g_total_loss": self._live_loss_weight("l1") * supervised
-            + self.lambda_eq * bloch_eq
-            + self.lambda_cycle * cycle,
-            "bloch_eq_supervised": supervised.detach(),
-            "bloch_eq_residual": bloch_eq.detach(),
-            "bloch_eq_cycle": cycle.detach(),
-        }
-        aux = fold_builder_image_losses(
-            getattr(self.env, "losses", None),
-            self._weight_table,
-            scheduled_overrides(self),
-            hf_pred,
-            target_batch,
-            out,
-            inline_managed=self.inline_losses,
-            iteration=resolve_loop_iteration(self),
+            cycle = self.generator_model(target_batch)
+        return Prediction(hf_pred, intermediates=[from_sim, hf_sim.to(x.device), cycle])
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            Term("bloch_eq_supervised", graded_loss("l1"), "l1"),
+            Term("bloch_eq_residual", self._bloch_residual, self.lambda_eq),
+            Term("bloch_eq_cycle", self._cycle_residual, self.lambda_cycle),
         )
-        if aux is not None:
-            out["g_total_loss"] = out["g_total_loss"] + aux
-        return out
+
+    def _bloch_residual(self, ctx: StepContext) -> torch.Tensor:
+        from_sim, hf_sim, _ = ctx.prediction.intermediates
+        return self.bloch_eq_loss(from_sim, hf_sim)["bloch_equivariance_residual"]
+
+    def _cycle_residual(self, ctx: StepContext) -> torch.Tensor:
+        return shared_loss("l1")(ctx.prediction.intermediates[2], ctx.target)
 
 
 __all__ = ["BlochEquivariantTranslationStrategy"]

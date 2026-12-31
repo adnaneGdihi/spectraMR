@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.mixins.contrast_forwarding import (
     align_contrast_rows,
     bloch_loss_context,
@@ -201,10 +202,12 @@ def test_compute_losses_hands_the_loss_computer_the_bloch_context() -> None:
     acq = build_acquisition_lookup(_MAP, _ROWS)(torch.tensor([1, 2]))
     pred = model(x, acquisition_params=acq)
     s = _strategy(rows=_ROWS)
+    s.loop_state = LoopState()
     s.env = SimpleNamespace(generator=model, losses={})
     s.config.training = SimpleNamespace(tall_sr=None)
     s.config.model = SimpleNamespace(model_type="bloch_parameter_bottleneck")
     s.pinn_module = None
+    s.device = torch.device("cpu")
     s._prepare_batch_context = lambda i, t, **kw: {"hr": t}
     s._prepare_generator_inputs = lambda ctx, i: (i, {})
     s._generate_predictions = lambda lr, kw, ctx: (pred, None)

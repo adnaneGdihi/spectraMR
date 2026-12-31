@@ -33,6 +33,7 @@ class LoopContext:
     resumed_from: Any = None
     exit_stack: Any = None
     theta_session: Any = None
+    condition_state: Any = None
     _checkpoint_manifest: Any = field(init=False)
     _checkpoint_signature: Any = field(init=False)
     _drive_epoch_hooks: Any = field(init=False)
@@ -62,6 +63,7 @@ class LoopContext:
     checkpoint_enabled: Any = field(init=False)
     checkpoint_interval: Any = field(init=False)
     checkpoint_writer: Any = field(init=False)
+    condition_controller: Any = field(init=False)
     consecutive_nonfinite_monitor: Any = field(init=False)
     csv_discarded_keys_warned: Any = field(init=False)
     csv_empty_lr_warned: Any = field(init=False)

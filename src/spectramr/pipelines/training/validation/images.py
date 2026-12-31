@@ -10,6 +10,7 @@ from spectramr.pipelines.training.validation.render import (
     _ensure_4d,
     _kspace_to_image,
     _percentile_window,
+    _slices_to_show,
     _to_magnitude,
 )
 
@@ -119,6 +120,12 @@ def log_validation_images(
             f"[ImageLogging] After _ensure_4d: target_mag.shape={target_mag.shape}, dim={target_mag.ndim}"
         )
 
+        n_rows = target_mag.shape[0]
+        # A slab model's rows are not the target's slices.
+        same_rows = pred_mag.shape[0] == n_rows
+        shown = _slices_to_show(target_mag, max_images_per_batch) if same_rows else slice(None)
+        pred_mag, target_mag = pred_mag[shown], target_mag[shown]
+
         images_dict = {
             "val/predictions": pred_mag[:max_images_per_batch],
             "val/targets": target_mag[:max_images_per_batch],
@@ -194,6 +201,8 @@ def log_validation_images(
             else:
                 input_img = _kspace_to_image(inputs_for_vis)
             input_mag = _ensure_4d(_to_magnitude(input_img))
+            if input_mag.shape[0] == n_rows:
+                input_mag = input_mag[shown]
             images_dict["val/inputs"] = input_mag[:max_images_per_batch]
 
         # ✅ SSOT: Log to TensorBoard if available

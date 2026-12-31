@@ -93,17 +93,25 @@ def owned_modules(self) -> dict[str, nn.Module]:
     return dict(self._owned_modules)
 
 
-def register_owned_module(self, name: str, module: nn.Module) -> nn.Module:
+def register_owned_module(
+    self, name: str, module: nn.Module, *, own_optimizer: bool = False
+) -> nn.Module:
     """Record a module the strategy built outside ``env.models``; return it unchanged.
 
     Under ``ddp`` the module is wrapped so its gradients are all-reduced, and its forward
     must then go through :meth:`call_owned`. Under ``fsdp`` or ``deepspeed`` this raises,
-    because the module is built after the optimizer and cannot be sharded into it.
+    because the module is built after the optimizer and cannot be sharded into it, unless
+    ``own_optimizer``: the module then has an optimizer that holds nothing else, and is
+    replicated beside the sharded model. Its step config must say ``own_optimizer: True``.
     Every rank must register at the same point of the run, since DDP construction
     broadcasts parameters.
     """
     from spectramr.infrastructure.distributed.distributed_training import RankUtility
-    from spectramr.infrastructure.distributed.owned_modules import wrap_owned_module
+    from spectramr.infrastructure.distributed.owned_modules import (
+        OWNED_MODULE,
+        OWNED_OPTIMIZED_MODULE,
+        wrap_owned_module,
+    )
 
     wrapper = wrap_owned_module(
         module,
@@ -111,6 +119,7 @@ def register_owned_module(self, name: str, module: nn.Module) -> nn.Module:
         name=name,
         parallel=getattr(self.config, "parallel", None),
         device=self.device,
+        mechanism=OWNED_OPTIMIZED_MODULE if own_optimizer else OWNED_MODULE,
     )
     self._owned_modules[name] = module
     if wrapper is None:

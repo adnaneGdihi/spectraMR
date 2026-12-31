@@ -511,6 +511,8 @@ VALID_MODEL_TYPES = [
     "jfe_varnet",
     # Legacy experiment model types
     "latent_flow",
+    "slice_to_volume_flow",
+    "volume_latent_autoencoder",
     "varnet",
     "artifact_robust_generator",
     "vit_kan_generator",
@@ -813,6 +815,7 @@ LOSS_WEIGHT_RANGES = {
 # ─────────────────────────────────────────────────────────────────────────────
 CONTRAST_THREADED_STRATEGIES: frozenset[str] = frozenset(
     {
+        "slice_to_volume_flow",
         "field_flow",
         "field_bridge",
         "field_guided_diffusion",

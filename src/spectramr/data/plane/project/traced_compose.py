@@ -18,6 +18,8 @@ import torch
 from spectramr.core import snapshot_trace
 from spectramr.data import chain_precision
 from spectramr.data.plane.compose import Compose, call_owned
+from spectramr.data.plane.image_names import record_names
+from spectramr.data.plane.project.volume_step import VolumeStep
 from spectramr.data.plane.subject import Subject
 from spectramr.data.stage_common.traced_members import (
     precision_bounded_apply,
@@ -39,7 +41,11 @@ def subject_tensors(subject: Any) -> dict[str, torch.Tensor]:
 class TracedCompose(Compose):
     precision_boundary = False
 
-    apply_transform = precision_bounded_apply
+    def apply_transform(self, subject: Subject) -> Subject:
+        if any(isinstance(t, VolumeStep) for t in self.transforms):
+            record_names(subject)
+        return precision_bounded_apply(self, subject)
+
     _plane_native_apply = apply_transform
 
     def _apply_members(self, subject: Subject) -> Subject:

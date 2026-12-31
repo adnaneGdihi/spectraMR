@@ -28,16 +28,14 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch.nn.functional import (
-    affine_grid,
     avg_pool2d,
-    grid_sample,
     interpolate,
-    normalize,
 )
 
 from spectramr.config.schemas.physics import MACQ_B1_METHODS
 from spectramr.infrastructure.physics.differentiable_bloch import DifferentiableBlochLayer
 from spectramr.infrastructure.physics.marker_realisation import marker_batch
+from spectramr.infrastructure.physics.mrf_fingerprint import ir_fisp_fingerprint, physical_t2
 from spectramr.infrastructure.physics.psf_estimation import apply_psf
 from spectramr.infrastructure.physics.relaxation_priors import bottomley_t1
 from spectramr.infrastructure.physics.subpixel_registration import fourier_shift
@@ -62,13 +60,6 @@ PAIRED_METHODS = (
     "subvoxel_sr",
     "bssfp_banding",
 )
-
-# MRF dictionary parameters — MUST match ``MRFDictMatcher._build_bloch_dictionary``
-# so a synthesised transient lands on a real dictionary atom.
-_MRF_T1_LOG = (math.log(100.0), math.log(3000.0))
-_MRF_T2_LOG = (math.log(20.0), math.log(500.0))
-_MRF_TR_MS, _MRF_TE_MS, _MRF_FLIP_DEG = 10.0, 2.0, 60.0
-
 
 #: B1 range of the field-mapping methods when the arm declares none.
 DEFAULT_B1_RANGE: tuple[float, float] = (0.7, 1.3)
@@ -101,11 +92,6 @@ def resolved_temporal_noise_std(method: str, declared: float | None) -> float | 
     if not std > 0.0:
         raise ValueError(f"temporal_noise_std must be > 0, got {declared}")
     return std
-
-
-def _mrf_flip_schedule(n: int) -> list[float]:
-    """Sinusoidal flip-angle schedule (rad), matching the model dictionary, as host floats."""
-    return (torch.sin(torch.linspace(0.1, math.pi, n)) * math.radians(_MRF_FLIP_DEG)).tolist()
 
 
 @dataclass(frozen=True)
@@ -500,24 +486,21 @@ class MultiAcquisitionSimulator(torch.nn.Module):
             return AcquisitionResult(stack=stack, field=b1)
 
         if self.method == "mrf":
-            # 1-parameter (T1,T2)-coupled tissue family (matches the model's
-            # log-uniform paired dictionary); synthesise the Bloch transient.
-            f = _smooth_field(shape, 0.0, 1.0, pd.device, generator)
-            # Drawn after f, so a declared b1_range leaves the tissue (target) draw unchanged.
+            # Two independent tissue draws: one shared draw would put every voxel on a
+            # curve of the (T1, T2) plane, where the two are not separable.
+            f_t1 = _smooth_field(shape, 0.0, 1.0, pd.device, generator)  # ty: ignore[invalid-argument-type]
+            f_t2 = physical_t2(f_t1, _smooth_field(shape, 0.0, 1.0, pd.device, generator))
+            # Drawn after the tissue, so a declared b1_range leaves the tissue (target) draw unchanged.
             b1 = (
                 None
                 if self.b1_range is None
                 else _smooth_field(shape, *self.b1_range, pd.device, generator)
             )
-            t1m = torch.exp(_MRF_T1_LOG[0] + (_MRF_T1_LOG[1] - _MRF_T1_LOG[0]) * f)
-            t2m = torch.exp(_MRF_T2_LOG[0] + (_MRF_T2_LOG[1] - _MRF_T2_LOG[0]) * f)
-            frames = [
-                self._bloch(t1m, t2m, pd, _MRF_TR_MS, _MRF_TE_MS, fa, b1_map=b1)
-                for fa in _mrf_flip_schedule(self.n_timepoints)
-            ]
-            stack = torch.cat(frames, dim=1)  # [B, T, H, W] per-pixel transient
-            field = torch.cat([f, f], dim=1)  # (T1_norm, T2_norm), both = f
-            return AcquisitionResult(stack=stack, field=field)
+            signal = ir_fisp_fingerprint(
+                f_t1[:, 0], f_t2[:, 0], self.n_timepoints, b1=None if b1 is None else b1[:, 0]
+            )
+            stack = pd * signal.permute(0, 3, 1, 2)  # [B, T, H, W] signed transient
+            return AcquisitionResult(stack=stack, field=torch.cat([f_t1, f_t2], dim=1))
 
         if self.method == "lowrank_temporal":
             # Smooth T2 map → multi-echo decay series (low temporal rank). The
@@ -641,22 +624,6 @@ class MultiAcquisitionSimulator(torch.nn.Module):
         return AcquisitionResult(stack=stack, field=b0, echoes=echoes)
 
 
-def _subpixel_shift(img: torch.Tensor, dx: float, dy: float) -> torch.Tensor:
-    """Bilinear sub-pixel translation of ``img`` by ``(dx, dy)`` pixels."""
-    b, _, h, w = img.shape
-    theta = (
-        torch.tensor(
-            [[1.0, 0.0, -2.0 * dx / w], [0.0, 1.0, -2.0 * dy / h]],
-            device=img.device,
-            dtype=img.dtype,
-        )
-        .unsqueeze(0)
-        .expand(b, 2, 3)
-    )
-    grid = affine_grid(theta, list(img.shape), align_corners=False)
-    return grid_sample(img, grid, align_corners=False, padding_mode="reflection")
-
-
 def _bssfp_phase_cycled(
     pd: torch.Tensor,
     b0_hz: torch.Tensor,
@@ -751,35 +718,6 @@ def invert_afi(stack: torch.Tensor, flip_rad: float, tr_ratio: float) -> torch.T
     return alpha_eff / flip_rad
 
 
-def _build_mrf_dictionary(
-    n_timepoints: int, dict_size: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reference MRF dictionary ``[dict_size, T]`` + its ``f`` grid ``[dict_size]``."""
-    f = torch.linspace(0.0, 1.0, dict_size, device=device)
-    t1 = torch.exp(_MRF_T1_LOG[0] + (_MRF_T1_LOG[1] - _MRF_T1_LOG[0]) * f).view(-1, 1, 1, 1)
-    t2 = torch.exp(_MRF_T2_LOG[0] + (_MRF_T2_LOG[1] - _MRF_T2_LOG[0]) * f).view(-1, 1, 1, 1)
-    pd = torch.ones_like(t1)
-    bloch = DifferentiableBlochLayer(sequence_type="SPGR")
-    sigs = [
-        bloch(t1, t2, pd, _MRF_TR_MS, _MRF_TE_MS, fa).view(dict_size)
-        for fa in _mrf_flip_schedule(n_timepoints)
-    ]
-    return torch.stack(sigs, dim=1), f  # [dict_size, T], [dict_size]
-
-
-def invert_mrf(stack: torch.Tensor, dict_size: int = 128) -> torch.Tensor:
-    """Recover the normalised tissue parameter ``f`` from an MRF transient stack.
-
-    Per-pixel normalised-correlation matching against a reference dictionary —
-    the textbook MRF inversion; ``f`` maps monotonically to (T1, T2).
-    """
-    b, t, h, w = stack.shape
-    d, f_grid = _build_mrf_dictionary(t, dict_size, stack.device)
-    x = stack.reshape(b, t, -1).permute(0, 2, 1)  # [B, HW, T]
-    scores = normalize(x, dim=-1) @ normalize(d, dim=1).T  # [B, HW, dict_size]
-    return f_grid[scores.argmax(dim=-1)].view(b, 1, h, w)
-
-
 def invert_bloch_siegert(stack: torch.Tensor, k_bs: float) -> torch.Tensor:
     """Recover the B1 transmit scale from a Bloch-Siegert ``[phi_+, phi_-]`` stack."""
     d_phi = stack[:, 0:1] - stack[:, 1:2]
@@ -862,5 +800,4 @@ __all__ = [
     "invert_bssfp_banding",
     "invert_double_angle",
     "invert_dual_echo",
-    "invert_mrf",
 ]

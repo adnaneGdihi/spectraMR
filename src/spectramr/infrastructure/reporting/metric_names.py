@@ -14,6 +14,7 @@ still a validation row.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 #: Prefixes the training/validation/eval logs put on a metric column.
@@ -24,6 +25,16 @@ _ACCEL_SUFFIX = re.compile(r"_(?P<r>\d+(?:\.\d+)?)x$")
 
 #: Cascade-level aggregates written beside the per-R columns.
 AGGREGATE_SUFFIXES: tuple[str, ...] = ("_mean", "_accel_gap")
+
+#: Image-quality metrics every surface shows first, in this order, when a run logged them.
+LEADING: tuple[str, ...] = (
+    "psnr", "ssim", "robust_mri_psnr", "clinical_ssim", "nmse", "hfen", "mae", "lpips"
+)
+
+#: Scores of something other than the model's output: the zero-filled input, an
+#: intermediate prediction, a re-weighted or input-relative copy of another metric.
+_DERIVED_PREFIXES = ("zf_", "t0_predc_", "pre_dc_")
+_DERIVED_SUFFIXES = ("_measmaps", "_vs_zf")
 
 
 @dataclass(frozen=True)
@@ -62,6 +73,25 @@ def parse_metric_name(name: str) -> MetricName:
     return MetricName(name, stem)
 
 
+def is_quality(base: str) -> bool:
+    """True for a score of the model's output: directed, not a loss term, not derived."""
+    from spectramr.core.metrics.metric_directions import resolve_direction
+
+    if base in LEADING:
+        return True
+    if base.startswith(_DERIVED_PREFIXES) or base.endswith(_DERIVED_SUFFIXES) or "loss" in base:
+        return False
+    return resolve_direction(base) is not None
+
+
+def quality_metrics(names: Iterable[str], k: int | None = None) -> list[str]:
+    """Quality metrics among base ``names``: :data:`LEADING` order, then alphabetical; at most ``k``."""
+    present = {str(n) for n in names}
+    lead = [m for m in LEADING if m in present]
+    rest = sorted(m for m in present - set(lead) if is_quality(m))
+    return (lead + rest)[:k]
+
+
 def annotate_frame(df):  # type: ignore[no-untyped-def]
     """Add ``base_metric`` / ``acceleration`` / ``headline`` columns to a long frame.
 
@@ -81,8 +111,10 @@ def annotate_frame(df):  # type: ignore[no-untyped-def]
 
 __all__ = [
     "AGGREGATE_SUFFIXES",
+    "LEADING",
     "SPLIT_PREFIXES",
     "MetricName",
     "annotate_frame",
     "parse_metric_name",
+    "quality_metrics",
 ]

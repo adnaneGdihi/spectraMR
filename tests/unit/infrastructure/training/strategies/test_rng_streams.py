@@ -12,6 +12,7 @@ from spectramr.core.seeding import SeedPlan
 from spectramr.infrastructure.training.strategies import rng_streams
 from spectramr.infrastructure.training.strategies.rng_streams import (
     generator_states,
+    host_seeds,
     restore_generator_states,
 )
 
@@ -221,3 +222,10 @@ def test_stacked_sample_draws_stack_rows_on_axis_one() -> None:
     assert torch.equal(out[:, 1], torch.randn((2, 3), generator=torch.Generator().manual_seed(2)))
     with pytest.raises(ValueError, match="one generator per sample"):
         rng_streams.stacked_sample_draws(torch.randn, gens, 3, (2,))
+
+
+def test_host_seeds_are_the_generators_own_draw() -> None:
+    drawn, expected = torch.Generator().manual_seed(3), torch.Generator().manual_seed(3)
+    want = [int(s) for s in torch.randint(0, 2**31 - 1, (4,), generator=expected)]
+    assert host_seeds(4, drawn) == want
+    assert torch.equal(drawn.get_state(), expected.get_state())

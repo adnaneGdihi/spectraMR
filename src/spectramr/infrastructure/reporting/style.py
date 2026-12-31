@@ -114,6 +114,7 @@ METHOD_COLOURS: dict[str, str] = {
     # family so a reader can see the colour design at a glance.
     # ----- Paradigm modes (canonical anchors) -----
     "reconstruction": "#009E73",
+    "segmentation": "#E69F00",
     "vae": "#0072B2",
     "vqvae": "#56B4E9",
     "dino": "#E69F00",
@@ -135,6 +136,7 @@ METHOD_COLOURS: dict[str, str] = {
     "multi": "#E69F00",
     "multi_contrast_contrastive": "#56B4E9",
     # ----- Physics / Bloch / ULF -----
+    "scan_world": "#D55E00",
     "physics_driven": "#0072B2",
     "pinn": "#56B4E9",
     "padnet": "#009E73",
@@ -159,6 +161,7 @@ METHOD_COLOURS: dict[str, str] = {
     # ----- SR / mesh / volumetric -----
     "guided_sr": "#0072B2",
     "slice_to_volume": "#56B4E9",
+    "slice_to_volume_flow": "#009E73",
     "volumetric": "#56B4E9",
     # ----- Meta / motion / synth -----
     "meta_learning": "#CC79A7",
@@ -313,6 +316,7 @@ METHOD_COLOURS: dict[str, str] = {
     "phase_contrast_flow": "#CC79A7",
     "phase_contrast_recon": "#AA4499",
     "noncartesian_recon": "#117733",
+    "solver_items": "#88CCEE",
     # ----- Acquisition-side -----
     "quality_matching": "#999999",
 }
@@ -354,20 +358,7 @@ def use_default_style(style: str | None = None, extra_rc: dict[str, object] | No
     else:
         select_style(style)
     style_file = _STYLE_FILES[style]
-    if style_file.exists():
-        plt.style.use(str(style_file))
-    else:
-        mpl.rcParams.update(
-            {
-                "font.family": "sans-serif" if style == "nature" else "serif",
-                "font.size": 7 if style == "nature" else 9,
-                "axes.spines.top": False,
-                "axes.spines.right": False,
-                "axes.grid": style != "nature",
-                "savefig.dpi": 600 if style == "nature" else 300,
-                "savefig.bbox": "tight",
-            }
-        )
+    plt.style.use(str(style_file))
     if extra_rc:
         mpl.rcParams.update(extra_rc)
 
@@ -468,7 +459,10 @@ def colour_for(method: str, fallback_index: int | None = None) -> str:
 _PRETTY_LABELS: dict[str, str] = {
     # image-quality metrics
     "psnr": "PSNR (dB)",
+    "robust_mri_psnr": "robust PSNR (dB)",
     "ssim": "SSIM",
+    "clinical_ssim": "clinical SSIM",
+    "kspace_error": "k-space error",
     "ms_ssim": "MS-SSIM",
     "nmse": "NMSE",
     "nrmse": "NRMSE",
@@ -519,6 +513,7 @@ _SPLIT_PREFIXES: tuple[tuple[str, str], ...] = (
     ("val_", "validation "),
     ("train_", "training "),
     ("test_", "test "),
+    ("zf_", "zero-filled "),
 )
 
 

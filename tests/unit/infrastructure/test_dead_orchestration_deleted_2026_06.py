@@ -43,11 +43,11 @@ DELETED_MODULES = [
     # registry — a latent trap if ever wired. The live path is LossBuilder /
     # create_loss. Deleted 2026-07 (F1).
     "spectramr.models.losses.schemas",
+    "spectramr.application.use_cases.mrf_dictless_matching_use_case",
 ]
 
 LIVE_MODULES = [
     "spectramr.application.use_cases.nr_metric_validation_use_case",
-    "spectramr.application.use_cases.mrf_dictless_matching_use_case",
     "spectramr.models.stability",
     "spectramr.models.stability.manager",
     "spectramr.infrastructure.services",

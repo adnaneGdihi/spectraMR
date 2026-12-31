@@ -16,6 +16,8 @@ from spectramr.data.plane_spec.family_options import (
 )
 from spectramr.data.plane_spec.ismrmrd_options import ismrmrd_split
 from spectramr.data.plane_spec.noncartesian_options import noncartesian_split
+from spectramr.data.plane_spec.scanner_twin_options import scanner_twin_split
+from spectramr.data.plane_spec.solver_items_options import solver_items_split
 from spectramr.data.plane_spec.synthetic_options import synthetic_split_options
 
 SPLIT_FAMILIES = {
@@ -27,6 +29,8 @@ SPLIT_FAMILIES = {
     "bart_kspace": bart_split,
     "ismrmrd_kspace": ismrmrd_split,
     "noncartesian_samples": noncartesian_split,
+    "solver_items": solver_items_split,
+    "scanner_twin": scanner_twin_split,
 }
 
 #: Routes whose derivation also takes ``run_seed`` (the split root, ``family_options.pde_run_seed``),

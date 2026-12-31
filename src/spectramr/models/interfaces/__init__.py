@@ -7,24 +7,12 @@ high cohesion across the codebase.
 """
 
 from .latent_access import LatentAccessMixin, SupportsLatentAccess
-from .models import (
-    IConfigurable,
-    IDiffusionModel,
-    IDiscriminator,
-    IGenerator,
-    IModel,
-    IModelFactory,
-    ITransformer,
-)
+from .models import IDiscriminator, IGenerator, IModel
 
 __all__ = [
-    "IConfigurable",
-    "IDiffusionModel",
     "IDiscriminator",
     "IGenerator",
     "IModel",
-    "IModelFactory",
-    "ITransformer",
     "LatentAccessMixin",
     "SupportsLatentAccess",
 ]

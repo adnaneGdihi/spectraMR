@@ -394,48 +394,7 @@ class PAPCFM(nn.Module):
         return self._complex_to_real(x_zf)
 
 
-def create_pa_pcfm(
-    coil_sensitivities: torch.Tensor,
-    mask: torch.Tensor,
-    base_channels: int = 64,
-    time_embed_dim: int = 128,
-) -> PAPCFM:
-    """Factory function to create PA-PCFM model.
-
-    Args:
-        coil_sensitivities: (num_coils, H, W) complex
-        mask: (H, W) binary
-        base_channels: UNet base channels
-        time_embed_dim: Time embedding dimension
-
-    Returns:
-        Configured PA-PCFM model
-    """
-    # Create forward operator
-    forward_op = MultiCoilForwardOperator(
-        coil_sensitivities=coil_sensitivities,
-        mask=mask,
-        centered=True,
-    )
-
-    # Create velocity network
-    velocity_net = PAPCFMVelocityNet(
-        in_channels=2,  # Complex as 2 real channels
-        base_channels=base_channels,
-        time_embed_dim=time_embed_dim,
-        cond_channels=2,
-        num_res_blocks=2,
-    )
-
-    return PAPCFM(
-        velocity_net=velocity_net,
-        forward_operator=forward_op,
-        use_null_projection=True,
-    )
-
-
 __all__ = [
     "PAPCFM",
     "PAPCFMVelocityNet",
-    "create_pa_pcfm",
 ]

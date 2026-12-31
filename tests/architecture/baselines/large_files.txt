@@ -6,7 +6,6 @@ src/spectramr/application/use_cases/nr_validation/tier4_construct.py  # 374 loc
 src/spectramr/bootstrap.py  # 367 loc
 src/spectramr/cli/audit_plan_novel_cli.py  # 475 loc
 src/spectramr/cli/manifest_dispatch.py  # 327 loc
-src/spectramr/config/config_builder.py  # 495 loc
 src/spectramr/config/schemas/acceleration.py  # 340 loc
 src/spectramr/config/schemas/audit_plan_novel_2026_validators.py  # 357 loc
 src/spectramr/config/schemas/audit_plan_novel_validators.py  # 325 loc
@@ -81,8 +80,6 @@ src/spectramr/data/profiler.py  # 722 loc
 src/spectramr/data/regions/mask_cache.py  # 431 loc
 src/spectramr/data/sources/fastmri_brain_source.py  # 516 loc
 src/spectramr/domain/entities/entities_3d.py  # 571 loc
-src/spectramr/domain/interfaces/service_interfaces.py  # 395 loc
-src/spectramr/domain/services/brain_extraction_service.py  # 365 loc
 src/spectramr/domain/services/generation_3d_orchestration_service.py  # 650 loc
 src/spectramr/domain/workflows/profiles.py  # 363 loc
 src/spectramr/infrastructure/builders/core/base_builder.py  # 406 loc
@@ -105,7 +102,6 @@ src/spectramr/infrastructure/logging/provenance.py  # 822 loc
 src/spectramr/infrastructure/orchestration/campaign_evaluator.py  # 827 loc
 src/spectramr/infrastructure/orchestration/campaign_orchestrator.py  # 1146 loc
 src/spectramr/infrastructure/orchestration/slurm_backend.py  # 696 loc
-src/spectramr/infrastructure/physics/clinical_trust_analyzer.py  # 337 loc
 src/spectramr/infrastructure/physics/coil_sensitivity.py  # 1270 loc
 src/spectramr/infrastructure/physics/conformal_geometry.py  # 454 loc
 src/spectramr/infrastructure/physics/data_consistency.py  # 1386 loc
@@ -129,29 +125,19 @@ src/spectramr/infrastructure/physics/multi_physics_bloch.py  # 441 loc
 src/spectramr/infrastructure/physics/qsm.py  # 353 loc
 src/spectramr/infrastructure/physics/signal_models/tse_b0_model.py  # 401 loc
 src/spectramr/infrastructure/physics/ulf_forward_operator.py  # 555 loc
-src/spectramr/infrastructure/physics/vf_corrections.py  # 937 loc
-src/spectramr/infrastructure/physics/vf_field_extraction.py  # 1102 loc
-src/spectramr/infrastructure/physics/vf_operators.py  # 806 loc
-src/spectramr/infrastructure/physics/vf_physics_operators.py  # 596 loc
 src/spectramr/infrastructure/physics/virtual_fiducial.py  # 433 loc
 src/spectramr/infrastructure/reporting/cohort_ablation.py  # 388 loc
 src/spectramr/infrastructure/reporting/interactive/figures.py  # 335 loc
 src/spectramr/infrastructure/reporting/pipeline.py  # 630 loc
 src/spectramr/infrastructure/reporting/style.py  # 805 loc
-src/spectramr/infrastructure/services/__init__.py  # 455 loc
-src/spectramr/infrastructure/services/iteration_counter_service.py  # 356 loc
 src/spectramr/infrastructure/services/logging_service.py  # 1272 loc
 src/spectramr/infrastructure/services/metrics_tracker.py  # 892 loc
-src/spectramr/infrastructure/services/model_management_service.py  # 628 loc
 src/spectramr/infrastructure/services/pipeline_execution_service.py  # 383 loc
 src/spectramr/infrastructure/training/builders/loss_builder.py  # 828 loc
 src/spectramr/infrastructure/training/builders/model_builder.py  # 654 loc
 src/spectramr/infrastructure/training/builders/optimization_builder.py  # 530 loc
-src/spectramr/infrastructure/training/gradient_stability.py  # 643 loc
 src/spectramr/infrastructure/training/loss_schedule_controller.py  # 688 loc
-src/spectramr/infrastructure/training/middleware/__init__.py  # 380 loc
 src/spectramr/infrastructure/training/mixed_precision.py  # 336 loc
-src/spectramr/infrastructure/training/optimization_utils.py  # 385 loc
 src/spectramr/infrastructure/training/optimizer_resolution.py  # 571 loc
 src/spectramr/infrastructure/training/scheduler_resolution.py  # 388 loc
 src/spectramr/infrastructure/training/scheduler_system.py  # 714 loc
@@ -168,7 +154,6 @@ src/spectramr/infrastructure/training/strategies/diffusion/strategy.py  # 5969 l
 src/spectramr/infrastructure/training/strategies/disentangled_strategy.py  # 1071 loc
 src/spectramr/infrastructure/training/strategies/disentangled_vae_strategy.py  # 398 loc
 src/spectramr/infrastructure/training/strategies/distillation_strategy.py  # 335 loc
-src/spectramr/infrastructure/training/strategies/domain_adaptation.py  # 470 loc
 src/spectramr/infrastructure/training/strategies/doob_bridge_strategy.py  # 363 loc
 src/spectramr/infrastructure/training/strategies/field_cocycle_strategy.py  # 547 loc
 src/spectramr/infrastructure/training/strategies/gan.py  # 777 loc
@@ -231,7 +216,6 @@ src/spectramr/models/blocks/trellis_attention.py  # 695 loc
 src/spectramr/models/blocks/triton_scan.py  # 333 loc
 src/spectramr/models/blocks/vf_modules.py  # 621 loc
 src/spectramr/models/classifiers/guidance_free_classifier.py  # 675 loc
-src/spectramr/models/components/siren.py  # 420 loc
 src/spectramr/models/conditioning/encoders.py  # 317 loc
 src/spectramr/models/diffusion/architectures/transformer_hybrid_unets.py  # 648 loc
 src/spectramr/models/diffusion/base_diffusion.py  # 571 loc
@@ -248,8 +232,6 @@ src/spectramr/models/discriminators/kspace_discriminator.py  # 545 loc
 src/spectramr/models/domain_adaptation.py  # 624 loc
 src/spectramr/models/encoders/medical_dino_encoder.py  # 606 loc
 src/spectramr/models/equilibrium/eq_deq.py  # 395 loc
-src/spectramr/models/factories/model_factory.py  # 2817 loc
-src/spectramr/models/factories/presets.py  # 328 loc
 src/spectramr/models/fingerprinting/gen_mrf.py  # 440 loc
 src/spectramr/models/gans/stylegan_variants.py  # 544 loc
 src/spectramr/models/gans/swin_kan_gan.py  # 593 loc
@@ -275,7 +257,6 @@ src/spectramr/models/generators/dynamic_discriminator_updates.py  # 395 loc
 src/spectramr/models/generators/efficient_transformer.py  # 579 loc
 src/spectramr/models/generators/geo_mamba_unet.py  # 309 loc
 src/spectramr/models/generators/graph_unet_generator.py  # 1773 loc
-src/spectramr/models/generators/han_generator.py  # 403 loc
 src/spectramr/models/generators/hdsf_mamba_generators.py  # 404 loc
 src/spectramr/models/generators/hilbert_mamba_generators.py  # 1460 loc
 src/spectramr/models/generators/hybrid_transformer_diffusion_generator.py  # 798 loc
@@ -319,7 +300,6 @@ src/spectramr/models/init_registry.py  # 303 loc
 src/spectramr/models/inr/gumbel_softmax.py  # 408 loc
 src/spectramr/models/inr/hamiltonian_nf.py  # 423 loc
 src/spectramr/models/inr/kspace_hash.py  # 404 loc
-src/spectramr/models/inr/quaternion_inr.py  # 382 loc
 src/spectramr/models/inr/siren.py  # 417 loc
 src/spectramr/models/inr/tenf_inr.py  # 517 loc
 src/spectramr/models/latent/configurable_architecture.py  # 757 loc
@@ -348,7 +328,6 @@ src/spectramr/models/losses/computers/unified_vae.py  # 521 loc
 src/spectramr/models/losses/cubical_ph_w2_loss.py  # 400 loc
 src/spectramr/models/losses/gan_loss_library.py  # 1355 loc
 src/spectramr/models/losses/kspace_physics_losses.py  # 374 loc
-src/spectramr/models/losses/latent_losses.py  # 354 loc
 src/spectramr/models/losses/loss_recommender.py  # 608 loc
 src/spectramr/models/losses/perceptual_loss.py  # 707 loc
 src/spectramr/models/losses/physics_losses.py  # 2266 loc

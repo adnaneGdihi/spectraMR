@@ -218,10 +218,10 @@ def test_the_conex_objective_does_not_move(arm: str) -> None:
     batch, _ = real_batches(config, coils=4, route="m4raw")
     strategy = build_strategy(config)
     torch.manual_seed(0)
-    now = strategy._compute_losses_impl(batch.input, batch.target, 0, batch=batch)["loss"]
+    now = strategy._compute_losses_impl(batch.input, batch.target, 0, batch=batch)["g_total_loss"]
     batch.metadata.pop("measured_kspace")
     torch.manual_seed(0)
-    before = strategy._compute_losses_impl(batch.input, batch.target, 0, batch=batch)["loss"]
+    before = strategy._compute_losses_impl(batch.input, batch.target, 0, batch=batch)["g_total_loss"]
     assert torch.equal(now.detach(), before.detach())
 
 

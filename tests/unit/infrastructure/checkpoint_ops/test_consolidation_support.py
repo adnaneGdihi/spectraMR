@@ -6,6 +6,8 @@ import torch
 from spectramr.infrastructure.checkpoint_ops import consolidation_support as s
 from spectramr.infrastructure.checkpoint_ops.types import OperationContext
 
+from tests.fixtures.golden_compare import assert_same_to_fp32
+
 from ._consolidation_support import GraphStrategy, batches, mlp, pretrained, run_state
 
 
@@ -47,7 +49,9 @@ def test_scoring_through_the_inference_strategy_equals_the_model_forward_bit_for
     via = s.score_candidate(
         model, batches(), forward=GraphStrategy(model).forward_tensor, metric="mse", device="cpu", num_batches=None
     )
-    assert via == direct == 0.06216463819146156  # pinned before the forward moved to the strategy
+    assert via == direct
+    # Pinned before the forward moved to the strategy; the last bits follow the CPU's kernels.
+    assert_same_to_fp32(direct, 0.06216463819146156)
 
 
 def test_scoring_reports_the_inference_forward():

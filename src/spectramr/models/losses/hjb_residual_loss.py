@@ -171,6 +171,12 @@ class HJBResidualLoss(nn.Module):
                 f"prediction/target shape mismatch: {tuple(pred.shape)} vs {tuple(tgt.shape)}."
             )
 
+        if pred.shape[1] < 2:
+            raise ValueError(
+                "hjb_residual reads the channel axis as control time and needs at least 2 time "
+                f"samples for d_t V; got T={pred.shape[1]}, where the time derivative is zero."
+            )
+
         batch = pred.shape[0]
         per_sample: list[torch.Tensor] = []
         for b in range(batch):

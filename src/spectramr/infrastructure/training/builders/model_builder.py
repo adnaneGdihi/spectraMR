@@ -31,14 +31,17 @@ from spectramr.infrastructure.builders.model_kwarg_relocations import (
 )
 from spectramr.infrastructure.builders.network_settings import check_network_settings
 from spectramr.infrastructure.builders.warm_start import WarmStart, resolve_warm_start
+from spectramr.infrastructure.checkpointing.frozen import FrozenWeights
 from spectramr.infrastructure.checkpointing.restore import read_part, weights
 from spectramr.infrastructure.optimization.ema import ModelEma  # [FIX] Added for EMA
+from spectramr.infrastructure.solver_seats.build import seat_solvers
 from spectramr.models.initialization.initializer import initialize_weights
 from spectramr.models.initialization.report import InitializationReport
 from spectramr.models.registry import get_model_class
 from spectramr.models.registry_capability_queries import resolve_model_spatial_dims
 
 from .base import Builder
+from .frozen_generator import load_scan_agent_mapper
 
 #: model_kwargs keys this builder reads itself: none (it reads model.warm_start).
 BUILDER_READ_MODEL_KWARGS: frozenset[str] = frozenset()
@@ -50,14 +53,13 @@ class ModelBuilder(Builder):
     """Builds models based on training paradigm and config.
 
     This builder creates all neural network models required for a training
-    paradigm. It delegates to ModelFactory for actual instantiation and
+    paradigm. It delegates to the leaf builders for construction and
     handles device placement and validation.
 
     Attributes:
         _config: Training configuration
         _device: Target device for models
         _models: Dictionary of created models
-        _factory: ModelFactory instance for creating models
 
     Example:
         >>> builder = ModelBuilder(config, torch.device("cuda"))
@@ -94,6 +96,8 @@ class ModelBuilder(Builder):
         self._models: dict[str, nn.Module] = {}
         self._ema: ModelEma | None = None
         self._initialization: InitializationReport | None = None
+        #: What ``scan_agent.mapper`` loaded into the generator, for its provenance.
+        self.generator_weights: FrozenWeights | None = None
 
     @property
     def ema(self) -> ModelEma | None:
@@ -168,11 +172,18 @@ class ModelBuilder(Builder):
 
             apply_gradient_checkpointing(generator, self._config)
 
-            self._models["generator"] = generator
+            # Last, so every step above reaches the network under its own parameter names.
+            self._models["generator"] = seat_solvers(generator, self._config)
             logger.info(f"Created generator: {self._config.model.model_type} on {self._device}")
         except Exception as e:
             raise ValueError(f"Failed to create generator: {e}") from e
 
+        # A mapper is saved from a finished network, seats included, so it loads into one. The EMA
+        # shadow is copied afterwards.
+        if self._warm_start_enabled:
+            self.generator_weights = load_scan_agent_mapper(
+                self._config, self._models["generator"], self._device
+            )
         return self
 
     def _warm_start(self, generator: nn.Module) -> None:

@@ -23,10 +23,14 @@ from spectramr.config.settings import TrainingSettings
 from spectramr.data.axis_exposure import resolve_axes_for
 from spectramr.data.batch_types import BatchAdapter
 from spectramr.infrastructure.builders.context import BuilderContext
+from spectramr.infrastructure.physics.fft_ops import sense_forward
 from spectramr.infrastructure.training.builders.director import TrainingEnvironmentDirector
 from spectramr.infrastructure.training.strategies.phase_contrast_recon_strategy import (
     PhaseContrastReconStrategy,
     velocity_error,
+)
+from spectramr.infrastructure.training.strategies.phase_contrast_volume_validation import (
+    FlowVolumeAccumulator,
 )
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
 from tests.utils.container_device import container_device
@@ -71,15 +75,14 @@ def _settings(tmp_path, extra: str = "", image_weight: float = 1.0) -> TrainingS
           loader: {{batch_size: 2}}
         logging:
           sinks: {{dir: {tmp_path}/logs}}
-          tensorboard_enabled: false
         {extra}
         """)
     )
     return TrainingSettings.from_yaml(str(cfg))
 
 
-def _environment(settings: TrainingSettings):
-    with container_device():
+def _environment(settings: TrainingSettings, device: str = "cpu"):
+    with container_device(device):
         director = TrainingEnvironmentDirector(BuilderContext(config=settings))
     env = director.build_environment(with_test_loader=False)
     # The DI container is not bootstrapped here; no-op services stand in for it.
@@ -122,6 +125,7 @@ def test_one_training_step_and_one_validation_pass_run_end_to_end(tmp_path) -> N
         "val_zf_image_nmse",
         "val_velocity_rmse_roi",
         "val_velocity_rmse_roi_volume",
+        "val_net_flow_error",
         "val_divergence_normalised",
         "val_mass_conservation",
     ):
@@ -269,3 +273,73 @@ def test_a_solver_is_scored_by_the_pass_a_network_is_scored_by(tmp_path, method:
     assert metrics["val_image_nmse"] < metrics["val_zf_image_nmse"]
     solved = sum(v for k, v in metrics.items() if k.startswith("val_solver_status_"))
     assert solved > 0 and metrics["val_solver_status_nonfinite"] == 0
+
+
+def test_a_condition_probe_sees_complex_images_as_they_are(tmp_path) -> None:
+    from spectramr.pipelines.training.loop.device_feed import open_feed
+
+    settings = _settings(tmp_path)
+    env, strategy = _environment(settings)
+    raw = next(open_feed(env.data_loaders["val"], env.device, 0))
+    batch = BatchAdapter.from_dict(raw, axes=resolve_axes_for(settings.data))
+    seen: dict = {}
+    strategy._condition_probe = SimpleNamespace(observe=lambda **row: seen.update(row))
+    strategy.validation_step(batch["input"], batch["target"], batch_data=batch, batch_idx=0)
+    assert seen["maps"] == {} and seen["batch_index"] == 0
+    assert seen["prediction"].is_complex()
+    assert seen["prediction"].shape == seen["target"].shape == seen["input_batch"].shape
+
+
+def test_a_projection_is_refused_on_single_slices(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    _, strategy = _environment(settings)
+    data = settings.data.model_copy(update={"dataset_type": "scanner_twin"})
+    assert settings.validation is not None
+    scoring = settings.validation.scoring.model_copy(
+        update={"divergence_projection": SimpleNamespace(weight_mm2=1.0)}
+    )
+    validation = settings.validation.model_copy(update={"scoring": scoring})
+    strategy.config = settings.model_copy(update={"data": data, "validation": validation})
+    with pytest.raises(ValueError, match="needs a volume"):
+        strategy._setup_strategy_specific_components()
+
+
+@pytest.mark.parametrize("moving", [False, True])
+def test_a_volume_trains_on_its_strided_readouts_and_validates_on_all(moving, tmp_path) -> None:
+    settings = _settings(tmp_path)
+    env, strategy = _environment(settings)
+    kspace_grid = (4, 3, GRID_X, 12, 10)  # E, T, X, H, W
+    gen = torch.Generator().manual_seed(1)
+    images = torch.randn(1, *kspace_grid, dtype=torch.complex64, generator=gen)
+    maps = torch.full((1, 2, GRID_X, 12, 10), 0.5**0.5, dtype=torch.complex64)
+    mask = torch.ones(1, 4, 3, 1, 12, 10)
+    batch = {
+            "input": sense_forward(images[:, None], maps[:, :, None, None], mask[:, None]),
+            "target": images, "image_ref": images, "mask": mask, "coil_maps": maps,
+            "venc": torch.full((1, 3), 1.5), "velocity": torch.zeros(1, 3, 3, *kspace_grid[2:]),
+            "vessel_mask": torch.ones(1, *((3,) if moving else ()), *kspace_grid[2:]), "voxel_size_mm": torch.ones(1, 3),
+            "n_slices": torch.tensor([GRID_X]), "slice_index": torch.tensor([0]),
+            "subject_id": ["p"],
+    }  # fmt: skip
+    batch = BatchAdapter.from_dict(
+        {k: v.to(env.device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+    )
+    strategy._stride, strategy._lumen_moves = 4, moving
+    strategy._volumes = FlowVolumeAccumulator(moving=moving)
+    strategy.loop_state = SimpleNamespace(iteration=5)
+    env.generator.train()
+    taken, reference = strategy._reconstruct(batch)
+    assert taken.shape == reference.shape == (1, 4, 3, 2, 12, 10)
+    assert torch.equal(reference, batch.get("image_ref")[..., 1::4, :, :])
+    metrics = strategy.validation_step(None, None, batch_data=batch)
+    assert torch.isfinite(metrics["val_loss"])
+    assert strategy._last_visual_pred.shape == (1, 1, 12, 10)
+    assert "val_velocity_rmse_roi_volume" in strategy.finalize_validation()
+    # The same lumen in every phase, so both shapes give the error of all voxels.
+    assert metrics["val_velocity_rmse_roi"].item() == pytest.approx(
+        velocity_error(strategy._reconstruct(batch)[0], images, batch.get("venc")).square().mean().sqrt().item(),
+        rel=1e-4,
+    )  # fmt: skip
+    strategy._lumen_moves = not moving
+    with pytest.raises(ValueError, match="vessel_mask: the config declares"):
+        strategy.validation_step(None, None, batch_data=batch)

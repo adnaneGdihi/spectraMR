@@ -2,7 +2,8 @@ Model Registry Reference
 ========================
 
 This page is a reference for models registered in the spectraMR framework.
-Models are instantiated via the ``ModelFactory`` using the ``@register_model`` decorator.
+Models are registered with the ``@register_model`` decorator. The builders construct them by name
+through ``spectramr.models.construction``.
 
 .. note::
 
@@ -128,6 +129,13 @@ Models with ``training_mode="reconstruction"``. These models typically map an in
    and trains against the fully sampled k-space combined the same way. Score such an arm
    with ``validation.scoring.output_transform: sense_magnitude``. ``spectramr infer`` refuses
    it by name, because it has no mask or maps to combine with.
+
+**Earlier-Scan Unrolled**
+   - **Registry Name:** ``earlier_scan_unrolled``
+   - **Class:** ``spectramr.models.generators.earlier_scan_unrolled_generator.EarlierScanUnrolledGenerator``
+   - **Description:** Unrolled reconstruction of a new scan that also reads an earlier scan of the same
+     patient. The earlier scan acts only where the new one measured nothing. Trained by the SSDU
+     strategy with ``training.ssdu.earlier_scan``.
 
 **VarNet (Variational Network)**
    - **Registry Name:** ``varnet``

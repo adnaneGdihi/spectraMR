@@ -18,6 +18,15 @@ from spectramr.core.seeding import SEED_STAMP_COLUMNS
 logger = logging.getLogger(__name__)
 
 
+def name_training_total(df: pd.DataFrame) -> pd.DataFrame:
+    """Reports call the training total ``loss``; the run logs it as ``g_total_loss``."""
+    if "g_total_loss" not in df.columns:
+        return df
+    total = df["g_total_loss"]
+    loss = df["loss"].fillna(total) if "loss" in df.columns else total
+    return df.drop(columns="g_total_loss").assign(loss=loss)
+
+
 def _melt_metrics_csv(csv_path: Path | None, split: str, run_id: str, method: str) -> pd.DataFrame:
     """Read a wide metrics CSV and melt to long form."""
     if not csv_path or not csv_path.exists():
@@ -25,6 +34,8 @@ def _melt_metrics_csv(csv_path: Path | None, split: str, run_id: str, method: st
     df = pd.read_csv(csv_path)
     if df.empty:
         return df
+    if split == "train":
+        df = name_training_total(df)
     id_vars = [c for c in ("epoch", "step", "iteration") if c in df.columns]
     value_vars = [c for c in df.columns if c not in id_vars and c not in SEED_STAMP_COLUMNS]
     melted = df.melt(id_vars=id_vars, value_vars=value_vars, var_name="metric", value_name="value")

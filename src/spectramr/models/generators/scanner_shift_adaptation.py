@@ -423,52 +423,12 @@ class ScannerShiftCorrectionFactory:
         return ScannerShiftAdapter(base_model, adaptation_steps, learning_rate)
 
 
-class ScannerDomainDataset:
-    """Dataset for training domain adaptation modules.
-
-    Contains images from multiple scanner domains for training
-    domain normalization and adaptation modules.
-    """
-
-    def __init__(self, domain_datasets: list[torch.utils.data.Dataset]):
-        self.domain_datasets = domain_datasets
-        self.domain_labels = []
-
-        # Assign domain labels
-        for i, dataset in enumerate(domain_datasets):
-            self.domain_labels.extend([i] * len(dataset))
-
-    def __len__(self):
-        return sum(len(dataset) for dataset in self.domain_datasets)
-
-    def __getitem__(self, idx):
-        # Find which domain this index belongs to
-        cumulative_len = 0
-        for domain_idx, dataset in enumerate(self.domain_datasets):
-            if idx < cumulative_len + len(dataset):
-                sample_idx = idx - cumulative_len
-                sample = dataset[sample_idx]
-
-                # Add domain label
-                if isinstance(sample, tuple):
-                    image, *rest = sample
-                    return (image, domain_idx, *rest)
-                return (sample, domain_idx)
-
-            cumulative_len += len(dataset)
-
-        raise IndexError("Index out of range")
-
-
 # Example usage and testing
 if __name__ == "__main__":
-    from ..factories.model_factory import get_model_factory
-
-    # Get model factory
-    factory = get_model_factory()
+    from spectramr.models.construction.construct import construct_generator
 
     # Create base generator
-    base_gen = factory.create_generator("standard_unet", in_channels=1, out_channels=1)
+    base_gen = construct_generator("standard_unet", in_channels=1, out_channels=1)
 
     # Create scanner-adaptive generator
     adaptive_config = {

@@ -6,7 +6,7 @@ dispatch, and fell through to a ``_NoOpTransform()`` announced at ``debug`` leve
 arm asking for a golden-angle acquisition trained with **no non-Cartesian simulation at
 all** and said so nowhere a human would look.
 
-Meanwhile ``trajectory_dispatch.get_trajectory`` — a complete, ``Literal``-typed dispatcher over
+Meanwhile ``spectramr_io.masks.trajectory`` — a complete, ``Literal``-typed dispatcher over
 exactly the right four families — had no production callers, while the transform
 hand-rolled a two-member copy of it.
 
@@ -15,7 +15,7 @@ The three properties this file pins:
 1. **Live science does not move.** Six ``spiral`` and two ``radial`` arms are committed;
    routing through the shared generator must produce byte-identical trajectories, so
    the density derivation stays in the transform (budget policy) while construction
-   moves to ``get_trajectory`` (geometry).
+   moves to ``trajectory`` (geometry).
 2. **The newly-reachable families are real**, not a facade (pitfall #16) — a wiring fix
    that made ``golden_angle`` construct the same tensor as ``radial`` would be worse
    than the NoOp, because it would look like it worked.
@@ -36,7 +36,7 @@ from spectramr.infrastructure.physics.trajectories import (
     TRAJECTORY_TYPES,
     TrajectoryFactory,
 )
-from spectramr.infrastructure.physics.trajectory_dispatch import get_trajectory
+from spectramr_io.masks import trajectory
 
 IM_SIZE = (256, 256)
 ACCEL = 4.0
@@ -47,9 +47,7 @@ def _built(pattern: str, im_size=IM_SIZE, acceleration=ACCEL):
     tr = NonCartesianSimulationTransform(
         pattern=pattern, im_size=im_size, acceleration=acceleration
     )
-    return get_trajectory(
-        trajectory_type=pattern, im_size=im_size, **tr._density_kwargs(im_size)
-    )
+    return trajectory(pattern, im_size, tr._density_kwargs(im_size))
 
 
 
@@ -64,7 +62,7 @@ class TestTheVocabularyIsOneList:
         assert "cartesian" in TRAJECTORY_TYPES
         assert "cartesian" not in NON_CARTESIAN_TRAJECTORIES
         with pytest.raises(ValueError, match="Unknown trajectory type"):
-            get_trajectory(trajectory_type="cartesian", im_size=IM_SIZE)  # type: ignore[arg-type]
+            trajectory("cartesian", IM_SIZE)
 
     def test_the_two_constants_differ_only_by_cartesian(self) -> None:
         assert set(TRAJECTORY_TYPES) - set(NON_CARTESIAN_TRAJECTORIES) == {"cartesian"}

@@ -191,6 +191,7 @@ conftest.py
 !tests/unit/data/test_frame_contract.py
 !tests/unit/data/test_gen_external_manifests.py
 !tests/unit/scripts/test_build_cambridge_federated_manifest.py
+!tests/unit/scripts/test_build_contrast_series_manifests.py
 !tests/unit/scripts/test_build_cross_site_manifest.py
 !tests/unit/scripts/test_build_fastmri_plus_manifest.py
 !tests/unit/scripts/test_build_mrixfields2026_manifest.py

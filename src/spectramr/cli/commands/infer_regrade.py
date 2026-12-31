@@ -53,6 +53,10 @@ def _infer_test_split(args: argparse.Namespace, *, extra_overrides: tuple[str, .
     """
     if args.config is None:
         raise SystemExit("infer --test-split needs --config: it names the arm being graded.")
+    if getattr(args, "output", None) is not None:
+        raise SystemExit(
+            "infer --test-split takes no --output: it writes to the inference/ directory of the run."
+        )
     checkpoint = Path(args.checkpoint)
     if checkpoint.parent.name != "checkpoints":
         raise SystemExit(

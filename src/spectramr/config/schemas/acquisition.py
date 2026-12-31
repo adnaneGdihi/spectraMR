@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field
 class HardwareConstraints(BaseModel):
     """Slew-rate / max-gradient feasibility envelope for PILOT."""
 
-    model_config = {"extra": "ignore", "frozen": True}
+    model_config = {"extra": "forbid", "frozen": True}
 
     slew_rate_max_T_per_m_per_s: float = Field(
         default=200.0,
@@ -46,7 +46,7 @@ class HardwareConstraints(BaseModel):
 class CodesignConfig(BaseModel):
     """Continuous-trajectory PILOT-style co-design (image + sampling)."""
 
-    model_config = {"extra": "ignore", "frozen": True}
+    model_config = {"extra": "forbid", "frozen": True}
 
     enabled: bool = Field(default=False)
     constraints: HardwareConstraints = Field(default_factory=HardwareConstraints)
@@ -69,7 +69,7 @@ class CodesignConfig(BaseModel):
 class ActiveAcquisitionConfig(BaseModel):
     """Closed-loop active acquisition (BALD / max-variance / random)."""
 
-    model_config = {"extra": "ignore", "frozen": True}
+    model_config = {"extra": "forbid", "frozen": True}
 
     enabled: bool = Field(default=False)
     target_rate: float = Field(
@@ -103,7 +103,7 @@ class ActiveAcquisitionConfig(BaseModel):
 class AcquisitionConfigSchema(BaseModel):
     """Top-level acquisition design block (top-level under TrainingSettings)."""
 
-    model_config = {"extra": "ignore", "frozen": True}
+    model_config = {"extra": "forbid", "frozen": True}
 
     codesign: CodesignConfig = Field(default_factory=CodesignConfig)
     active: ActiveAcquisitionConfig = Field(default_factory=ActiveAcquisitionConfig)

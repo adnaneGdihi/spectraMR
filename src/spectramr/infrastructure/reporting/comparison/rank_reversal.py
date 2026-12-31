@@ -83,8 +83,8 @@ def make(
     note = f"{phase}: ranks by each metric's declared direction"
     if unranked:
         note += "; no declared direction, not ranked: " + ", ".join(unranked[:6])
-    fig.suptitle(note, fontsize="x-small")
-    fig.tight_layout(rect=(0, 0, 0.9, 0.95))
+    fig.suptitle(note, fontsize="small")
+    fig.tight_layout(rect=(0, 0, 0.9, 1))
     if metadata is not None:
         stamp_figure(fig, metadata)
     out_path = Path(out_path)

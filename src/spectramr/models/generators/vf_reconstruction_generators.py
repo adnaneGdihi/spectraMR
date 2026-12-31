@@ -32,8 +32,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.physics.fft_ops import centred_freqs, fft2c, ifft2c
 from spectramr.models.blocks.conv_bn import DoubleConvBNReLU
+from spectramr.models.generators.vf_layout import block_to_complex, first_coil
+from spectramr.models.generators.vf_proof_blocks import (
+    _extract_marker_psf,
+    _extract_shift_from_marker,
+    _marker_neighbourhood,
+)
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -92,13 +98,6 @@ def _ensure_real_stacked(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
-def _ensure_complex(x: torch.Tensor) -> torch.Tensor:
-    """Guarantee complex [B, 1, H, W] from any input format."""
-    if torch.is_complex(x):
-        return x if x.shape[1] == 1 else x[:, 0:1]
-    return torch.complex(x[:, 0:1], x[:, 1:2] if x.shape[1] > 1 else torch.zeros_like(x[:, 0:1]))
-
-
 class _ResBlock2D(nn.Module):
     """Residual block: Conv-BN-ReLU-Conv-BN + identity."""
 
@@ -140,32 +139,6 @@ class _SmallUNet(nn.Module):
         return self.head(d1)
 
 
-def _extract_marker_psf(
-    corrupted_input: torch.Tensor,
-    marker_prior: torch.Tensor,
-    eps: float = 1e-6,
-) -> torch.Tensor:
-    """Extract empirical PSF from marker: H(k) = F(m_blurred) / F(m_prior).
-
-    Handles both complex and real-stacked inputs.  Returns complex PSF in
-    frequency domain [B, 1, H, W].
-    """
-    m_blur = _ensure_complex(corrupted_input)
-    m_prior = _ensure_complex(marker_prior)
-
-    M_blur = fft2c(m_blur)
-    M_prior = fft2c(m_prior)
-
-    # Wiener deconvolution: H = M_blur * conj(M_prior) / (|M_prior|^2 + eps)
-    H = M_blur * M_prior.conj() / (M_prior.abs().pow(2) + eps)
-
-    # Normalize spatial kernel to absolute sum = 1.0 (preserves phase/shift)
-    h = ifft2c(H)
-    h_sum = h.abs().sum(dim=(-2, -1), keepdim=True) + eps
-    h_norm = h / h_sum
-    return fft2c(h_norm)
-
-
 def _extract_marker_phase(
     marker_prior: torch.Tensor,
 ) -> torch.Tensor:
@@ -177,11 +150,7 @@ def _extract_marker_phase(
     Returns:
         Phase map [B, 1, H, W] (real-valued).
     """
-    if torch.is_complex(marker_prior):
-        m = marker_prior
-    else:
-        m = torch.complex(marker_prior[:, 0:1], marker_prior[:, 1:2])
-    return torch.angle(m)
+    return torch.angle(first_coil(marker_prior))
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -207,68 +176,9 @@ class _MarkerAffineTracker(nn.Module):
     ) -> torch.Tensor:
         """Estimate sub-voxel shift [B, 2] (Δx, Δy).
 
-        Uses the Fourier Shift Theorem: spatial shift → linear phase ramp
-        in k-space.  We extract the phase difference and fit a linear
-        plane via least-squares."""
-        # Convert to complex if needed
-        corrupted = _ensure_complex(corrupted)
-        marker_prior = _ensure_complex(marker_prior)
-
-        K_corr = fft2c(corrupted)
-        K_prior = fft2c(marker_prior)
-
-        # Phase difference (mask low-magnitude regions)
-        mag = K_prior.abs().clamp(min=1e-6)
-        phase_diff = torch.angle(K_corr * K_prior.conj())
-
-        B, C, H, W = phase_diff.shape
-        # Build k-space coordinate grids
-        ky = torch.linspace(-0.5, 0.5, H, device=phase_diff.device)
-        kx = torch.linspace(-0.5, 0.5, W, device=phase_diff.device)
-        ky_grid, kx_grid = torch.meshgrid(ky, kx, indexing="ij")
-
-        # Weight by magnitude (SNR-aware)
-        w = mag[:, 0, :, :].expand(B, -1, -1)  # [B, H, W]
-        phi = phase_diff[:, 0, :, :]  # [B, H, W]
-
-        # Weighted least squares for Δr: φ(k) ≈ 2π(kx·Δx + ky·Δy)
-        w_flat = w.reshape(B, -1)
-        phi_flat = phi.reshape(B, -1)
-        kx_flat = kx_grid.reshape(1, -1).expand(B, -1)
-        ky_flat = ky_grid.reshape(1, -1).expand(B, -1)
-
-        # A = [kx, ky], solve A^T W A δ = A^T W φ / (2π)
-        wkx = w_flat * kx_flat
-        wky = w_flat * ky_flat
-        wphi = w_flat * phi_flat / (2.0 * math.pi)
-
-        ATA = torch.stack(
-            [
-                torch.stack(
-                    [torch.sum(wkx * kx_flat, dim=1), torch.sum(wkx * ky_flat, dim=1)],
-                    dim=1,
-                ),
-                torch.stack(
-                    [torch.sum(wky * kx_flat, dim=1), torch.sum(wky * ky_flat, dim=1)],
-                    dim=1,
-                ),
-            ],
-            dim=1,
-        )  # [B, 2, 2]
-
-        ATb = torch.stack(
-            [
-                torch.sum(wkx * phi_flat / (2.0 * math.pi), dim=1),
-                torch.sum(wky * phi_flat / (2.0 * math.pi), dim=1),
-            ],
-            dim=1,
-        )  # [B, 2]
-
-        # Solve with regularization for numerical stability
-        ATA = ATA + 1e-4 * torch.eye(2, device=ATA.device).unsqueeze(0)
-        delta_r = torch.linalg.solve(ATA, ATb.unsqueeze(-1)).squeeze(-1)  # [B, 2]
-
-        return delta_r
+        See :func:`_extract_shift_from_marker` for the convention.
+        """
+        return torch.stack(_extract_shift_from_marker(corrupted, marker_prior), dim=1)
 
 
 class _CGDataConsistency(nn.Module):
@@ -312,8 +222,8 @@ class _CGDataConsistency(nn.Module):
         # Apply inverse phase ramp if shift is provided
         if shift is not None:
             B, C, H, W = x_reg.shape
-            ky = torch.linspace(-0.5, 0.5, H, device=x_reg.device)
-            kx = torch.linspace(-0.5, 0.5, W, device=x_reg.device)
+            ky = centred_freqs(H, x_reg.device)
+            kx = centred_freqs(W, x_reg.device)
             ky_grid, kx_grid = torch.meshgrid(ky, kx, indexing="ij")
             # Phase correction: exp(-i 2π k·Δr)
             phase = (
@@ -427,7 +337,7 @@ class _WienerFilterLayer(nn.Module):
             return y
 
         snr = torch.exp(self.log_snr)
-        Y = fft2c(y)
+        Y = fft2c(block_to_complex(y))
         H = psf_fft
         # Wiener filter: X = Y · H* / (|H|² + 1/SNR)
         X = Y * H.conj() / (H.abs().pow(2) + 1.0 / snr)
@@ -601,8 +511,8 @@ class DiffNUFFTGenerator(_Task1Mixin, IGenerator, nn.Module):
         marker_prior = kwargs.get("marker_prior")
 
         # Build phase ramp from delay parameters
-        kx = torch.linspace(-0.5, 0.5, W, device=x.device)
-        ky = torch.linspace(-0.5, 0.5, H, device=x.device)
+        kx = centred_freqs(W, x.device)
+        ky = centred_freqs(H, x.device)
         ky_grid, kx_grid = torch.meshgrid(ky, kx, indexing="ij")
         phase = 2 * math.pi * (kx_grid * self.delay_ro + ky_grid * self.delay_pe)
         correction = torch.exp(1j * phase).unsqueeze(0).unsqueeze(0)
@@ -687,8 +597,8 @@ class KalmanPLLGenerator(_Task1Mixin, IGenerator, nn.Module):
         Returns:
             Phase scalar [B, 1, 1, 1] for broadcasting.
         """
-        corr = _ensure_complex(corrupted_input)
-        prior = _ensure_complex(marker_prior)
+        corr = first_coil(corrupted_input)
+        prior = first_coil(marker_prior)
 
         K_corr = fft2c(corr)
         K_prior = fft2c(prior)
@@ -871,7 +781,7 @@ class _VCCBlock(nn.Module):
             # Deterministic phase from marker
             phi = _extract_marker_phase(marker_prior)  # [B, 1, H, W]
             # Image-domain VCC channel: x_vcc = F⁻¹{y*(-k)} · e^{i 2φ}
-            x_complex = _ensure_complex(x)
+            x_complex = first_coil(x)
             x_conj_reflected = ifft2c(_conj_reflect_kspace(fft2c(x_complex)))
             # Phase rotation
             x_vcc = x_conj_reflected * torch.exp(1j * 2 * phi)
@@ -883,8 +793,9 @@ class _VCCBlock(nn.Module):
         else:
             # Fallback: learned phase approximation
             phase = self.phase_net(x) * math.pi
-            x_conj = x * torch.cos(2 * phase) + x.flip(-1) * torch.sin(2 * phase)
-            return torch.cat([x, x_conj], dim=1)
+            # conj(x) * exp(i 2 phi), one phase per coil.
+            x_conj = block_to_complex(x).conj() * torch.exp(2j * phase[:, : x.shape[1] // 2])
+            return torch.cat([x, _complex_to_ri(x_conj)], dim=1)
 
 
 class _VarNetCascade(nn.Module):
@@ -1092,8 +1003,9 @@ class _HardDCLayer(nn.Module):
     Replaces measured k-space locations with ground-truth values:
     X_out(k) = M · Y + (1-M) · F(CNN(x))
 
-    When marker_prior is available, additionally enforces the marker's
-    k-space lines: X_out[M_syn_k] = Y_syn_prior[M_syn_k]
+    The digital twin adds the marker to the anatomy before sampling, so the measured
+    lines already carry it. Writing the marker's own spectrum over them would erase
+    the anatomy there.
     """
     IS_PHYSICS_MODULE: ClassVar[bool] = True
 
@@ -1101,27 +1013,14 @@ class _HardDCLayer(nn.Module):
     def forward(
         self,
         x_cnn: torch.Tensor,
-        x_input: torch.Tensor,
+        k_input: torch.Tensor,
         mask: torch.Tensor | None = None,
-        marker_prior: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if mask is None and marker_prior is None:
+        if mask is None:
             return x_cnn
 
-        k_cnn = fft2c(x_cnn)
-
-        if mask is not None:
-            k_input = fft2c(x_input)
-            k_out = mask * k_input + (1 - mask) * k_cnn
-        else:
-            k_out = k_cnn
-
-        # Additional marker k-space forcing
-        if marker_prior is not None:
-            k_marker = fft2c(marker_prior)
-            # Derive mask from marker magnitude (non-zero regions)
-            marker_k_mask = (k_marker.abs() > 1e-6).float()
-            k_out = marker_k_mask * k_marker + (1 - marker_k_mask) * k_out
+        k_cnn = fft2c(block_to_complex(x_cnn))
+        k_out = mask * k_input + (1 - mask) * k_cnn
 
         return _complex_to_ri(ifft2c(k_out))
 
@@ -1130,8 +1029,8 @@ class _HardDCLayer(nn.Module):
 class HardDCForcingGenerator(_Task1Mixin, IGenerator, nn.Module):
     """CNN with hard k-space data consistency forcing.
 
-    Appends a deterministic DC projection after every CNN block,
-    anchored by the marker prior mask.
+    Appends a deterministic DC projection on the sampled lines after every CNN block and
+    after the learned output projection, so the output itself keeps the measured lines.
 
     Args:
         in_channels: Input channels.
@@ -1154,6 +1053,7 @@ class HardDCForcingGenerator(_Task1Mixin, IGenerator, nn.Module):
         self.dc_layers = nn.ModuleList([_HardDCLayer() for _ in range(num_cascades)])
         self.output_proj = nn.Conv2d(in_channels, out_channels, 1)
         _zero_init_conv(self.output_proj)
+        self.output_dc = _HardDCLayer()
 
     @property
     def name(self) -> str:
@@ -1162,12 +1062,12 @@ class HardDCForcingGenerator(_Task1Mixin, IGenerator, nn.Module):
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         x = _ensure_real_stacked(x)  # guard: complex64 → [B, 2, H, W] real
         mask = kwargs.get("mask")
-        marker_prior = kwargs.get("marker_prior")
+        k_input = fft2c(block_to_complex(x))
         x_cur = x
         for cnn, dc in zip(self.cascades, self.dc_layers, strict=True):
             x_cnn = cnn(x_cur) + x_cur
-            x_cur = dc(x_cnn, x, mask, marker_prior=marker_prior)
-        return self.output_proj(x_cur) + x  # global residual
+            x_cur = dc(x_cnn, k_input, mask)
+        return self.output_dc(self.output_proj(x_cur) + x, k_input, mask)
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1199,9 +1099,14 @@ class _VarianceEstimatorCNN(nn.Module):
     ) -> torch.Tensor:
         if marker_prior is not None:
             # Empirical noise variance from marker residual
-            residual = x - marker_prior
-            var = residual.var(dim=(1, 2, 3), keepdim=True).clamp(min=1e-6)
-            return var  # [B, 1, 1, 1]
+            # Outside the marker the residual is the anatomy, not noise.
+            prior = block_to_complex(marker_prior)
+            roi = _marker_neighbourhood(prior, margin=0).amax(dim=1, keepdim=True)
+            residual = x - _complex_to_ri(prior)
+            count = roi.expand_as(residual).sum(dim=(1, 2, 3), keepdim=True).clamp(min=2.0)
+            mean = (residual * roi).sum(dim=(1, 2, 3), keepdim=True) / count
+            var = ((residual - mean).square() * roi).sum(dim=(1, 2, 3), keepdim=True)
+            return (var / (count - 1.0)).clamp(min=1e-6)  # [B, 1, 1, 1]
         return self.net(x).clamp(min=1e-6)
 
 
@@ -1268,10 +1173,11 @@ class PDHGReconGenerator(_Task1Mixin, IGenerator, nn.Module):
             p_max = var_map.expand_as(p_norm)
             p = p / (p_norm / p_max).clamp(min=1.0)
 
-            # Primal update: x = prox(x - τ·div(p))
+            # Primal update; div_p is the adjoint of the backward difference, which is
+            # zero past the last row and column.
             div_p = -(
-                torch.diff(p[:, :C], dim=-2, append=p[:, :C, -1:, :])
-                + torch.diff(p[:, C:], dim=-1, append=p[:, C:, ..., -1:])
+                torch.diff(p[:, :C], dim=-2, append=torch.zeros_like(p[:, :C, -1:, :]))
+                + torch.diff(p[:, C:], dim=-1, append=torch.zeros_like(p[:, C:, ..., -1:]))
             )
             x_cur = x_cur - self.tau[i] * div_p
             x_cur = self.primal_cnns[i](x_cur) + x_cur

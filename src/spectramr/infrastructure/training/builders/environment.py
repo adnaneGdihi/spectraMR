@@ -86,6 +86,8 @@ class TrainingEnvironment:
     device: torch.device
     config: TrainingSettings
     ema: Any | None = None
+    #: The ``FrozenWeights`` the generator was started from (``frozen_generator``), if any.
+    generator_weights: Any | None = None
     #: Resolved parallelism (``ParallelRuntime``), or ``None`` for single-process.
     #: Carries the strategy name, the step policy that strategy requires (FSDP
     #: needs a sharding-correct gradient clip), and what to stamp into provenance.

@@ -9,8 +9,8 @@ The policy has three tiers (see ``schemas/strictness.py``):
 
 * **StrictSchema**   — ``extra='forbid'`` — the default; a typo is a load-time
   ``ValidationError`` (CLAUDE.md pitfall #9 / #16: no silent-swallow).
-* **CompatSchema**   — ``extra='ignore'`` — *only* for the v6.0<->v6.1
-  forward-compat blocks that must accept additive keys from a newer YAML.
+* **DeadKeySchema**  — ``extra='ignore'`` — *only* for blocks whose old YAMLs set
+  keys that nothing reads; the class lists them and refuses any other.
 * **StrategySchema** — ``extra='allow'`` — *only* the strategy / adapter /
   audit blocks that forward strategy-specific knobs read downstream via
   ``getattr``. Every such class is enumerated in ``ALLOW_ALLOWLIST`` so a new
@@ -34,6 +34,7 @@ import pkgutil
 from pydantic import BaseModel
 
 import spectramr.config.schemas as schemas_pkg
+from spectramr.config.schemas.strictness import DeadKeySchema
 
 
 def _discover_schema_classes() -> list[type[BaseModel]]:
@@ -111,6 +112,9 @@ def _qual(cls: type) -> str:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
+_FIELDS = [(_qual(c), set(c.model_fields)) for c in _SCHEMA_CLASSES]
+
+
 def test_discovery_is_non_trivial():
     """Guard against a silent import regression that empties the sweep."""
     assert len(_SCHEMA_CLASSES) > 150
@@ -127,7 +131,7 @@ def test_every_schema_is_frozen():
     offenders = [_qual(c) for c in _SCHEMA_CLASSES if c.model_config.get("frozen") is not True]
     assert not offenders, (
         "These schema classes are not frozen — downstream code could mutate "
-        "them. Inherit StrictSchema/CompatSchema/StrategySchema or set "
+        "them. Inherit StrictSchema/DeadKeySchema/StrategySchema or set "
         "frozen=True:\n  " + "\n  ".join(offenders)
     )
 
@@ -147,6 +151,33 @@ def test_extra_policy_is_known_and_allow_is_allowlisted():
         "but are not in ALLOW_ALLOWLIST. Either tighten to 'forbid'/'ignore' or "
         "add them to the allowlist with a knob-audit rationale:\n  " + "\n  ".join(unlisted)
     )
+
+
+def _droppers(classes: list[type[BaseModel]]) -> list[str]:
+    """Classes that drop an unknown key without naming it in ``DEAD_KEYS``."""
+    return [
+        _qual(c)
+        for c in classes
+        if c.model_config.get("extra", "ignore") == "ignore"
+        and c is not DeadKeySchema
+        and not (issubclass(c, DeadKeySchema) and c.DEAD_KEYS)
+    ]
+
+
+def test_no_block_drops_a_key_it_does_not_name():
+    assert not _droppers(_SCHEMA_CLASSES), "inherit StrictSchema, or name the keys in DEAD_KEYS"
+
+
+def test_the_drop_check_sees_each_way_to_drop():
+    bare = type("Bare", (BaseModel,), {"__module__": __name__})
+    unnamed = type("Unnamed", (DeadKeySchema,), {"__module__": __name__})
+    assert len(_droppers([bare, unnamed])) == 2
+
+
+def test_dead_keys_are_not_fields_and_only_fall():
+    listed = [(_qual(c), k) for c in _SCHEMA_CLASSES for k in c.__dict__.get("DEAD_KEYS", ())]
+    assert not [(c, k) for c, k in listed if k in dict(_FIELDS)[c]]
+    assert len(listed) <= 86, "a new setting is a field; an unknown one is refused"
 
 
 def test_model_fields_have_protected_namespace_disabled():

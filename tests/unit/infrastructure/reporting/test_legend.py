@@ -76,21 +76,53 @@ def test_legend_wraps_into_rows_and_reserves_space_for_them():
     shared_legend(fig, *collect_handles([ax]))
     height = fig.get_figheight()
     free = reserve_legend_space(fig)
-    assert fig.get_figheight() == pytest.approx(height + 2 * 0.19 + 0.12)
-    assert free == pytest.approx((2 * 0.19 + 0.12) / fig.get_figheight())
+    grown = fig.get_figheight() - height
+    assert free == pytest.approx(grown / fig.get_figheight())
+    fig.canvas.draw()
+    ys = {round(t.get_window_extent().y0) for t in fig.legends[0].get_texts()}
+    assert len(ys) == 2  # two rows, both inside the reserved band
+    assert fig.legends[0].get_window_extent().y1 <= grown * fig.dpi
     plt.close(fig)
 
 
-def test_sparse_ticks_caps_linear_axes_and_leaves_log_axes_alone():
-    fig, (lin, log) = plt.subplots(1, 2)
-    for ax in (lin, log):
+def test_sparse_ticks_caps_linear_and_log_axes():
+    fig, (lin, wide, narrow) = plt.subplots(1, 3)
+    for ax in (lin, wide):
         ax.plot(range(1000), range(1, 1001))
-    log.set_yscale("log")
-    sparse_ticks(lin, 4)
-    sparse_ticks(log, 4)
+    narrow.plot([0, 1], [2e-3, 3e-2])
+    for ax in (wide, narrow):
+        ax.set_yscale("log")
+    for ax in (lin, wide, narrow):
+        sparse_ticks(ax, 4)
+    fig.canvas.draw()
     assert len(lin.get_yticks()) <= 7
-    assert type(log.yaxis.get_major_locator()).__name__ == "LogLocator"
+    for ax in (wide, narrow):
+        lo, hi = ax.get_ylim()
+        shown = [
+            label.get_text()
+            for label, y in zip(ax.get_yticklabels(), ax.get_yticks(), strict=True)
+            if lo <= y <= hi
+        ]
+        assert 2 <= len(shown) <= 6 and all(shown)
+        assert not any(label.get_text() for label in ax.get_yticklabels(minor=True))
     plt.close(fig)
+
+
+def test_sparse_ticks_keeps_every_category():
+    fig, ax = plt.subplots()
+    ax.plot(range(6), range(6))
+    ax.set_xticks(range(6), list("abcdef"))
+    sparse_ticks(ax, 2)
+    assert [label.get_text() for label in ax.get_xticklabels()] == list("abcdef")
+    plt.close(fig)
+
+
+def test_an_unregistered_arm_avoids_a_registered_neighbours_hue():
+    palette = arm_palette(["bald", "mine", "other"])
+    assert palette["bald"] == "#0072B2"  # the registered colour never moves
+    assert "#2a78d6" not in palette.values()
+    many = arm_palette(["bald", *[f"arm{i}" for i in range(8)]])
+    assert len(set(many.values())) == 9  # a clash is used last, before the overflow grey
 
 
 def _frame(with_selection):
@@ -130,3 +162,13 @@ def test_selection_fallback_is_logged_once_per_run(caplog):
         for _ in range(3):
             assert views.checkpoint_steps(_frame(False), "selected") == {"r": 30}
     assert len([r for r in caplog.records if "final validation pass" in r.message]) == 1
+
+
+def test_reserved_space_is_the_legends_own_height():
+    fig, ax = plt.subplots(figsize=(3, 2))
+    ax.plot([0, 1], label="a")
+    shared_legend(fig, *collect_handles([ax]))
+    share = reserve_legend_space(fig)
+    height = fig.legends[0].get_window_extent().height / fig.dpi
+    assert height < share * fig.get_size_inches()[1] < height + 0.1
+    plt.close(fig)

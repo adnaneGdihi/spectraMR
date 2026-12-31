@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 def scoring_basis(self, ctx):
     _decompress_scored = ctx._decompress_scored
     _gain_proposals = ctx._gain_proposals
+    _guide_proposals = ctx._guide_proposals
     _heldout_for_metrics = ctx._heldout_for_metrics
     _log_scaled = ctx._log_scaled
     _maps_kw = ctx._maps_kw
@@ -74,6 +75,8 @@ def scoring_basis(self, ctx):
                 "zf": _zf_measurement,
                 "gain_first": None if _gain_proposals is None else _gain_proposals[0],
                 "gain_second": None if _gain_proposals is None else _gain_proposals[1],
+                "guide_first": None if _guide_proposals is None else _guide_proposals[0],
+                "guide_null": None if _guide_proposals is None else _guide_proposals[1],
                 "full_coil_reference": None if _reference is None else _reference.kspace,
                 **_heldout,
             },
@@ -112,6 +115,11 @@ def scoring_basis(self, ctx):
             _gain_proposals = tuple(
                 _scored[k].to(target_batch.device) * denom_scale
                 for k in ("gain_first", "gain_second")
+            )
+        if _guide_proposals is not None:
+            _guide_proposals = tuple(
+                _scored[k].to(target_batch.device) * denom_scale
+                for k in ("guide_first", "guide_null")
             )
         _present = heldout_presence(batch_data, target_batch)
         if _present is not None:
@@ -233,6 +241,7 @@ def scoring_basis(self, ctx):
     )
     ctx._decompress_scored = _decompress_scored
     ctx._gain_proposals = _gain_proposals
+    ctx._guide_proposals = _guide_proposals
     ctx._heldout_for_metrics = _heldout_for_metrics
     ctx._maps_kw = _maps_kw
     ctx._measured_maps = _measured_maps

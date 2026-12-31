@@ -1,4 +1,4 @@
-"""Acquisition-vector readers and the LCAH loss of the hypernetwork strategy, moved out of the class file."""
+"""Acquisition-vector readers, block check and Lipschitz budget of the hypernetwork strategy."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import logging
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.config.schemas.training.acq_hypernetwork import ACQUISITION_VECTOR_FIELDS
+from spectramr.models.losses.elementary import shared_loss
 
 logger = logging.getLogger(__name__)
 
@@ -66,61 +66,15 @@ def require_finite_acquisition(phi: torch.Tensor) -> None:
         )
 
 
-def compute_lcah_loss(
-    model: Any,
-    batch: dict[str, Any],
-    *,
-    acquisition_key: str = "acquisition",
-    lambda_l1: float = 1.0,
-    lipschitz_weight: float = 0.0,
-    lipschitz_target: float | None = None,
-) -> dict[str, torch.Tensor]:
-    r"""L1 reconstruction under acquisition conditioning, plus a Lipschitz budget.
-
-    Args:
-        model: An :class:`LCAHEncoder`-like module accepting ``(x, acquisition)``
-            and exposing ``lipschitz_hyper()`` / ``lipschitz_target()``.
-        batch: Mapping with ``input``, ``target`` and the acquisition vector.
-        acquisition_key: Batch key carrying the ``[B, acq_dim]`` vector.
-        lambda_l1: Weight on the L1 reconstruction term.
-        lipschitz_weight: Weight on the Lipschitz-budget hinge (0 disables).
-        lipschitz_target: Budget for the product ``L_w * L_h``.
-
-    Returns:
-        Loss dict with ``loss_total`` plus the grad-carrying
-        ``prediction``/``target_image`` pair consumed by the loss-SSOT seam.
-
-    Raises:
-        KeyError: when the acquisition vector is absent from the batch. The
-            hypernetwork has no meaningful behaviour without it, so this raises
-            rather than substituting zeros (pitfall #9).
-    """
-    x = batch["input"]
-    y = batch["target"]
-    phi = _batched(acquisition_vector(batch, acquisition_key), x)
-    pred = model(x, phi)
-
-    loss_l1 = F.l1_loss(pred, y)
-    out: dict[str, torch.Tensor] = {
-        "loss_total": lambda_l1 * loss_l1,
-        "loss_l1": loss_l1,
-        "prediction": pred,
-        "target_image": y,
-    }
-
-    if lipschitz_weight > 0.0 and lipschitz_target is not None:
-        # Differentiable surrogate for the spectral-norm product: the power
-        # iteration inside `spectral_norm_product` is detached, so penalise the
-        # Frobenius-norm product instead, which upper-bounds it and carries grad.
-        product = torch.ones((), device=pred.device, dtype=pred.dtype)
-        for param in model.parameters():
-            if param.ndim >= 2:
-                product = product * param.flatten(1).norm()
-        penalty = F.relu(product - lipschitz_target)
-        out["loss_total"] = out["loss_total"] + lipschitz_weight * penalty
-        out["loss_lipschitz_budget"] = penalty
-
-    return out
+def lipschitz_budget(model: Any, pred: torch.Tensor, target: float) -> torch.Tensor:
+    """Hinge of the weight-norm product above ``target``, on ``pred``'s device and dtype."""
+    # Differentiable surrogate for the spectral-norm product: the power iteration inside
+    # `spectral_norm_product` is detached, and the Frobenius product upper-bounds it.
+    product = torch.ones((), device=pred.device, dtype=pred.dtype)
+    for param in model.parameters():
+        if param.ndim >= 2:
+            product = product * param.flatten(1).norm()
+    return shared_loss("one_sided_hinge")(product, target)
 
 
 def _batched(phi: torch.Tensor, x: torch.Tensor) -> torch.Tensor:

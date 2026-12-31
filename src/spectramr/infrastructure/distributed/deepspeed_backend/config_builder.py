@@ -173,9 +173,11 @@ def build_deepspeed_config(settings: Any) -> dict[str, Any]:
         # describing what actually ran.
     }
 
-    clip = optimization.gradient.clip.value
-    if optimization.gradient.clip.enabled and clip:
-        config["gradient_clipping"] = float(clip)
+    # Always stated: DeepSpeed clips at 1.0 when the key is absent, and 0.0 turns it off. A null
+    # value means 1.0, as in the framework's own clip.
+    clip = optimization.gradient.clip
+    norm = 1.0 if clip.value is None else float(clip.value)
+    config["gradient_clipping"] = norm if clip.enabled else 0.0
 
     if amp_enabled and precision == "fp16":
         config["fp16"] = {"enabled": True}

@@ -1058,3 +1058,8 @@ def test_acquired_input_stream_is_one_blind_unmarked_frame() -> None:
         kw = {"n_frames": 1, "fov_mask": "acquired_support", **bad}
         with pytest.raises(ValidationError, match="input_stream='acquired' is inconsistent"):
             MultiAcquisitionConfig(enabled=True, method="subvoxel_sr", input_stream="acquired", **kw)
+
+
+def test_unimplemented_motion_correction_is_refused():
+    with pytest.raises(ValidationError, match="not implemented"):
+        MotionCorrectionConfig(enable_motion_correction=True)

@@ -90,6 +90,9 @@ class SIRENUniversalGenerator(nn.Module):
         num_sites: Number of sites. Required if ``site_dim > 0``.
     """
 
+    #: Read by ``_is_implicit_model``: the class name alone would swap the image for a grid.
+    takes_image_input = True
+
     def __init__(
         self,
         in_channels: int = 1,

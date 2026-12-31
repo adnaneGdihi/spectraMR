@@ -14,7 +14,7 @@ import pytest
 import torch
 
 from spectramr.data import kspace_volume_stack as owner_mod
-from spectramr.data.index.contrast_grid import ContentKey, discover_m4raw_grid
+from spectramr.data.index.contrast_grid import discover_m4raw_grid
 from spectramr.data.precision import PrecisionPlan, configure_precision
 from spectramr.infrastructure.physics.m4raw_pseudo_gt import nex_merge
 from tests.unit.data.plane.datasets.test_universal import _same_batch
@@ -78,16 +78,6 @@ def test_a_mismatched_repetition_is_dropped_with_the_owners_warning(tmp_path, ca
     assert _close(item["kspace"].data, want) and item["n_reps"] == len(kept) == 2
 
 
-@pytest.mark.differential
-def test_given_the_same_merge_the_volume_is_the_owners(tmp_path, monkeypatch):
-    key = _tree(tmp_path)[0]
-    merged = plane_mod.KspaceVolumeDataset([key])[0]["kspace"].data
-    monkeypatch.setattr(owner_mod, "nex_merge", lambda reps, paths: (merged.clone(), paths))
-    want, got = owner_mod.load_kspace_volume(key), plane_mod.load_kspace_volume(key)
-    for name in ("coil_images", "smaps", "magnitude"):
-        assert torch.equal(getattr(got, name), getattr(want, name)), name
-    assert (got.p99, got.header, got.n_reps, got.key) == (want.p99, want.header, want.n_reps, key)
-    assert got.provenance() == want.provenance()
 
 
 def _same_error(call_owner, call_plane, err=ValueError) -> None:
@@ -98,26 +88,6 @@ def _same_error(call_owner, call_plane, err=ValueError) -> None:
     assert str(g.value) == str(w.value)
 
 
-@pytest.mark.differential
-def test_the_owners_refusals_in_its_order(tmp_path):
-    key = _tree(tmp_path, contrasts=("T1",))[0]
-    sliced = ContentKey(key.subject_id, key.contrast, 1, key.file_ids)
-    empty = ContentKey(key.subject_id, key.contrast, None, ())
-    (tmp_path / "thin").mkdir()
-    thin = _tree(tmp_path / "thin", ((1, 3, 32, 24),) * 2, contrasts=("T1",))[0]
-    for k in (sliced, empty, thin):
-        _same_error(
-            lambda k=k: owner_mod.load_kspace_volume(k), lambda k=k: plane_mod.load_kspace_volume(k)
-        )
-    # A header the owner refuses raises before any k-space read: the k-space is unreadable too.
-    with h5py.File(key.paths[0], "a") as f:
-        del f["ismrmrd_header"]
-        f["ismrmrd_header"] = np.bytes_(_header(matrix=(24, 32)).encode())
-        del f["kspace"]
-        f["kspace"] = np.zeros((2, 2, 2, 32, 24), np.complex64)
-    _same_error(
-        lambda: owner_mod.load_kspace_volume(key), lambda: plane_mod.load_kspace_volume(key)
-    )
 
 
 @pytest.mark.differential

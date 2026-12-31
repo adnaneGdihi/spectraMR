@@ -16,12 +16,13 @@ def refuse_whole_pool_of_a_trained_model(config: Any) -> None:
     """
     if not config.data.split.scores_every_record:
         return
+    from spectramr.core.parameter_free import class_is_parameter_free
     from spectramr.models.init_registry import populate_model_registry
     from spectramr.models.registry import get_model_class
 
     populate_model_registry()
     model_type = str(config.model.model_type)
-    if getattr(get_model_class(model_type), "parameter_free", False) is not True:
+    if not class_is_parameter_free(get_model_class(model_type)):
         raise ValueError(
             "data.split.validation_fraction: 1 scores every record, which only a parameter-free "
             f"model can be graded on; model.model_type {model_type!r} is trained. Use a fraction "

@@ -217,29 +217,8 @@ class NeuralODERecon(nn.Module):
         return out
 
 
-def create_neural_ode_recon(
-    hidden_channels: int = 64,
-    num_steps: int = 20,
-) -> NeuralODERecon:
-    """Factory function for Neural ODE reconstruction.
-
-    Args:
-        hidden_channels: Hidden feature channels
-        num_steps: Integration steps
-
-    Returns:
-        Configured Neural ODE model
-    """
-    return NeuralODERecon(
-        in_channels=2,
-        hidden_channels=hidden_channels,
-        num_steps=num_steps,
-    )
-
-
 __all__ = [
     "EulerODESolver",
     "NeuralODERecon",
     "ODEFunc",
-    "create_neural_ode_recon",
 ]

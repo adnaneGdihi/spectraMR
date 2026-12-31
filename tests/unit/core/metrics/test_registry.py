@@ -801,3 +801,11 @@ class TestRegistrationTableOwnership:
             assert MetricsRegistry.needs("_needs_probe") == ("sibling_contrasts",)
         finally:
             MetricsRegistry.restore(saved)
+
+
+def test_a_strategy_only_metric_is_refused_by_name() -> None:
+    from spectramr.core.metrics.registry import get_metric, shared_metric
+
+    with pytest.raises(ValueError, match="strategy's own metric"):
+        get_metric("relative_change_l2")
+    assert callable(shared_metric("relative_change_l2", torch.device("cpu")))

@@ -11,9 +11,10 @@ from __future__ import annotations
 import pandas as pd
 
 from spectramr.core.metrics.metric_directions import resolve_direction
+from spectramr.infrastructure.reporting.metric_names import LEADING
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
 
-PRIMARY = ("psnr", "ssim", "nmse", "mse")
+PRIMARY = (*LEADING, "mse")
 #: every figure in this package reads the selected validation pass
 PHASE_NOTE = "validation, selected pass"
 

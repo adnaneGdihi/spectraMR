@@ -13,6 +13,8 @@ from typing import Any
 
 from spectramr.data.plane import draws
 from spectramr.data.plane.compose import call_owned
+from spectramr.data.plane.image_names import record_names
+from spectramr.data.plane.project.volume_step import VolumeStep
 
 __all__ = ["refused_item"]
 
@@ -38,7 +40,12 @@ def refused_item(
     the host; ``attempt(stage, item)`` runs one stage on the device."""
     with draws.draw_scope("device_chain.probe", role=role):
         subject = view[0]
+        record_names(subject)
         for member in chain.transforms:
+            if isinstance(member, VolumeStep):
+                # A fit of seconds to minutes; it refuses on every device what it refuses here.
+                subject = call_owned(member.outlined(), subject)
+                continue
             keeps = vars(type(member)).get("_plane_keeps")
             if keeps is not None:
                 images = subject.get_images_dict(intensity_only=False)

@@ -17,12 +17,13 @@ import pytest
 import torch
 import torch.nn as nn
 
-from spectramr.config.schemas.seeds import RunSeedsSchema
 from spectramr.config.schemas.loss import LossConfigSchema
+from spectramr.config.schemas.seeds import RunSeedsSchema
+from spectramr.core import data_rank, seeding
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.training.loop_state import LoopState
-from spectramr.core import data_rank, seeding
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine.step import compute_step_losses
 from spectramr.infrastructure.training.strategies.physics_equivariant_ssl_strategy import (
     PhysicsEquivariantSSLStrategy,
 )
@@ -84,7 +85,7 @@ def test_a_resume_continues_the_operator_stream(monkeypatch) -> None:
 
 
 def test_the_step_draws_its_operator_without_item() -> None:
-    assert ".item()" not in inspect.getsource(PhysicsEquivariantSSLStrategy._compute_losses_impl)
+    assert ".item()" not in inspect.getsource(PhysicsEquivariantSSLStrategy)
 
 
 # ── the forward-sized projection survives a resume (#2796) ──────────────────
@@ -176,3 +177,7 @@ def test_the_stamp_shows_the_fixed_kwargs() -> None:
     assert PhysicsEquivariantSSLStrategy.fixed_loss_kwargs == {
         "physics_equivariance": {"weight": 1.0}
     }
+
+
+def test_the_step_runs_through_the_engine() -> None:
+    assert PhysicsEquivariantSSLStrategy._compute_losses_impl is compute_step_losses

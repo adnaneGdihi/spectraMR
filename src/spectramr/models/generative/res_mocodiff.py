@@ -307,36 +307,8 @@ class ResMoCoDiff(nn.Module):
         return x
 
 
-def create_res_mocodiff(
-    image_size: int = 256,
-    base_dim: int = 64,
-    num_timesteps: int = 1000,
-) -> ResMoCoDiff:
-    """Factory function for Res-MoCoDiff.
-
-    Args:
-        image_size: Input image size (unused, kept for API compat)
-        base_dim: Base feature dimension
-        num_timesteps: Diffusion timesteps
-
-    Returns:
-        Configured Res-MoCoDiff model
-    """
-    denoiser = ResMoCoDiffDenoiser(
-        in_channels=2,
-        base_dim=base_dim,
-        num_blocks=2,
-    )
-
-    return ResMoCoDiff(
-        denoiser=denoiser,
-        num_timesteps=num_timesteps,
-    )
-
-
 __all__ = [
     "ResMoCoDiff",
     "ResMoCoDiffDenoiser",
     "SwinTransformerBlock",
-    "create_res_mocodiff",
 ]

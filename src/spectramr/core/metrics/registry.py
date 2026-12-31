@@ -24,12 +24,15 @@ Example:
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from functools import cache
 from typing import Any, ClassVar, Protocol, cast, runtime_checkable
 
 import torch
 
 from spectramr.config.schemas.enums import Regime, Task
 from spectramr.core.metrics.former_names import RETIRED_METRIC_NAMES
+from spectramr.core.module_utils import refuse_shared_state
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +103,9 @@ class MetricsRegistry:
     # (``requires_complex``). The computer routes the complex image to these and
     # refuses a magnitude-only one (#867).
     _requires_complex: ClassVar[dict[str, bool]] = {}
+    # A strategy-only metric takes arguments a config list cannot supply, so only
+    # the strategy that computes it may call it.
+    _strategy_only: ClassVar[dict[str, bool]] = {}
     # Workflow tagging (imaging-regime × task). Keyed by canonical metric name;
     # ``None`` values mean unannotated. Consumed by the maturity ledger to
     # assert an EVAL_ONLY regime is backed by real, registered metrics.
@@ -123,6 +129,7 @@ class MetricsRegistry:
         "_requires_context",
         "_requires_reference",
         "_requires_complex",
+        "_strategy_only",
         "_workflow_tags",
     )
 
@@ -143,6 +150,7 @@ class MetricsRegistry:
         workflows: frozenset[Regime] | None = None,
         tasks: frozenset[Task] | None = None,
         requires_complex: bool | None = None,
+        strategy_only: bool = False,
     ) -> Any:
         """Decorator to register a metric class.
 
@@ -172,6 +180,10 @@ class MetricsRegistry:
                 must receive a complex (or ``[B, 2, H, W]`` real/imag) tensor.
                 If ``None``, falls back to a ``requires_complex`` class
                 attribute, else ``False``.
+            strategy_only: ``True`` for a metric whose arguments are not the
+                validation ``(prediction, target)`` images. A strategy calls it
+                through :func:`shared_metric`; the validation computer refuses it
+                in a config list.
 
         Returns:
             Decorator function
@@ -292,17 +304,21 @@ class MetricsRegistry:
                 else bool(getattr(metric_cls, "requires_complex", False))
             )
 
+            cls._strategy_only[name] = strategy_only
+
             logger.debug(f"Registered metric: {name}")
             return metric_cls
 
         return decorator
 
     @classmethod
-    def get(cls, name: str, **kwargs: Any) -> IMetric:
+    def get(cls, name: str, *, allow_strategy_only: bool = False, **kwargs: Any) -> IMetric:
         """Get a metric instance by canonical name (case-insensitive).
 
         Args:
             name: Canonical metric name
+            allow_strategy_only: Set only by a caller that passes the metric's own
+                arguments (``shared_metric``, registry-wide contract sweeps).
             **kwargs: Arguments passed to metric constructor
 
         Returns:
@@ -310,6 +326,7 @@ class MetricsRegistry:
 
         Raises:
             KeyError: If metric not found
+            ValueError: If ``name`` is a strategy's own metric
         """
         canonical = name.lower()
 
@@ -318,6 +335,10 @@ class MetricsRegistry:
             replacement = RETIRED_METRIC_NAMES.get(canonical)
             hint = f" '{name}' is a retired spelling; use '{replacement}'." if replacement else ""
             raise KeyError(f"Unknown metric: '{name}'.{hint} Available: [{available}]")
+        if not allow_strategy_only and cls._strategy_only.get(canonical):
+            raise ValueError(
+                f"Metric '{name}' is a strategy's own metric and cannot be selected by name."
+            )
 
         metric_cls = cls._metrics[canonical]
         # Filter kwargs to the constructor's signature so a generic call like
@@ -460,6 +481,11 @@ class MetricsRegistry:
         return cls._requires_complex.get(cls._canonical(name), False)
 
     @classmethod
+    def is_strategy_only(cls, name: str) -> bool:
+        """True iff only the strategy that owns ``name`` may compute it."""
+        return cls._strategy_only.get(cls._canonical(name), False)
+
+    @classmethod
     def clear(cls) -> None:
         """Clear all registrations (for testing).
 
@@ -529,6 +555,7 @@ def register_metric(
     workflows: frozenset[Regime] | None = None,
     tasks: frozenset[Task] | None = None,
     requires_complex: bool | None = None,
+    strategy_only: bool = False,
 ) -> Any:
     """Decorator to register a metric.
 
@@ -552,6 +579,7 @@ def register_metric(
         workflows=workflows,
         tasks=tasks,
         requires_complex=requires_complex,
+        strategy_only=strategy_only,
     )
 
 
@@ -570,6 +598,16 @@ def get_metric(name: str, **kwargs: Any) -> IMetric:
         score = psnr(pred, target)
     """
     return MetricsRegistry.get(name, **kwargs)
+
+
+@cache
+def shared_metric(
+    name: str, device: torch.device
+) -> Callable[..., torch.Tensor]:
+    """A process-wide instance of a stateless tensor metric, strategy-only ones included."""
+    metric = MetricsRegistry.get(name, allow_strategy_only=True, device=device)
+    refuse_shared_state("metric", name, metric)
+    return cast("Callable[..., torch.Tensor]", metric)
 
 
 def compute_metric(

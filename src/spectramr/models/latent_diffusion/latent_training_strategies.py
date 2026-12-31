@@ -14,9 +14,9 @@ from torch import nn
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.models.losses.latent_losses import (
     LatentDiffusionLoss,
-    VQLoss,
     create_beta_kl_loss,
 )
+from spectramr.models.losses.vq_losses import VQLoss
 
 
 class VAETrainingStrategy(BaseTrainingStrategy):

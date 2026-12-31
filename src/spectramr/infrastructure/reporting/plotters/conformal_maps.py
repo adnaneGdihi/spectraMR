@@ -4,12 +4,14 @@ Consumes a frame with columns ``row``, ``col``, ``coverage``, ``width`` (and opt
 ``constant_width``); returns None when they are absent (advisory figure).
 """
 
+
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import pandas as pd
 
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.palette import SEQUENTIAL
 from spectramr.infrastructure.reporting.style import (
     column_width,
     save_figure,
@@ -52,7 +54,7 @@ def make(
         axes, ("coverage", "width"), ("coverage", "interval width"), strict=True
     ):
         grid = df.pivot(index="row", columns="col", values=key).to_numpy()
-        im = ax.imshow(grid, cmap="viridis")
+        im = ax.imshow(grid, cmap=SEQUENTIAL)
         ax.set_title(title + (" (constant by construction)" if key == "width" and constant else ""))
         ax.axis("off")
         fig.colorbar(im, ax=ax, fraction=0.046)

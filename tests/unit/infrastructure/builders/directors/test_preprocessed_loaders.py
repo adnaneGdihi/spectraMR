@@ -47,7 +47,7 @@ def _settings(tmp_path: Path, root: Path, domain: str) -> TrainingSettings:
         model: {{model_type: standard_unet, in_channels: 1, out_channels: 1}}
         training: {{training_mode: reconstruction, epochs: 1}}
         optimization: {{optimizer: {{type: adam, learning_rate: 0.001}}}}
-        logging: {{sinks: {{dir: {tmp_path}/logs}}, tensorboard_enabled: false}}
+        logging: {{sinks: {{dir: {tmp_path}/logs}}}}
         data:
           dataset_type: preprocessed
           loader:

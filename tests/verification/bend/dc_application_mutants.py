@@ -14,6 +14,7 @@ import torch
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.training.strategies.mixins import reconstruction as mixin
 from spectramr.infrastructure.training.strategies.reconstruction import ReconstructionStepMixin
+from spectramr.infrastructure.training.strategies.ssdu_strategy import SSDUReconstructionStrategy
 from spectramr.infrastructure.training.strategy_helpers import StrategyInitializationHelper
 
 _init_dc = StrategyInitializationHelper.initialize_data_consistency
@@ -84,6 +85,16 @@ def _input_never_measured(mp: Any) -> None:
     mp.setattr(mixin.ReconstructionMixin, "_prepare_batch_context_reconstruction", context)
 
 
+def _delegating_step_drops_the_context(mp: Any) -> None:
+    """An override that hands the scorer an empty context, so its declared DC is off in silence."""
+
+    def validation_step(self: Any, input_batch: Any, target_batch: Any, **kw: Any) -> Any:
+        parent = super(SSDUReconstructionStrategy, self)
+        return parent.validation_step(input_batch, target_batch, **{**kw, "batch_context": {}})
+
+    mp.setattr(SSDUReconstructionStrategy, "validation_step", validation_step)
+
+
 MUTANTS: dict[str, Callable[[Any], None]] = {
     "reference_first": _reference_first,
     "default_ones_mask": _default_ones_mask,
@@ -92,6 +103,7 @@ MUTANTS: dict[str, Callable[[Any], None]] = {
     "unconsumed_dc_dropped": _unconsumed_dropped,
     "declared_off_applied": _declared_off_applied,
     "kspace_input_never_measured": _input_never_measured,
+    "delegating_step_drops_the_context": _delegating_step_drops_the_context,
 }
 
 

@@ -8,7 +8,6 @@ weights_only when available (PyTorch >= 2.1).
 from __future__ import annotations
 
 import fcntl
-import json
 import os
 import socket
 import uuid
@@ -120,6 +119,15 @@ def atomic_publish(filepath: str | os.PathLike[str], write: Callable[[str], None
         raise
 
 
+def publish_text(path: str | os.PathLike[str], text: str) -> None:
+    """:func:`atomic_publish` of a UTF-8 text file."""
+
+    def write(temp: str) -> None:
+        Path(temp).write_text(text, encoding="utf-8")
+
+    atomic_publish(path, write)
+
+
 @contextmanager
 def exclusive_lock(path: str | os.PathLike[str]) -> Iterator[None]:
     """Hold an exclusive ``flock`` on ``path`` (created if absent) for the block."""
@@ -129,16 +137,3 @@ def exclusive_lock(path: str | os.PathLike[str]) -> Iterator[None]:
         yield
     finally:
         os.close(fd)
-
-
-def atomic_save_json(data: Any, filepath: str | os.PathLike[str]) -> None:
-    """Save JSON data atomically through :func:`atomic_publish`.
-
-    If the process dies during ``json.dump`` the previous file is left intact.
-    """
-
-    def write(temp: str) -> None:
-        with open(temp, "w") as tf:
-            json.dump(data, tf, indent=2)
-
-    atomic_publish(filepath, write)

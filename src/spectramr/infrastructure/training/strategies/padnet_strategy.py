@@ -10,19 +10,35 @@ Implements the physics-driven loop:
 """
 
 from dataclasses import replace
+from functools import partial
 from typing import Any, ClassVar
 
 import torch
 
 from spectramr.infrastructure.distributed.owned_modules import OWNED_CALL
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
-from spectramr.models.losses.physics_informed_integration_loss import (
-    PhysicsInformedLoss,
+from spectramr.infrastructure.training.strategies.engine import (
+    DeclaredLossComputer,
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
 )
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+    ObjectiveComputer,
+)
+from spectramr.infrastructure.training.strategies.padnet_step import (
+    bloch_image,
+    magnitude_target,
+    physics_objective,
+)
+from spectramr.models.losses.registry import create_loss
 from spectramr.models.losses.static_weight import static_loss_weight
 
 
-class PaDNetTrainingStrategy(DiffusionTrainingStrategy):
+class PaDNetTrainingStrategy(InlineObjectiveMixin, DiffusionTrainingStrategy):
     """Training strategy for PaDNet: Physics-Driven Parameter Mapping Network.
 
     Trains latent diffusion models to generate MRI tissue property maps (T1, T2, T2*)
@@ -163,29 +179,27 @@ class PaDNetTrainingStrategy(DiffusionTrainingStrategy):
         super().__init__(env=env, **kwargs)
 
         # Initialize Physics Loss — SSOT: the loss-weight table
-        self.physics_loss = PhysicsInformedLoss(
+        self.physics_loss = create_loss(
+            "physics_informed",
             lambda_l2=static_loss_weight(self._weight_table, "lambda_padnet_l2"),
             lambda_dc=static_loss_weight(self._weight_table, "lambda_padnet_dc"),
             lambda_reg=static_loss_weight(self._weight_table, "lambda_padnet_reg"),
         )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute PaDNet losses.
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return ()
 
-        Args:
-            input_batch: Conditioning image (e.g. T1w) [B, C, H, W]
-            target_batch: Target image (e.g. T2w) [B, C, H, W]
-            kwargs: Must contain 'batch_data' with 'sequence_params'
-        """
+    def _step_computer(
+        self, terms: tuple[LossTerm, ...]
+    ) -> tuple[DeclaredLossComputer, dict[str, Any]]:
+        return ObjectiveComputer(self, partial(physics_objective, self.physics_loss)), {}
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """The condition image and the target's sequence parameters from the batch."""
+        input_batch = step.input_batch
         # 1. Get Sequence Parameters for the TARGET image
         # The dataset should provide these metadata fields.
-        batch = kwargs.get("batch", {})
+        batch = step.batch
 
         _missing = object()
 
@@ -220,64 +234,27 @@ class PaDNetTrainingStrategy(DiffusionTrainingStrategy):
         if isinstance(te, (float, int)):
             te = torch.full((batch_size,), float(te), device=input_batch.device)
 
+        return PreparedInputs(
+            input_batch, batch_context={"tr": tr, "te": te, "target": step.target_batch}
+        )
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """q-maps from one forward, decoded to a magnitude image by the Bloch solver."""
+        condition = prepared.model_input
+        tr, te = prepared.batch_context["tr"], prepared.batch_context["te"]
+
         # 2. One-shot q-maps: no ground-truth maps exist, so only the Bloch loss trains them.
         generator = self.inner_for_call(self.env.generator, "generator.predict_q_maps")
         if hasattr(generator, "predict_q_maps"):
-            q_maps = generator.predict_q_maps(input_batch)
+            q_maps = generator.predict_q_maps(condition)
         else:
             raise NotImplementedError("PaDNet must implement predict_q_maps for this strategy.")
 
-        # 3. Bloch Simulation
-        # q_maps: [B, 3, H, W] (T1, T2, PD)
-        t1 = q_maps[:, 0:1]
-        t2 = q_maps[:, 1:2]
-        pd = q_maps[:, 2:3]
+        return Prediction(bloch_image(self.env.generator, q_maps, condition, tr, te))
 
-        # Prepare m0
-        m0 = torch.zeros(
-            batch_size,
-            input_batch.shape[2],
-            input_batch.shape[3],
-            3,
-            device=input_batch.device,
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        return LossInputs(
+            pred=prediction.output, target=magnitude_target(prepared.batch_context["target"])
         )
-        m0[..., 2] = pd.squeeze(1)
-
-        # Update solver
-        # We need to access the solver inside the model or create a new one?
-        # Better to use the model's solver to ensure it's on right device/dtype
-        solver = self.env.generator.bloch_solver
-        solver.tr = tr
-        solver.te = te
-        solver.t1 = t1.squeeze(1)
-        solver.t2 = t2.squeeze(1)
-
-        # Simulate
-        # signal: [B, H, W, 2]
-        signal = solver(m0)
-
-        # Magnitude
-        # signal is [B, H, W, 2], need [B, 2, H, W] for SSOT
-        from spectramr.data.normalization.image_math import compute_magnitude
-
-        signal_permuted = signal.permute(0, 3, 1, 2)
-        pred_image = compute_magnitude(signal_permuted).unsqueeze(1)  # [B, 1, H, W]
-
-        # 4. Compute Loss
-        # Compare pred_image with target_batch (Target)
-        # target_batch might be complex or magnitude.
-        target = target_batch
-        if target.shape[1] % 2 == 0 and not target.is_complex():  # Complex
-            B, C, H, W = target.shape
-            t_reshaped = target.permute(0, 2, 3, 1).contiguous().view(B, H, W, C // 2, 2)
-            t_complex = torch.view_as_complex(t_reshaped).permute(0, 3, 1, 2)
-            target = torch.sqrt(torch.sum(t_complex.abs() ** 2, dim=1, keepdim=True)).unsqueeze(1)
-
-        # Physics Loss (L2 + Reg)
-        loss_dict = self.physics_loss(pred_image, target)
-
-        return {
-            "g_total_loss": loss_dict["total"],
-            "g_loss_mse": loss_dict["l2_image"],
-            "g_loss_reg": loss_dict["regularization"],
-        }

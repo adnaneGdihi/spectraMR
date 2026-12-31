@@ -127,6 +127,9 @@ METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
     "nrmse_l2": False,
     "pdm": False,
     "peak_velocity_error": False,
+    # Of the simulated heart behind class maps, core/metrics/heart_function_scores.py.
+    "ejection_fraction_error": False,
+    "fractional_area_change_error": False,
     "pearson": True,
     "phase_mse": False,
     "power_spectrum_consistency": False,

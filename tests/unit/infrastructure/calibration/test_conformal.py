@@ -24,7 +24,6 @@ import torch
 
 from spectramr.infrastructure.calibration.conformal import (
     ConformalCalibrator,
-    IConformalCalibrator,
 )
 from spectramr.infrastructure.calibration.scores import (
     absolute_residual,
@@ -209,13 +208,6 @@ def test_small_n_returns_infinite_band_not_false_guarantee() -> None:
 # ---------------------------------------------------------------------------
 # Protocol
 # ---------------------------------------------------------------------------
-
-
-def test_calibrator_satisfies_protocol_after_fit() -> None:
-    """``ConformalCalibrator`` is a runtime instance of the protocol."""
-    cal = ConformalCalibrator(alpha=0.1)
-    cal.fit([(torch.zeros(4), torch.zeros(4))])
-    assert isinstance(cal, IConformalCalibrator)
 
 
 # ---------------------------------------------------------------------------

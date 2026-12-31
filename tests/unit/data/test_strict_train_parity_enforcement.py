@@ -97,15 +97,16 @@ def test_infer_pipeline_calls_the_shared_enforcement() -> None:
     """
     import inspect
 
-    from spectramr.pipelines import infer as infer_mod
+    from spectramr.pipelines import infer_model
 
-    src = inspect.getsource(infer_mod.run_inference_pipeline)
+    src = inspect.getsource(infer_model.load_checked)
+    assert "load_checked(" in inspect.getsource(infer_model.load_model)
     code = "\n".join(line for line in src.splitlines() if not line.lstrip().startswith("#"))
     assert "enforce_train_infer_parity(" in code, (
-        "run_inference_pipeline no longer calls the shared parity checker"
+        "load_checked no longer calls the shared parity checker"
     )
     assert "diff_signatures(" not in code, (
-        "run_inference_pipeline re-inlined the parity comparison; it must "
+        "load_model re-inlined the parity comparison; it must "
         "delegate to enforce_train_infer_parity so there is one implementation"
     )
 

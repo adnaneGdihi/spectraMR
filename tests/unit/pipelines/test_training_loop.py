@@ -1552,18 +1552,9 @@ class TestOnEpochDefaultMatchesRealisedBehaviour:
 
         assert ValidationScheduleConfigSchema().on_epoch is False
 
-    #: Arms written after the trigger went live that opt in on purpose; they never ran
-    #: under the dead gate, so the default flip cannot have changed their behaviour.
-    _OPTED_IN_AFTER_THE_FLIP = frozenset({
-        # 79b76c48c (2026-10-29): epochs 40, interval_epochs 1, early-stopping patience 8.
-        "pc4d_synth_supervised_r6.yaml",
-    })
-
     def test_no_arm_asks_for_epoch_mode_in_either_spelling(self):
         """Measured 2026-08-05: 0 arms declare it true under the current name,
-        and all 1395 legacy `eval_on_epoch` declarations are `false`. Re-measured
-        2026-10-30: one arm declares it, written after the trigger went live
-        (``_OPTED_IN_AFTER_THE_FLIP``). If this goes red, the default flip is no
+        and all 1395 legacy `eval_on_epoch` declarations are `false`. If this goes red, the default flip is no
         longer behaviour-preserving and the corpus impact must be re-measured."""
         import pathlib
 
@@ -1586,8 +1577,7 @@ class TestOnEpochDefaultMatchesRealisedBehaviour:
             sched = val.get("schedule")
             if isinstance(sched, dict) and sched.get("on_epoch") is True:
                 asked.append(p.name)
-        unexpected = set(asked) - self._OPTED_IN_AFTER_THE_FLIP
-        assert not unexpected, f"arms now request epoch mode: {sorted(unexpected)[:10]}"
+        assert not asked, f"arms now request epoch mode: {sorted(asked)[:10]}"
 
 
 # ── the cascade drain (issue #697) ───────────────────────────────────────────
@@ -3196,67 +3186,27 @@ class TestProducerDeclaredColumns:
         from spectramr.infrastructure.training.strategies.reconstruction import (
             ReconstructionStepMixin,
         )
+        from spectramr.infrastructure.training.strategies.engine import StepEngine
+        from spectramr.infrastructure.training.strategies.engine.step import compute_step_losses
         from tests.unit.infrastructure.training.strategies._diffusion_source import class_source
 
         assert BaseTrainingStrategy.forwards_loss_components is False
         for cls in (HSSCStrategy, DIFFSirenStrategy, DiffusionTrainingStrategy):
             assert cls.forwards_loss_components is True, cls.__name__
-            source = class_source() if cls is DiffusionTrainingStrategy else inspect.getsource(cls)
-            assert "update(loss_output.components)" in source, cls.__name__
+        assert "update(loss_output.components)" in class_source()
+        # The step engine forwards the computer's components for the other two.
+        for cls in (HSSCStrategy, DIFFSirenStrategy):
+            assert cls._compute_losses_impl is compute_step_losses, cls.__name__
+        assert "losses.update(output.components)" in inspect.getsource(StepEngine.run)
         # Noise2Noise has no step of its own: it forwards through the inherited reconstruction step.
         assert NoiseToNoiseStrategy.forwards_loss_components is True
         step = ReconstructionStepMixin._compute_losses_impl
         assert NoiseToNoiseStrategy._compute_losses_impl is step
         step_src = inspect.getsource(step)
-        assert "components = loss_output.components" in step_src
-        assert "self._loss_dict_reuse.update(components)" in step_src
+        assert "return result.losses" in step_src
 
     def test_production_path_calls_the_resolver(self):
         assert "resolve_producer_declared_columns" in _calls_in_training_loop()
-
-
-class TestClassifyDiscardedKeys:
-    def test_executor_aliases_are_named_as_known(self):
-        from spectramr.pipelines.training.loop.csv_rows import classify_discarded_keys
-
-        known, unexplained = classify_discarded_keys({"generator_loss"})
-        assert known == ["generator_loss"]
-        assert unexplained == []
-
-    def test_unknown_key_is_unexplained(self):
-        from spectramr.pipelines.training.loop.csv_rows import classify_discarded_keys
-
-        known, unexplained = classify_discarded_keys({"pre_dc_kspace_l1"})
-        assert known == []
-        assert unexplained == ["pre_dc_kspace_l1"]
-
-    def test_classification_never_drops_a_key(self):
-        """Classifying is not suppressing.
-
-        A future 'optimisation' that returned only the unexplained half would
-        stop reporting real discards for the alias names -- the exact silent
-        direction #1682 is about. Every input key must appear in the output.
-        """
-        from spectramr.pipelines.training.loop.csv_rows import classify_discarded_keys
-
-        keys = {"generator_loss", "discriminator_loss", "pre_dc_kspace_l1", "lr_opt_g"}
-        known, unexplained = classify_discarded_keys(keys)
-        assert set(known) | set(unexplained) == keys
-        assert not set(known) & set(unexplained)
-
-    def test_alias_set_holds_only_exact_duplicates(self):
-        """Guard the exclusion set against growth.
-
-        Every member is an EXACT alias of a strategy-stamped total that IS in
-        the header. Adding a key here without such a twin would convert a real
-        discard into a silently-blessed one -- an allowlist by accretion.
-        """
-        from spectramr.pipelines.training.loop.csv_rows import _EXECUTOR_ALIAS_KEYS
-
-        assert frozenset({"generator_loss", "discriminator_loss"}) == _EXECUTOR_ALIAS_KEYS
-
-    def test_production_path_calls_the_classifier(self):
-        assert "classify_discarded_keys" in _calls_in_training_loop()
 
 
 class TestCallSitePinSeesTheShapesItClaimsTo:
@@ -3954,7 +3904,7 @@ def _run_deferring_finite_check(
     monkeypatch.setattr(
         StepExecutor,
         "_guard_loss",
-        lambda self, loss, *, name, global_step: ensure_backward_ready(
+        lambda self, loss, *, name, global_step, **_: ensure_backward_ready(
             loss, name=name, global_step=global_step
         ),
     )
@@ -4937,7 +4887,7 @@ class TestCsvSinkClosesOnEveryLoopExit:
             monkeypatch.setattr(
                 StepExecutor,
                 "_guard_loss",
-                lambda self, loss, *, name, global_step: ensure_backward_ready(
+                lambda self, loss, *, name, global_step, **_: ensure_backward_ready(
                     loss, name=name, global_step=global_step
                 ),
             )

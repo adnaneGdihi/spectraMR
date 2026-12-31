@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -10,7 +11,7 @@ from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.mixins.utils import reduce_on_device
 
 
-def _resolve_legacy_batch(batch: Any, kwargs: dict) -> Any:
+def _resolve_legacy_batch(batch: Any, kwargs: Mapping[str, Any]) -> Any:
     """F6 (2026-05-17 round 5) — resolve the ``batch`` dict from kwargs.
 
     Legacy strategies (mri_slam, diffeomorphic_recon, coord_kspace_gen,
@@ -129,19 +130,18 @@ def _compute_losses(
     # that looks like training is happening — exactly the
     # CLAUDE.md #9 silent fallback class. Now we accept any of the
     # synonyms but raise if NONE are present.
+    # Renamed, not copied: a second key logs the total twice (#1687).
+    for synonym in ("g_loss_total", "loss_total", "total"):
+        aliased = losses.pop(synonym, None)
+        if aliased is not None:
+            losses.setdefault("g_total_loss", aliased)
     if "g_total_loss" not in losses:
-        for synonym in ("g_loss_total", "loss_total", "total"):
-            aliased = losses.get(synonym)
-            if aliased is not None:
-                losses["g_total_loss"] = aliased
-                break
-        else:
-            raise ValueError(
-                f"_compute_losses_impl returned no recognized total-loss key. "
-                f"Expected one of {{'g_total_loss', 'g_loss_total', "
-                f"'loss_total', 'total'}}; got {sorted(losses.keys())}. "
-                "Strategies must include a scalar total loss for backprop."
-            )
+        raise ValueError(
+            f"_compute_losses_impl returned no recognized total-loss key. "
+            f"Expected one of {{'g_total_loss', 'g_loss_total', "
+            f"'loss_total', 'total'}}; got {sorted(losses.keys())}. "
+            "Strategies must include a scalar total loss for backprop."
+        )
 
     self._ensure_declared_losses_present(losses, iteration=resolve_loop_iteration(self))
     return losses, metrics_tensor

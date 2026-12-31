@@ -80,19 +80,13 @@ RECON_FAMILY_MODES: frozenset[str] = frozenset(
 #: catch. Each was confirmed to CALL ``_apply_builder_image_losses``, not merely
 #: inherit the definition, so none is the ``reconstruction`` false positive above.
 #:
-#: Two live arms were classified ``computer`` as a result, and the damage was NOT
-#: the 0.0 the incidents above produced -- ``computer`` answers with whatever
-#: ``lambda_<n>`` defaults to, which is a different number per term:
-#:
-#: * ``lcah_recon_multifield`` declares ``l1`` at 1.0; ``lambda_l1`` defaults to
-#:   **10.0**, so its only objective term was weighted 10x what the arm asked for.
-#: * ``dlbae_brain_5field`` declares ``multifield_data_consistency`` at 1.0, and
-#:   that lambda also defaults to 1.0 -- so it was unaffected **by coincidence**,
-#:   not by design. Do not read one clean arm as evidence the set was adequate.
+#: A folding arm classified ``computer`` gets the schema default of ``lambda_<n>`` instead of the
+#: weight it lists, a different number per term.
 FOLDING_STRATEGIES: frozenset[str] = frozenset(
     {
         "acq_hypernetwork",
         "adaptive_sfc_hssc",
+        "beltrami_motion_correction",
         "bloch_equivariant_translation",
         "bloch_field",
         "bloch_schrodinger_bridge",
@@ -103,12 +97,14 @@ FOLDING_STRATEGIES: frozenset[str] = frozenset(
         "cortical_conformal_recon",
         "cross_contrast_kspace_diffusion",
         "cross_field_translation",
+        "cross_scanner_mrf_harmonisation",
         "cycle_bloch",
         "cycle_bloch_digital_twin",
         "dispersion_bloch_ae",
         "distillation",
         "edm",
         "field_cocycle",
+        "field_cold_diffusion",
         "field_conditioned_inr",
         "field_fno",
         "field_guided_diffusion",
@@ -116,6 +112,7 @@ FOLDING_STRATEGIES: frozenset[str] = frozenset(
         "flow_matching",
         "i2sb",
         "koopman_field",
+        "meta_learning",
         "monotone_field",
         "motion_meta",
         "mrs_quantification",
@@ -130,6 +127,7 @@ FOLDING_STRATEGIES: frozenset[str] = frozenset(
         "teichmuller_cold_diffusion",
         "ulf_redegrad_tta",
         "vf_consistency_distillation",
+        "solver_items",
     }
 )
 

@@ -18,9 +18,11 @@ from spectramr.infrastructure.training.sampler_sweep import (
 )
 from spectramr.infrastructure.training.schedulers.diffusion_scheduler import DiffusionScheduler
 from spectramr.infrastructure.training.strategies.diffusion import DiffusionTrainingStrategy
+from spectramr.infrastructure.training.strategies.eps_matching import (
+    make_alphas_cumprod,
+)
 from spectramr.infrastructure.training.strategies.field_guided_diffusion_strategy import (
     FieldGuidedDiffusionStrategy,
-    make_alphas_cumprod,
 )
 from tests.utils.config_block_stub import block_stub
 
@@ -120,6 +122,7 @@ def test_pixel_epsilon_sampler_resamples_per_point() -> None:
         DiffusionTrainingStrategy._resolve_validation_sampling_steps, stub
     )
     stub._maybe_condition_on_input = lambda x, **_: x
+    stub.generator_model = torch.nn.Identity()  # draws no noise law of its own
     target = torch.linspace(0, 1, 64).reshape(1, 1, 8, 8)
     acp = stub.scheduler.alphas_cumprod
     calls: list[int] = []
@@ -185,3 +188,8 @@ def test_diffusion_facts_follow_the_validation_branches() -> None:
     # pixel-epsilon: nfe == horizon would switch to the ancestral step, so the bound is T - 1
     assert _facts("ddpm", _Gen(), pixel=True).max_nfe == 49
     assert _facts("latent_diffusion", _Gen(sample=ddim)).max_nfe == 50
+    # x0-trained pixel arms and latent models without sample() run the strategy's own chain
+    x0_arm = _facts("score", _Gen(generate=lambda x: x, needs_pixel_chain=True))
+    assert (x0_arm.step_consumer, x0_arm.max_nfe) == ("pixel_epsilon_ddim", 49)
+    no_sampler = _facts("x_diffusion_latent", _Gen())
+    assert (no_sampler.step_consumer, no_sampler.max_nfe) == ("latent_epsilon_ddim", 49)

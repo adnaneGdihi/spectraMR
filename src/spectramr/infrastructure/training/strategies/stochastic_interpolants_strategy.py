@@ -22,34 +22,47 @@ flow ODE (or SDE if ``stochastic=True``) for inference.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import HeldOutLevelKind
 from spectramr.core.cascade_levels import resolve_cascade_levels
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.input_noise_gain_seam import gain_declared
 
 from .diffusion import DiffusionTrainingStrategy
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin
+from .stochastic_interpolants_step import declare_interpolant, endpoint_pair, velocity_term
+from .target_role_fold import target_role_computer
 from .validation_chunking import forward_in_chunks
 from .validation_rng import fixed_validation_draws
 
+#: sigma'(t)^2 ~ 1/(4t) near both ends, so its mean over U(0, 1) diverges. Training times stay this
+#: far inside, a chosen truncation that bounds the variance of the target.
+_TIME_EPS = 1e-3
 
-class StochasticInterpolantsStrategy(DiffusionTrainingStrategy):
+
+class StochasticInterpolantsStrategy(InlineObjectiveMixin, DiffusionTrainingStrategy):
     """Albergo–Vanden-Eijnden stochastic-interpolant velocity matching."""
 
     capabilities = replace(DiffusionTrainingStrategy.capabilities, paradigm="stochastic_interpolants")
 
-    #: Loss ownership (issue #1918). mse_loss(pred, true_velocity) regresses the interpolant VELOCITY; declared
+    #: Loss ownership (issue #1918). MSE(pred, true_velocity) regresses the interpolant VELOCITY; declared
     #: ``losses.image_losses`` are folded onto the endpoint estimate I_t + (1 - t) * pred against x1.
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "velocity_matching": "image_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"velocity_matching"})
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = True
     empty_loss_stack_is_design: ClassVar[bool] = True
+    _step_computer = target_role_computer
 
     @classmethod
     def held_out_level_blocker(cls, config: Any, kind: HeldOutLevelKind) -> str | None:
@@ -65,6 +78,12 @@ class StochasticInterpolantsStrategy(DiffusionTrainingStrategy):
             f"{cls.__name__} integrates from the loader's measurement, masked at "
             f"R={float(under.base_acceleration):g}, so it can score only that rung{rungs}"
         )
+
+    @staticmethod
+    def _draw_time(x1: torch.Tensor) -> torch.Tensor:
+        """One training time per sample, broadcastable to ``x1``, inside ``[eps, 1 - eps]``."""
+        t = torch.rand(x1.shape[0], device=x1.device).clamp(_TIME_EPS, 1.0 - _TIME_EPS)
+        return t.view(-1, *([1] * (x1.dim() - 1)))
 
     @staticmethod
     def _sigma(t: torch.Tensor) -> torch.Tensor:
@@ -179,77 +198,60 @@ class StochasticInterpolantsStrategy(DiffusionTrainingStrategy):
 
         return self.sample(chunked, x0, **extra)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (velocity_term(self, "loss_si_velocity"),)
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
         # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
         # F8b inheritance: read generator from self.env.generator
         # (the StrategyContext dataclass has no ``generator`` field).
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
         gen = getattr(self.env, "generator", None)
         if gen is None:
             raise RuntimeError("StochasticInterpolantsStrategy: env.generator is None; there is nothing to train.")
         # x1 is the prepared target the step is handed, never the loader's raw
         # ``batch["target"]`` (a ``pre_loss_target`` chain converts it, e.g. k-space to image).
-        x1 = self._prepared_target(target_batch)
-        x0 = self._interpolant_source(batch, input_batch, x1)
+        x1 = self._prepared_target(step.target_batch)
+        x0 = self._interpolant_source(batch, step.input_batch, x1)
 
-        b = x1.shape[0]
-        t = torch.rand(b, device=x1.device).view(b, *([1] * (x1.dim() - 1)))
+        t = self._draw_time(x1)
         z = torch.randn_like(x1)
         sigma_t = self._sigma(t)
         sigma_dot = self._sigma_dot(t)
 
-        I_t = (1 - t) * x0 + t * x1 + sigma_t * z
+        i_t = (1 - t) * x0 + t * x1 + sigma_t * z
         true_velocity = (x1 - x0) + sigma_dot * z
 
-        # The model is fed the stochastic interpolant, formed here and never
-        # leaving this method -- so ``first_steps/input_prepared``, captured
-        # before the forward pass, is not it. Declare the real one; the wrapper
-        # emits it under ``diffusion_step`` (non-negotiable 14).
-        self._declare_model_input(
-            {"model_input": I_t, "source_x0": x0, "target": x1},
-            # Explicit and empty: none of these is k-space by NAME. The
-            # canonical keys are unioned in from the config SSOT when the arm
-            # declares k-space data, which is safe here because the interpolant
-            # is a linear combination of tensors in the arm's own domain.
-            in_kspace_keys=set(),
-            extra={
-                "model_input_key": "model_input",
-                "note": (
-                    "Stochastic interpolants feed "
-                    "I_t = (1 - t) * x0 + t * x1 + sigma(t) * z, formed inside "
-                    "this step -- the sigma(t) * z term is what distinguishes it "
-                    "from the deterministic flow-matching path. "
-                    "'first_steps/input_prepared' is PRE-interpolation."
-                ),
+        declare_interpolant(self, i_t, x0, x1)
+        return PreparedInputs(
+            i_t,
+            batch_context={
+                "gen": gen,
+                "t": t,
+                "sigma_t": sigma_t,
+                "sigma_dot": sigma_dot,
+                "z": z,
+                "true_velocity": true_velocity,
+                "target": x1,
             },
         )
 
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
         # Detect time-conditioning via signature introspection (NN#3 /
         # pitfall #9): a ``try: gen(I_t, t) except TypeError: gen(I_t)``
         # fallback would silently swallow a genuine TypeError raised *inside*
         # gen.forward (shape/dtype/kwarg bug) and retry with the wrong
         # signature, masking the real failure. ``_generator_accepts_time``
         # dispatches the correct call unconditionally.
+        gen, t = prepared.batch_context["gen"], prepared.batch_context["t"]
         if self._generator_accepts_time(gen):
-            pred = gen(I_t, t.flatten())
-        else:
-            pred = gen(I_t)
+            return Prediction(gen(prepared.model_input, t.flatten()))
+        return Prediction(gen(prepared.model_input))
 
-        loss = F.mse_loss(pred, true_velocity)
-        components = {"loss_si_velocity": loss.detach()}
-        # I_t + (1-t)*v_true = x1 + (sigma + (1-t)*sigma_dot)*z, so that noise term is subtracted
-        # to leave an endpoint estimate whose error is (1-t)*(pred - true_velocity).
-        x1_hat = I_t + (1 - t) * pred - (sigma_t + (1 - t) * sigma_dot) * z
-        aux = self._apply_builder_image_losses(x1_hat, x1, components)
-        if aux is not None:
-            loss = loss + aux
-        return {"loss_total": loss, **components}
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        return endpoint_pair(prepared, prediction)
 
     @torch.no_grad()
     def sample(

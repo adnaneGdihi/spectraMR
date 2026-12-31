@@ -44,6 +44,7 @@ _STASH = (
     "_rung_acquired",
     "_rung_measured_maps",
     "_rung_gain_proposals",
+    "_rung_guide_proposals",
     "_rung_input_fingerprint",
     "_ensemble_members",
     "_residual_rung",

@@ -296,11 +296,11 @@ class StatisticalTests:
         stat_fn = np.mean if statistic == "mean_diff" else np.median
         observed = float(stat_fn(diff))
 
-        # Bootstrap
-        boot_stats = np.empty(n_bootstrap)
-        for i in range(n_bootstrap):
-            idx = rng.integers(0, n, size=n)
-            boot_stats[i] = stat_fn(diff[idx])
+        # Drawn in blocks of rows: the same index stream as one resample at a time.
+        rows = max(1, 2**18 // max(n, 1))
+        sizes = [min(rows, n_bootstrap - i) for i in range(0, n_bootstrap, rows)]
+        blocks = [stat_fn(diff[rng.integers(0, n, size=(m, n))], axis=1) for m in sizes]
+        boot_stats = np.concatenate(blocks)
 
         alpha = 1.0 - confidence
         ci_lower, ci_upper = spectramr_io.percentile_numpy(

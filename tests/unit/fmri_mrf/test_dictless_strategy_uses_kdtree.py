@@ -25,10 +25,12 @@ from torch import nn
 from spectramr.domain.services.mrf_dictless_matching import (
     MRFDictlessMatcher,
 )
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.mrf_acquisition_strategies import (
     ConformalMRFDictlessReconStrategy,
 )
 from spectramr.models.generators.mrf_models import ConformalFPEmbedding
+from tests.utils.weight_table_stub import weight_table
 
 
 def _alloc_strategy(generator: nn.Module) -> ConformalMRFDictlessReconStrategy:
@@ -38,6 +40,7 @@ def _alloc_strategy(generator: nn.Module) -> ConformalMRFDictlessReconStrategy:
     inst.device = torch.device("cpu")
     inst.env = SimpleNamespace(
         models={"generator": generator},
+        generator=generator,
         device=torch.device("cpu"),
         config=inst.config,
     )
@@ -45,6 +48,8 @@ def _alloc_strategy(generator: nn.Module) -> ConformalMRFDictlessReconStrategy:
         lambda s: s.env.models["generator"]
     )
     inst.lambda_c = 0.0
+    inst.loop_state = LoopState()
+    inst._loss_weight_table = weight_table({"cosine_agreement": 1.0})
     inst._matcher = None
     return inst
 

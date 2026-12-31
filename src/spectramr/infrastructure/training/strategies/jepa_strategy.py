@@ -11,9 +11,8 @@ Images with a Joint Embedding Predictive Architecture*.
 Each step samples one context block and several target blocks
 (:func:`multi_block_mask`), encodes the masked image with the online encoder
 and the full image with the target encoder, pools both encoder feature maps
-over their blocks (``jepa_targets``), and regresses every target-block
-embedding from the context embedding and the block geometry (smooth-L1
-against the stop-grad target). The target encoder is then EMA-updated.
+over their blocks (``jepa_targets``), and regresses every stop-grad target-block embedding
+from the context embedding and the block geometry. The target encoder is then EMA-updated.
 
 Validation reports the same objective on a fixed mask (``val_loss``) and a
 linear probe of the frozen target encoder's pooled embedding against the
@@ -22,12 +21,12 @@ batch's ``contrast_idx`` (``core/metrics/representation_probe.py``).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.metrics.representation_probe import (
@@ -38,13 +37,15 @@ from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_model
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
-from spectramr.infrastructure.training.strategies.jepa_masks import (
-    multi_block_mask,
-)
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.infrastructure.training.strategies.jepa_masks import multi_block_mask
 from spectramr.models.capabilities import StrategyCapabilities
 
 from .base import BaseTrainingStrategy
 from .disentangled_diagnostics import expand_row_names
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term
 from .jepa_targets import (
     GEOMETRY_DIM,
     block_geometry,
@@ -52,23 +53,22 @@ from .jepa_targets import (
     flatten_volume_rows,
     pool_over_mask,
 )
+from .listed_loss_build import listed_loss
 from .ssl_views import ema_update
 
 #: Validation draws its blocks from this seed so ``val_loss`` is comparable across passes.
 _VALIDATION_MASK_SEED = 0
 
 
-
-
-class JEPAStrategy(BaseTrainingStrategy):
+class JEPAStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """I-JEPA SSL strategy with multi-block masking + predictor head + EMA."""
 
     inference_requires: ClassVar[str | None] = (
         "It trains a predictive embedding; there is no reconstruction to write."
     )
 
-    # Computes its own objective and reads no `losses:` block, so an empty builder stack
-    # is the design (LossBuilder.validate) and any declared image loss is a decoy.
+    required_losses: ClassVar[Mapping[str, str]] = {"embedding_prediction": "latent_losses"}
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"embedding_prediction"})
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
     capabilities = StrategyCapabilities(
@@ -136,6 +136,13 @@ class JEPAStrategy(BaseTrainingStrategy):
         self, gen: nn.Module, image: torch.Tensor, seed: int | None = None
     ) -> torch.Tensor:
         """Smooth-L1 between predicted and target embeddings of every target block."""
+        pred, targets = self._block_embeddings(gen, image, seed)
+        return listed_loss(self, "embedding_prediction")(pred, targets.detach())
+
+    def _block_embeddings(
+        self, gen: nn.Module, image: torch.Tensor, seed: int | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Predicted and target embeddings of every target block."""
         H, W = image.shape[-2:]
         ctx_mask, tgt_masks = multi_block_mask(
             H,
@@ -167,15 +174,11 @@ class JEPAStrategy(BaseTrainingStrategy):
             ]
         )
         targets = torch.stack([pool_over_mask(tgt_feats, m) for m in tgt_masks])
-        pred = self.call_owned("_predictor", queries)
-        return F.smooth_l1_loss(pred, targets.detach())
+        return self.call_owned("_predictor", queries), targets
 
-    def _compute_losses_impl(
-        self, batch: Any, *args: Any, **kwargs: Any
-    ) -> dict[str, torch.Tensor]:
-        # Resolve ``input_batch=`` too; every failure raises (a detached zero fails in backward).
-        if batch is None:
-            batch = kwargs.get("input_batch")
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        # ``train_step`` passes the raw batch; a direct call may pass only the batch.
+        batch = step.batch if step.batch is not None else step.input_batch
         if isinstance(batch, torch.Tensor):
             batch = {"input": batch}
 
@@ -192,7 +195,7 @@ class JEPAStrategy(BaseTrainingStrategy):
             )
 
         # train_step hands the pre_model-adapted tensor; a direct batch call gets the same chain.
-        prepared = kwargs.get("input_batch")
+        prepared = step.input_batch
         if not isinstance(prepared, torch.Tensor):
             image = read_batch_field(batch, "input")
             if image is None:
@@ -203,9 +206,20 @@ class JEPAStrategy(BaseTrainingStrategy):
                     "set ``data.return_keys`` to include 'input'."
                 )
             prepared = apply_pre_model(self.adapter_chains, image)
-        loss = self._embedding_loss(gen, prepared)
+        return PreparedInputs(prepared)
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        pred, targets = self._block_embeddings(self.env.generator, prepared.model_input)
+        return Prediction(pred, intermediates=[targets])
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (Term("loss_jepa", self._block_loss, "embedding_prediction"),)
+
+    def _block_loss(self, ctx: StepContext) -> torch.Tensor:
+        (targets,) = ctx.prediction.intermediates or []
+        loss = listed_loss(self, "embedding_prediction")(ctx.graded.pred, targets.detach())
         self._ema_update()
-        return {"loss_total": loss, "loss_jepa": loss.detach()}
+        return loss
 
     def reset_validation_metrics(self) -> None:
         """Open a validation pass: also start the linear-probe accumulator."""

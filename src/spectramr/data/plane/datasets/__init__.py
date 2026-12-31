@@ -3,6 +3,8 @@
 keyed by class name.
 """
 
+from spectramr.data.plane.datasets._scanner_twin_drawn import ScannerTwinDrawnDataset
+from spectramr.data.plane.datasets._scanner_twin_item import TwinScanner
 from spectramr.data.plane.datasets.bart import BartKspaceDataset
 from spectramr.data.plane.datasets.bids_paired import BidsPairedDataset
 from spectramr.data.plane.datasets.burgers import BurgersDataset
@@ -21,9 +23,14 @@ from spectramr.data.plane.datasets.oracle_bssfp import OracleBssfpDataset
 from spectramr.data.plane.datasets.png_paired import PngPairedDataset
 from spectramr.data.plane.datasets.preprocessed import PreprocessedMRIDataset
 from spectramr.data.plane.datasets.quantitative import QuantitativeMapDataset
+from spectramr.data.plane.datasets.scanner_twin import (
+    ScannerTwinFixedDataset,
+    ScannerTwinTrainDataset,
+)
 from spectramr.data.plane.datasets.sfc_keys import SFCConformalFMRIKeysWrapper
 from spectramr.data.plane.datasets.slice_npy import SliceDataset
 from spectramr.data.plane.datasets.slice_volume import SliceVolumeDataset
+from spectramr.data.plane.datasets.solver_items import SolverItemsDataset
 from spectramr.data.plane.datasets.universal import UniversalMRIDataset
 from spectramr.data.plane.datasets.unpaired import UnpairedDomainDataset
 from spectramr.data.plane.datasets.vendor_tagged import VendorTaggedDataset
@@ -48,8 +55,13 @@ __all__ = [
     "PreprocessedMRIDataset",
     "QuantitativeMapDataset",
     "SFCConformalFMRIKeysWrapper",
+    "ScannerTwinDrawnDataset",
+    "ScannerTwinFixedDataset",
+    "ScannerTwinTrainDataset",
     "SliceDataset",
     "SliceVolumeDataset",
+    "SolverItemsDataset",
+    "TwinScanner",
     "UniversalMRIDataset",
     "UnpairedDomainDataset",
     "VendorTaggedDataset",

@@ -10,6 +10,7 @@ Trajectories for Accelerated MRI" (MRM 2021).
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -24,8 +25,12 @@ from spectramr.infrastructure.physics.nufft_omega_grad import (
     nufft_forward_omega,
 )
 from spectramr.infrastructure.training.optimizers import supports_schedule_free_modes
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 
+from .engine import LossTerm
+from .engine.terms import ValueTerm
 from .reconstruction import ReconstructionTrainingStrategy
 
 logger = logging.getLogger(__name__)
@@ -166,10 +171,18 @@ class PILOTStrategy(ReconstructionTrainingStrategy):
         return (2 * torch.pi * (self._trajectory if traj is None else traj)).flip(-1).T
 
     def _dcf(self) -> torch.Tensor:
-        """Ramp density compensation of the current trajectory, shape ``(1, 1, N)``."""
+        """k-space area of each sample in units of the Cartesian cell, shape ``(1, 1, N)``.
+
+        A shot's radius grows linearly in time, so a disk of radius 1/2 is sampled with density
+        ``N / (pi * r)`` and each sample stands for ``pi * r * H * W / N`` Cartesian cells. The
+        radius floor is the share of the centre cell each shot's ``r = 0`` sample owns; a larger
+        one over-weights the centre and blurs the input.
+        """
         assert self._trajectory is not None
-        radius = self._trajectory.detach().norm(dim=-1).clamp_min(1.0 / (2 * self._n_shots))
-        return radius.reshape(1, 1, -1)
+        h, w = self._im_size
+        floor = 1.0 / (16 * self._samples_per_shot)
+        radius = self._trajectory.detach().norm(dim=-1).clamp_min(floor)
+        return (torch.pi * h * w / radius.numel() * radius).reshape(1, 1, -1)
 
     def _needs_kspace_adjoint(self, batch_context: dict[str, Any]) -> bool:
         """Never: the arm's ``pre_model`` chain is the adjoint, and the trajectory samples its image.
@@ -226,47 +239,29 @@ class PILOTStrategy(ReconstructionTrainingStrategy):
 
         gmax = constraints.gradient_max_mT_per_m / 1000.0
         smax = constraints.slew_rate_max_T_per_m_per_s
-        g_overshoot = torch.relu(grad.abs() / gmax - 1.0)
-        s_overshoot = torch.relu(slew.abs() / smax - 1.0)
-        feas = g_overshoot.pow(2).sum() + s_overshoot.pow(2).sum()
-
         # rfft on the real slew waveform along the samples axis; a spectral op, exempt from fft2c (physics.md).
-        if slew.shape[1] >= 8:
-            slew_fft = torch.fft.rfft(slew / smax, dim=1)
-            cutoff = slew_fft.shape[1] // 3
-            feas = feas + 0.1 * slew_fft[:, cutoff:].abs().pow(2).mean()
+        slew_fft = torch.fft.rfft(slew / smax, dim=1) if slew.shape[1] >= 8 else None
+        feas = shared_loss("trajectory_feasibility_overshoot")(
+            grad, slew, grad_max=gmax, slew_max=smax, slew_spectrum=slew_fft
+        )
         return feas * self._codesign.feasibility_lambda
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
-        # See TODO/audit/smoke_audit_20260516.md §F6.
-        #
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
         # The UNet input is the image sampled on the learned trajectory, so the data
         # term reaches the trajectory through the NUFFT (nufft_omega_grad) as well as
         # the feasibility penalty. Both read one call_owned output, one DDP forward.
         traj = self.call_owned("_trajectory") if self._codesign.enabled else self._trajectory
-        base_losses = super()._compute_losses_impl(
-            input_batch=self._sampled_input(input_batch, traj),
-            target_batch=target_batch,
-            epoch=epoch,
-            **kwargs,
+        step, terms = super()._plan_step(
+            replace(step, input_batch=self._sampled_input(step.input_batch, traj))
         )
         if not self._codesign.enabled:
-            return base_losses
-
-        feas = self._feasibility_penalty(traj)
-        base_losses["loss_gradient_feasibility"] = feas
-        for total_key in ("loss_total", "g_total_loss"):
-            if total_key in base_losses:
-                base_losses[total_key] = base_losses[total_key] + feas
-                break
-        return base_losses
+            return step, terms
+        feasibility = ValueTerm(
+            "loss_gradient_feasibility", lambda _: self._feasibility_penalty(traj)
+        )
+        return step, (*terms, feasibility)
 
     def undersampled_input(
         self, input_batch: torch.Tensor, batch_context: dict[str, Any]

@@ -12,7 +12,7 @@ from .renames import reject_renamed_keys
 class PACBayesCertificateConfig(BaseModel):
     """R5 — Cross-Site PAC-Bayes Generalisation Certificate."""
 
-    model_config = {"extra": "ignore", "frozen": True}
+    model_config = {"extra": "forbid", "frozen": True}
 
     enabled: bool = Field(default=False)
     delta: float = Field(default=0.05, gt=0.0, lt=1.0)

@@ -16,15 +16,16 @@ trip -- producer and consumer, no transport (issue #795). 323 arms declare it.
 The remaining fields removed in that sweep (include_metrics, buffer_size,
 flush_interval, compute_psnr/ssim/mae/mse/fid/lpips/hfen, metric_interval,
 domain, transform, enabled, enable_tracking) genuinely have no reader and stay
-out: declaring an unread knob is pitfall #15. ``extra='ignore'`` keeps the ~417
-arms that still set ``enabled`` loadable; that corpus cleanup is tracked
-separately.
+out: declaring an unread knob is pitfall #15. ``DEAD_KEYS`` keeps the arms
+that still set them loadable.
 """
 
 from pydantic import BaseModel, Field
 
+from spectramr.config.schemas.strictness import DeadKeySchema
 
-class LossLoggingConfigSchema(BaseModel):
+
+class LossLoggingConfigSchema(DeadKeySchema):
     """Loss CSV logging — frequency and output directory."""
 
     model_config = {
@@ -32,6 +33,15 @@ class LossLoggingConfigSchema(BaseModel):
         "extra": "ignore",
         "frozen": True,
     }
+    DEAD_KEYS = frozenset(
+        {
+            "buffer_size",
+            "enable_tracking",
+            "enabled",
+            "include_metrics",
+            "log_interval",
+        }
+    )
 
     frequency: int = Field(
         default=1,

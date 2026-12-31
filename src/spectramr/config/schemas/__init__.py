@@ -20,10 +20,8 @@ schema in this package:
 | ``logging:``          | ``logging.py``                   | ``LoggingConfigSchema``     |
 | ``loss_logging:``     | ``loss_logging.py``              | ``LossLoggingConfigSchema`` |
 | ``metrics:``          | ``metrics.py``                   | ``MetricsConfigSchema``     |
-| ``objectives:``       | ``objectives.py``                | ``ObjectivesConfigSchema``  |
 | ``collation:``        | ``collation.py``                 | ``CollationConfigSchema``   |
 | (campaign)            | ``campaign.py``                  | ``CampaignConfigSchema``    |
-| (manifest)            | ``manifest_schema.py``           | ``ManifestSchema``          |
 
 Cross-cutting modules:
 
@@ -41,9 +39,9 @@ disables the protected ``model_`` namespace. They differ only in how unknown key
 are handled:
 
 - **StrictSchema**   (``extra='forbid'``) — the default; an unknown key is a
-  load-time ``ValidationError`` (no silent-swallow; pitfall #9/#16). 149 classes.
-- **CompatSchema**   (``extra='ignore'``) — v6.0<->v6.1 forward-compat blocks
-  that must accept additive sub-fields from newer YAML. 66 classes.
+  load-time ``ValidationError`` (no silent-swallow; pitfall #9/#16).
+- **DeadKeySchema**  (``extra='ignore'``) — blocks whose old YAMLs still set keys
+  that nothing reads: the class lists them, any other unknown key is refused.
 - **StrategySchema** (``extra='allow'``) — strategy/adapter/audit blocks that
   forward strategy-specific knobs read downstream via ``getattr``. 14 classes,
   each enumerated in the test allowlist.
@@ -71,16 +69,11 @@ if TYPE_CHECKING:
     from .base import (
         EXPERIMENT_STATUSES,
         LAUNCH_REFUSED_STATUSES,
-        DiffusionObjectiveConfig,
         EncoderDecoderDefinitionSchema,
         ExperimentMetadataSchema,
         ExperimentStatus,
-        GANObjectiveConfig,
-        LatentObjectiveConfig,
         ModuleDefinitionSchema,
         ParallelismConfigSchema,
-        R1RegularizationConfig,
-        ReconstructionObjectiveConfig,
         SSLConfigSchema,
         TrainingTaskConfigSchema,
     )
@@ -142,7 +135,6 @@ if TYPE_CHECKING:
     )
     from .metrics import MetricsConfigSchema, ProfilingConfigSchema
     from .model import ModelComponentSchema, ModelConfigSchema
-    from .objectives import ObjectiveConfigSchema
     from .optimization import OptimizationConfigSchema
     from .physics import (
         CoilSensitivityConfig,
@@ -153,7 +145,7 @@ if TYPE_CHECKING:
         PhysicsConfigSchema,
         RegularizationConfig,
     )
-    from .strictness import CompatSchema, StrategySchema, StrictSchema
+    from .strictness import DeadKeySchema, StrategySchema, StrictSchema
     from .trellis import (
         TrellisConfigSchema,
         TrellisDecoderConfigSchema,
@@ -179,7 +171,7 @@ def __dir__() -> list[str]:
 __all__ = [
     # ==================== Strictness bases (policy SSOT) ====================
     "StrictSchema",
-    "CompatSchema",
+    "DeadKeySchema",
     "StrategySchema",
     # ==================== Enumerations (17 types) ====================
     "TrainingMode",
@@ -214,13 +206,6 @@ __all__ = [
     "LAUNCH_REFUSED_STATUSES",
     "EncoderDecoderDefinitionSchema",
     "ModuleDefinitionSchema",
-    "R1RegularizationConfig",
-    # ==================== Objective Configurations ====================
-    "ObjectiveConfigSchema",
-    "GANObjectiveConfig",
-    "ReconstructionObjectiveConfig",
-    "DiffusionObjectiveConfig",
-    "LatentObjectiveConfig",
     # ==================== Data Configuration ====================
     "DataConfigSchema",
     "DatasetSourceSchema",

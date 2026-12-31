@@ -65,6 +65,7 @@ class NotApplicableReason(StrEnum):
     VELOCITY_DIRECTIONS_BELOW_SPATIAL_RANK = "velocity_directions_below_spatial_rank"
     DEGENERATE_VELOCITY_FIELD = "velocity_field_has_no_gradient"
     NO_ANATOMY_UNDER_COIL_MAPS = "no_anatomy_under_the_coil_maps"
+    NO_GROUND_TRUTH_IN_BATCH = "no_ground_truth_in_batch"
 
 
 class NotApplicableSample(float):

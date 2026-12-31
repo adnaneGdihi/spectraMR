@@ -141,10 +141,12 @@ class DataProcessingConfigSchema(BaseModel):
     # --- image-domain normalisation ---
     # Add a member only together with its dispatch branch in both
     # build_train_transforms and build_val_transforms; otherwise it is inert (pitfall #9).
-    normalization_type: Literal["none", "standard", "minmax", "percentile", "robust_percentile"] = (
+    normalization_type: Literal[
+        "none", "as_stored", "standard", "minmax", "percentile", "robust_percentile"
+    ] = (
         Field(
             default="none",
-            description="Image normalization strategy: 'standard' (Z-score), 'minmax' (Rescale), 'percentile' (Robust Scale), 'robust_percentile' (Alias for percentile)",
+            description="Image normalization strategy: 'standard' (Z-score), 'minmax' (Rescale), 'percentile' (Robust Scale), 'robust_percentile' (Alias for percentile). 'none' on a paired NIfTI arm still applies its legacy percentile rule; 'as_stored' applies nothing (label maps as targets)",
         )
     )
     normalization_kwargs: dict[str, Any] = Field(

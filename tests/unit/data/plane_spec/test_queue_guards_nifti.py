@@ -10,7 +10,8 @@ import pytest
 
 import spectramr.data.plane as plane
 from spectramr.data.plane.datasets.universal import UniversalMRIDataset
-from spectramr.data.plane_spec.queue_guards import _header_layout, filter_patch_compatible_subjects
+from spectramr.data.plane_spec.header_layouts import header_layouts
+from spectramr.data.plane_spec.queue_guards import filter_patch_compatible_subjects
 from tests.utils.nibabel_oracle import nib
 
 _RAS = np.eye(4)
@@ -62,8 +63,9 @@ def test_the_header_extent_is_the_served_extent(tmp_path, chwd, affine, slice_in
     record = {"primary_path": _write(tmp_path / "v.nii.gz", chwd, affine)}
     if slice_index is not None:
         record["slice_index"] = slice_index
-    served = _dataset([record])[0]["input"].data
-    extents, _ = _header_layout(record)
+    ds = _dataset([record])
+    served = ds[0]["input"].data
+    ((extents, _),) = header_layouts(ds)  # ty: ignore[not-iterable]
     assert extents == [tuple(served.shape[-3:])]
 
 

@@ -27,6 +27,8 @@ from spectramr.core.metrics.metric_directions import resolve_direction
 
 from ..legend import arm_palette, collect_handles, reserve_legend_space, shared_legend, sparse_ticks
 from ..metadata import RunMetadata, stamp_figure, write_sidecar
+from ..metric_names import LEADING
+from ..palette import INK, REFERENCE
 from ..plotters._stats import bootstrap_ci, holm_bonferroni, paired_bootstrap_pvalue
 from ..style import (
     column_width,
@@ -41,8 +43,6 @@ from ..views import snapshot
 from ._grid import MAX_PANELS, PANEL_COLUMNS
 from ._grid import chunks as _chunks
 from .arms import Arms
-
-DEFAULT_METRICS: tuple[str, ...] = ("psnr", "ssim", "nmse", "hfen", "lpips")
 
 
 def _label(metric: str) -> str:
@@ -106,7 +106,7 @@ def _per_case_panel(
                     )
                 continue
             jitter = np.random.default_rng(a_i).uniform(-width / 4, width / 4, vals.size)
-            ax.scatter(x + jitter, vals, s=3, color=colours[lab], alpha=0.25, linewidths=0)
+            ax.scatter(x + jitter, vals, s=5, color=colours[lab], alpha=0.4, linewidths=0)
             lo, hi = bootstrap_ci(vals) if vals.size > 1 else (np.nan, np.nan)
             mean = float(vals.mean())
             ax.errorbar(
@@ -116,7 +116,7 @@ def _per_case_panel(
                 fmt="o",
                 ms=3.5,
                 color=colours[lab],
-                mec="black",
+                mec=INK,
                 mew=0.3,
                 capsize=2,
                 label=lab if g_i == 0 else None,
@@ -139,7 +139,7 @@ def _per_case_panel(
                     ref["value"].mean(),
                     g_i - 0.45,
                     g_i + 0.45,
-                    colors="#777777",
+                    colors=REFERENCE,
                     linestyles=":",
                     linewidth=0.9,
                 )
@@ -151,9 +151,9 @@ def _snapshot_panel(ax, rows, labels, colours, identity) -> None:
     for a_i, lab in enumerate(labels):
         vals = rows.loc[rows["method"] == lab, "value"]
         if not vals.empty:
-            ax.plot(a_i, float(vals.iloc[0]), "o", ms=5, color=colours[lab], mec="black", mew=0.3)
+            ax.plot(a_i, float(vals.iloc[0]), "o", ms=5, color=colours[lab], mec=INK, mew=0.3)
     if identity is not None and not identity.empty:
-        ax.axhline(float(identity["value"].mean()), color="#777777", ls=":", lw=0.9)
+        ax.axhline(float(identity["value"].mean()), color=REFERENCE, ls=":", lw=0.9)
     ax.set_xticks(range(len(labels)))
     ax.set_xticklabels(labels, rotation=35, ha="right")
 
@@ -196,7 +196,7 @@ def make(
     # drawn from the validation pass the report reads
     headline = pd.concat([headline, logged[logged["headline"]]], ignore_index=True)
     present = set(source["base_metric"]) | set(headline["base_metric"])
-    wanted = [m for m in (metrics or DEFAULT_METRICS) if m in present]
+    wanted = [m for m in (metrics or LEADING) if m in present]
     if not wanted:
         return None
     notes = []
@@ -284,10 +284,10 @@ def _figure(
     if by_case:
         handles, names = collect_handles(axes[0])
         if source[source["base_metric"].str.startswith("zf_")].shape[0]:
-            handles.append(Line2D([], [], color="#777777", ls=":", lw=0.9))
+            handles.append(Line2D([], [], color=REFERENCE, ls=":", lw=0.9))
             names.append("zero-filled")
-        shared_legend(fig, handles, names, anchor_y=-0.04)
+        shared_legend(fig, handles, names)
     if notes:
-        fig.suptitle("; ".join(notes), fontsize="x-small")
-    fig.tight_layout(rect=(0, reserve_legend_space(fig), 1, 0.95 if notes else 1))
+        fig.suptitle("; ".join(notes), fontsize="small")
+    fig.tight_layout(rect=(0, reserve_legend_space(fig), 1, 1))
     return fig

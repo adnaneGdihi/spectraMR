@@ -14,6 +14,7 @@ from spectramr.infrastructure.training.utils.coil_scoring_basis import (
     to_raw_basis,
 )
 from spectramr.infrastructure.training.utils.metric_windows import per_sample_squared_error
+from spectramr.models.losses.elementary import shared_loss
 from spectramr.models.losses.kspace_physics_losses import interleaved_modulus
 from spectramr.models.losses.pre_dc_partition import PRE_DC_COLUMNS, pre_dc_weights
 from spectramr.models.losses.weights import is_loss_configured
@@ -254,7 +255,7 @@ def _pre_dc_fidelity_terms(
     for name, w in (("pre_dc_kspace", w_null), ("pre_dc_acquired", w_rung)):
         if w is not None:
             w = w.expand_as(residual)
-            terms[name] = (w * residual).sum() / w.sum().clamp_min(1.0)
+            terms[name] = shared_loss("weighted_residual_mean")(residual, w)
     if rung_on and w_rung is None:
         inactive[PRE_DC_COLUMNS["pre_dc_acquired"]] = zero
         if not getattr(self, "_pre_dc_acquired_inactive_warned", False):

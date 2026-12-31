@@ -60,3 +60,11 @@ def test_the_update_still_fires_on_the_two_thousand_step_cadence():
     block = _kan_block()
     assert "current_step % kan_update_every == 0" in block
     assert "update_kan_grids()" in block
+
+
+def test_a_refit_is_written_to_the_zero_master_weights():
+    """ZeRO restores the pre-refit coefficients at the next step unless the refit reaches it."""
+    block = _kan_block()
+    refit = block.index("update_kan_grids()")
+    assert "write_to_zero_master(" in block[refit:]
+    assert "spline_weight" in block[refit:]

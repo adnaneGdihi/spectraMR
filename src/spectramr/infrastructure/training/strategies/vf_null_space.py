@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.infrastructure.physics.null_space_erasure import NullSpaceMarkerEraser
 
 
@@ -34,11 +35,9 @@ class NullSpaceErasureHook:
         ``val_null_space_preservation_l2``: relative change erasure makes to the part of
         ``target`` that is orthogonal to the marker, which should be ~0.
         """
-        m = marker_prior[:1, :1].reshape(1, -1)
+        template = marker_prior[:1, :1]
+        m = template.reshape(1, -1)
         m_norm = m.norm()
-        flat = erased.reshape(-1, m.shape[1])
-        # <m, y> / |m|^2 is the leftover marker amplitude; times |m| gives its L2 norm.
-        leftover = (m.conj() * flat).sum(dim=1).abs() / (m_norm**2 + 1e-12)
         b, c, h, w = target.shape
         t = target.reshape(b * c, 1, h, w)
         coeff = (m.conj() * t.reshape(-1, m.shape[1])).sum(dim=1, keepdim=True) / (
@@ -46,8 +45,9 @@ class NullSpaceErasureHook:
         )
         ortho = (t.reshape(-1, m.shape[1]) - coeff * m).reshape(b * c, 1, h, w)
         kept = self._eraser(marker_prior)(ortho)
-        preserve = (kept - ortho).flatten(1).norm(dim=1) / (ortho.flatten(1).norm(dim=1) + 1e-12)
+        leftover = shared_metric("marker_template_leftover_l2", erased.device)(erased, template)
+        preserve = shared_metric("relative_change_l2", kept.device)(kept, ortho)
         return {
-            "val_marker_residual_l2": float(leftover.mean() * m_norm),
-            "val_null_space_preservation_l2": float(preserve.mean()),
+            "val_marker_residual_l2": float(leftover),
+            "val_null_space_preservation_l2": float(preserve),
         }

@@ -163,6 +163,14 @@ def _extension_version() -> Any:
     )
 
 
+def _extension_build() -> Any:
+    try:
+        build = native_extension.extension_build()
+    except Exception as exc:
+        return _failure(exc)
+    return build or _state(ABSENT, "no spectramr-io distribution metadata")
+
+
 def stamp_plane_digest(block: dict[str, Any], data_split: Any) -> None:
     """Point ``plane_spec_digest`` at ``data_split.plane`` (the one owner of the digest) once built."""
     plane = data_split.get("plane") if isinstance(data_split, dict) else None
@@ -183,7 +191,11 @@ def stamp_degradation(block: dict[str, Any]) -> None:
 
 def io_backend_provenance(device: str | None = None) -> dict[str, Any]:
     """The block, built once per run (the plane digest follows with the data build)."""
-    block: dict[str, Any] = {"extension_version": _extension_version(), **_probes()}
+    block: dict[str, Any] = {
+        "extension_version": _extension_version(),
+        "extension_build": _extension_build(),
+        **_probes(),
+    }
     block["compiled_features"] = _compiled_features()
     block["accelerator"] = accelerator_provenance(device)
     block["gpu_topology"] = _gpu_topology(device)

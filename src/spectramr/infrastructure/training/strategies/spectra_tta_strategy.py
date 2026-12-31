@@ -20,7 +20,7 @@ This is a host prototype of the paradigm.
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import torch
 
@@ -33,8 +33,13 @@ from spectramr.infrastructure.optimization.tto.weight_objectives import (
     require_step_budget,
     resolve_objective,
 )
-from spectramr.infrastructure.training.step_io import accepts_step_io
+from spectramr.infrastructure.training.step_io import TrainingStepInput, accepts_step_io
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import LossTerm, Prediction, PreparedInputs
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.infrastructure.training.strategies.mixins.kspace import KspaceMixin
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
@@ -45,6 +50,7 @@ from spectramr.infrastructure.training.trainable_selection import (
 )
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.kspace_consistency_tta_loss import KspaceConsistencyTTALoss
+from spectramr.models.losses.registry import create_loss
 
 # Parameter-name fragments whose modules carry the *adaptable* parameters under
 # the freeze-the-backbone discipline: normalization layers (instance/group/batch
@@ -66,7 +72,7 @@ def _is_adaptable_param(name: str) -> bool:
     return any(hint in lname for hint in _ADAPTABLE_NAME_HINTS)
 
 
-class SpectraTestTimeAdaptationStrategy(BaseTrainingStrategy, KspaceMixin):
+class SpectraTestTimeAdaptationStrategy(InlineObjectiveMixin, BaseTrainingStrategy, KspaceMixin):
     """Freeze-backbone, adapt-norm test-time adaptation with a self-supervised
     k-space-consistency objective.
 
@@ -95,8 +101,7 @@ class SpectraTestTimeAdaptationStrategy(BaseTrainingStrategy, KspaceMixin):
         """The loss derives the measured k-space from the image target itself."""
         return True
 
-    # Computes its own objective and reads no `losses:` block, so an empty builder stack
-    # is the design (LossBuilder.validate) and any declared image loss is a decoy.
+    # Computes its own objective: of `losses:` it reads the objective's own entry only.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
     # train_step wraps super().train_step, so the declared chains and the width guard still run.
@@ -121,7 +126,6 @@ class SpectraTestTimeAdaptationStrategy(BaseTrainingStrategy, KspaceMixin):
         super().__init__(env=env, **kwargs)
         self.lambda_consistency = float(lambda_consistency)
         self.freeze_backbone = bool(freeze_backbone)
-        self.consistency_loss = KspaceConsistencyTTALoss(weight=self.lambda_consistency)
         cfg = getattr(self.env, "config", None) if self.env is not None else None
         tta_cfg = cfg.training.spectra_tta if cfg is not None else None
         if cfg is not None and tta_cfg is None:
@@ -132,7 +136,10 @@ class SpectraTestTimeAdaptationStrategy(BaseTrainingStrategy, KspaceMixin):
         if tta_cfg is not None:
             self.lambda_consistency = float(tta_cfg.lambda_consistency)
             self.freeze_backbone = bool(tta_cfg.freeze_backbone)
-            self.consistency_loss = KspaceConsistencyTTALoss(weight=self.lambda_consistency)
+        self.consistency_loss = cast(
+            KspaceConsistencyTTALoss,
+            create_loss("kspace_consistency_tta", weight=self.lambda_consistency),
+        )
         if tta_cfg is None:
             tta_cfg = SpectraTTAConfig(
                 lambda_consistency=self.lambda_consistency, freeze_backbone=self.freeze_backbone
@@ -142,6 +149,13 @@ class SpectraTestTimeAdaptationStrategy(BaseTrainingStrategy, KspaceMixin):
         self._check_objective_prerequisites(cfg)
         if self.freeze_backbone or not self.objective.updates_weights:
             self.apply_backbone_freeze()
+
+    @classmethod
+    def config_required_losses(cls, settings: Any) -> dict[str, str]:
+        """The loss of the objective this arm adapts on."""
+        block = getattr(settings.training, "spectra_tta", None)
+        name = None if block is None else resolve_objective(block.objective).required_loss
+        return {} if name is None else {name: "kspace_losses"}
 
     def _check_objective_prerequisites(self, cfg: Any) -> None:
         """Refuse at construction what the objective cannot run on (rule 3: no silent default)."""
@@ -182,7 +196,11 @@ class SpectraTestTimeAdaptationStrategy(BaseTrainingStrategy, KspaceMixin):
     def adapter_parameters(self) -> list[torch.nn.Parameter]:
         """The trainable (norm/adapter) parameters — what the optimizer should see."""
         gen = getattr(self.env, "generator", None) if self.env is not None else None
-        if gen is None or not hasattr(gen, "named_parameters") or not self.objective.updates_weights:
+        if (
+            gen is None
+            or not hasattr(gen, "named_parameters")
+            or not self.objective.updates_weights
+        ):
             return []
         return [p for n, p in gen.named_parameters() if _is_adaptable_param(n)]
 
@@ -206,26 +224,19 @@ class SpectraTestTimeAdaptationStrategy(BaseTrainingStrategy, KspaceMixin):
     # ------------------------------------------------------------------
     # Self-supervised adaptation objective
     # ------------------------------------------------------------------
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
         """One self-supervised TTA step.
 
-        ``input_batch`` is the (undersampled) reconstruction input; the measured
+        The input batch is the (undersampled) reconstruction input; the measured
         k-space used as the consistency target and the sampling ``mask`` come from
         the kwargs or the batch (``measured_kspace`` / ``mask``); both are required.
-        Returns the required ``g_total_loss`` scalar.
         """
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
         # ``kspace`` is an image-domain alias in the subject builder; only measured_kspace is k-space.
-        measured_kspace = kwargs.get("kspace")
+        measured_kspace = step.extras.get("kspace")
         if measured_kspace is None:
             measured_kspace = read_batch_field(batch, "measured_kspace")
-        mask = kwargs.get("mask")
+        mask = step.extras.get("mask")
         if mask is None:
             mask = read_batch_field(batch, "mask")
         if measured_kspace is None or mask is None:
@@ -234,11 +245,24 @@ class SpectraTestTimeAdaptationStrategy(BaseTrainingStrategy, KspaceMixin):
                 "sampling mask (batch['mask']); without them the consistency target would be "
                 "fft2c(target) over all of k-space, which is supervised, not self-supervised."
             )
+        context = {"measured_kspace": measured_kspace, "mask": mask}
+        return PreparedInputs(step.input_batch, batch_context=context)
 
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """The objective runs its own forward, so its value is what the step predicts."""
+        context = prepared.batch_context
         dc = self.objective.loss(
-            self.env.generator, input_batch, measured_kspace, mask, self._split_generator
+            self.env.generator,
+            prepared.model_input,
+            context["measured_kspace"],
+            context["mask"],
+            self._split_generator,
         )
-        return {self.objective.loss_key: dc, "g_total_loss": dc}
+        return Prediction(dc)
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        objective = self.objective
+        return (Term(objective.loss_key, lambda ctx: ctx.graded.pred, objective.required_loss),)
 
     @accepts_step_io
     @torch.no_grad()

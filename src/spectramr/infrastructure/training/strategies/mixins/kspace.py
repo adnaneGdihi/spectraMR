@@ -206,6 +206,13 @@ class KspaceMixin:
                     f"to an image-domain model input here (got {tuple(input_batch.shape)}); serve "
                     "2-D slices or declare model.model_domain: kspace."
                 )
+            generator = getattr(getattr(self, "env", None), "generator", None)
+            if getattr(unwrap_model(generator), "takes_kspace", False) is True:
+                raise ValueError(
+                    f"{_get_config_value(self.config, 'model.model_type', 'the model')}: the solver "
+                    "takes k-space, and model.model_domain is 'image' (the default), so it would be "
+                    "handed per-coil images. Declare model.model_domain: kspace."
+                )
             refuse_second_inverse(self.config, f"input dtype {input_batch.dtype}")
             image = ifft2c(input_batch)
             self._input_converted_to_image = True

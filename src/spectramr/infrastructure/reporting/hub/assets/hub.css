@@ -44,7 +44,7 @@ select,input[type=search]{font:13px var(--sans);color:var(--ink);background:var(
 .x-ln:focus-visible rect{fill:var(--accent-soft)}
 .x-picked.x-tested line{stroke:var(--accent)}
 .x-strip-key{max-width:78ch;margin:14px 0 28px;font-size:13px;color:var(--ink-2)}
-.x-summary{max-width:72ch;margin:0 0 18px;font:400 17px/1.55 var(--serif);color:var(--ink)}
+.x-summary{max-width:92ch;margin:0 0 12px;color:var(--ink)}
 .x-empty{color:var(--ink-2)}
 
 /* Campaign and run pages. */
@@ -83,3 +83,44 @@ main .js-plotly-plot{width:100%}
   .x-strip-svg{overflow-x:auto}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+
+/* Wider than a prose page: tables and charts use the room, text keeps its own measure. */
+.head,.frame,footer{max-width:1640px}
+main{min-width:0}
+main section[hidden],.toc li[hidden]{display:none}
+.x-two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,460px),1fr));gap:12px 28px}
+.x-two>div{min-width:0}
+
+/* Headline numbers. */
+.x-tiles{display:flex;flex-wrap:wrap;gap:14px 44px;margin:0 0 24px}
+.x-tiles dt{font-size:12.5px;color:var(--muted)}
+.x-tiles dd{margin:0;font:600 26px/1.25 var(--sans);font-variant-numeric:proportional-nums;color:var(--ink)}
+.x-tiles dd.ok{color:var(--good)} .x-tiles dd.bad{color:var(--bad)}
+.x-tiles dd.sub{font:400 12.5px/1.4 var(--sans);color:var(--ink-2)}
+.x-verdict{max-width:78ch;margin:0 0 8px;font:600 18px/1.5 var(--sans);color:var(--ink)}
+
+/* Better, worse and unclear always carry a mark as well as a colour. */
+.x-better,.tbl td.x-better{color:var(--good)}
+.x-worse,.tbl td.x-worse{color:var(--bad)}
+.x-unclear,.tbl td.x-unclear{color:var(--muted)}
+.x-tally{display:flex;gap:14px;font-size:12.5px;white-space:nowrap}
+.x-strip-row:has(.x-tally){grid-template-columns:minmax(200px,300px) 250px minmax(0,1fr)}
+.x-card th button{font:inherit;color:inherit;background:none;border:0;border-bottom:2px solid transparent;padding:0;cursor:pointer}
+.x-card th button:hover,.x-card th button[aria-pressed=true]{color:var(--ink);border-bottom-color:var(--accent)}
+
+/* The name stays in view while a wide table scrolls under it. */
+#x-lb-table .tbl th:nth-child(2),#x-lb-table .tbl td:nth-child(2),#x-rn-table .tbl th:nth-child(2),#x-rn-table .tbl td:nth-child(2),
+.x-card th:first-child,.x-card td:first-child,.x-design th:first-child,.x-design td:first-child{position:sticky;left:0;z-index:1;background:var(--surface)}
+.tbl thead th:first-child,#x-lb-table .tbl thead th:nth-child(2),#x-rn-table .tbl thead th:nth-child(2){background:var(--surface-alt)}
+.x-design td{white-space:normal;overflow-wrap:anywhere;max-width:none;vertical-align:top;overflow:visible}
+.x-clip{width:max-content;max-width:30ch;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}
+.x-design td:first-child{white-space:nowrap}
+.tbl td.x-same{color:var(--rule-strong)}
+.x-foot{margin:0;padding:8px 12px}
+#x-absent ul{margin:4px 0 0;padding-left:18px;color:var(--ink-2)}
+#x-absent li{margin:4px 0}
+.x-links+.meta code{overflow-wrap:anywhere}
+@media (max-width:860px){.x-strip-row:has(.x-tally){grid-template-columns:minmax(0,1fr)}.x-tally{padding-bottom:6px}}
+#x-rs-note,#x-rr-note{max-width:110ch;margin:10px 0 0}
+/* Collapsed borders do not travel with a sticky cell. */
+#x-lb-table .tbl td:nth-child(2),#x-rn-table .tbl td:nth-child(2),.x-card td:first-child,.x-design td:first-child{box-shadow:inset 0 -1px var(--rule)}

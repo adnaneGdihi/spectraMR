@@ -172,7 +172,3 @@ class SwinMambaKAN(nn.Module):
         x = self.final(x)  # [B, L, 2]
         x = x.view(B, H, W, 2).permute(0, 3, 1, 2)
         return x
-
-
-def create_swin_mamba_kan() -> SwinMambaKAN:
-    return SwinMambaKAN()

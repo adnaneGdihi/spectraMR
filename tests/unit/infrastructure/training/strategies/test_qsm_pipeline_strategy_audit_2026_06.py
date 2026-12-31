@@ -26,6 +26,7 @@ from spectramr.infrastructure.training.strategies import qsm_pipeline_strategy
 from spectramr.infrastructure.training.strategies.qsm_pipeline_strategy import (
     QSMPipelineStrategy,
 )
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 
 
 def _bare_strategy() -> QSMPipelineStrategy:
@@ -62,7 +63,7 @@ class TestPipelineFailurePropagates:
         monkeypatch.setattr(
             ReconstructionTrainingStrategy,
             "_compute_losses_impl",
-            lambda self, **kw: _fake_super_impl(**kw),
+            shared_step_stub(lambda self, **kw: _fake_super_impl(**kw)),
         )
         raised = False
         try:
@@ -82,7 +83,7 @@ class TestPipelineFailurePropagates:
         )
 
     def test_no_blanket_except_in_compute_losses(self):
-        src = inspect.getsource(QSMPipelineStrategy._compute_losses_impl)
+        src = inspect.getsource(QSMPipelineStrategy._plan_step)
         assert "except Exception" not in src, (
             "the blanket except (and its unused `e` binding) must be removed"
         )
@@ -126,7 +127,7 @@ def test_missing_qsm_inputs_raise_instead_of_skipping(monkeypatch) -> None:
     monkeypatch.setattr(
         ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        lambda self, **kw: {"loss_total": torch.zeros(())},
+        shared_step_stub(lambda self, **kw: {"loss_total": torch.zeros(())}),
     )
     s = object.__new__(QSMPipelineStrategy)
     img = torch.zeros(1, 1, 4, 4)

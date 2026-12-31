@@ -18,6 +18,7 @@ from spectramr.data.index.paired_partition import (
     is_config_owned,
     paired_population,
     partition_paired_records,
+    refuse_ignored_targets,
 )
 from spectramr.data.splits.split_leakage_partition import partition_leakage_report
 
@@ -418,3 +419,11 @@ def test_the_hint_test_side_is_declared_by_manifest_split_and_the_flag() -> None
         enable_test_split=True,
     )
     assert declares_hint_test(typed)
+
+
+@pytest.mark.parametrize("dataset_type", ["dicom", "nifti"])
+def test_targets_of_single_volume_records_are_refused(dataset_type) -> None:
+    alone, paired = {"primary_path": "a"}, {"primary_path": "a", "target_path": "b"}
+    refuse_ignored_targets(dataset_type, [alone], [{**alone, "target_path": None}])
+    with pytest.raises(ValueError, match=f"1 records .*{dataset_type!r} does not serve"):
+        refuse_ignored_targets(dataset_type, [alone], [paired])

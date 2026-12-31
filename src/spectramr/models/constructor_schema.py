@@ -146,16 +146,16 @@ def params_model_schema(type_: str, params: type) -> ConstructorSchema:
 
 
 def model_constructor_schema(model_type: str) -> ConstructorSchema:
-    """The schema of the class the factory builds for ``model_type``: its explicit binding, else the registered class.
+    """The schema of the class registered as ``model_type``.
 
     Raises:
         ValueError: When ``model_type`` is not registered.
     """
-    from spectramr.models.factories.model_factory import get_model_factory
+    from spectramr.models.init_registry import populate_model_registry
     from spectramr.models.registry import get_model_class
 
-    built = get_model_factory().model_creator.bound_generator_class(model_type)
-    return class_constructor_schema(built or get_model_class(model_type), model_type)
+    populate_model_registry()
+    return class_constructor_schema(get_model_class(model_type), model_type)
 
 
 class Declaration(enum.StrEnum):
@@ -173,7 +173,7 @@ class Declaration(enum.StrEnum):
 
 
 def read_schema(schema: ConstructorSchema, name: str | None) -> Declaration:
-    """The schema's reading of ``name``; ``None`` is a key the ParameterMapper dropped."""
+    """The schema's reading of ``name``; ``None`` is a key ``map_generator_params`` dropped."""
     if name is None:
         return Declaration.UNDECLARED
     if schema.declares(name):
@@ -184,21 +184,16 @@ def read_schema(schema: ConstructorSchema, name: str | None) -> Declaration:
     return Declaration.SWALLOWED if swallows else Declaration.UNDECLARED
 
 
-def _parameter_mapper() -> object:
-    from spectramr.models.factories.model_factory import get_model_factory
-
-    return get_model_factory().model_creator.parameter_mapper
-
-
 def mapped_param_name(model_type: str, key: str) -> str | None:
-    """The constructor parameter ``key`` becomes under ``model_type``'s ParameterMapper, or
-    ``None`` when the mapper drops it."""
+    """The constructor parameter ``key`` reaches, or ``None`` when ``map_generator_params`` drops it."""
+    from spectramr.models.construction.generator_params import map_generator_params
+
     sentinel = object()
-    mapped = _parameter_mapper().map_generator_params(model_type, **{key: sentinel})
+    mapped = map_generator_params(model_type, {key: sentinel})
     return next((name for name, value in mapped.items() if value is sentinel), None)
 
 
 def declaration(model_type: str, key: str) -> Declaration:
     """How ``model_type``'s constructor reads the declared key ``key``: the one reading of
-    "declared", after the ParameterMapper has renamed it."""
+    "declared", after ``map_generator_params``."""
     return read_schema(model_constructor_schema(model_type), mapped_param_name(model_type, key))

@@ -8,11 +8,24 @@ from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.physics.fft_ops import fftnc
 from spectramr.infrastructure.training.backward_guard import ensure_backward_ready
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+    ObjectiveComputer,
+)
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.computers.base import LossOutput
+from spectramr.models.losses.elementary import shared_loss
 
 
-class TttAdaptationStrategy(BaseTrainingStrategy):
+class TttAdaptationStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Test-Time Training (TTT) strategy for online model adaptation.
 
     Adapts model weights during inference on patient-specific data to minimize
@@ -192,7 +205,6 @@ class TttAdaptationStrategy(BaseTrainingStrategy):
         if input_batch is None or target_batch is None:
             input_batch, target_batch = self._unpack_batch(batch)
 
-
         def ttt_closure() -> torch.Tensor:
             """Run the N-1 inner adaptation steps, then return the final loss."""
             for step in range(self.num_adaptation_steps - 1):
@@ -204,20 +216,11 @@ class TttAdaptationStrategy(BaseTrainingStrategy):
                 )
                 loss = losses["g_total_loss"]
 
-                # Inner loop steps manually; the Trainer only owns the final one.
-                # Which means these N-1 backwards bypass ``StepExecutor`` and so
-                # bypass its pre-backward guards -- the graph check is called
-                # here explicitly rather than duplicated (#1952, NN17).
+                # These N-1 backwards bypass ``StepExecutor``, so its graph check is
+                # called here (#1952).
                 ensure_backward_ready(loss, name="ttt_adaptation_inner", global_step=step)
                 loss.backward()
                 self.env.opt_g.step()
-
-                # NOTE: no per-inner-step metric store here. The old code did
-                # ``self._last_step_metrics = {k: v.item() ...}`` on EVERY inner
-                # adaptation step — ``num_adaptation_steps - 1`` GPU-synchronising
-                # ``.item()`` rounds per training step — only to be overwritten
-                # by the final-step store below (review 2026-07-01,
-                # performance.md). The inner metrics were never read.
 
             # Final step: Compute loss and return for Trainer to handle backward/step
             self.env.opt_g.zero_grad(set_to_none=True)
@@ -257,15 +260,8 @@ class TttAdaptationStrategy(BaseTrainingStrategy):
             }
         ]
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute the data-consistency adaptation loss on the batch's mask and k-space."""
-        batch = kwargs.get("batch")
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = step.batch
         mask = read_batch_field(batch, "mask")
         measured = read_batch_field(batch, "measured_kspace")
         missing = [n for n, v in (("mask", mask), ("measured_kspace", measured)) if v is None]
@@ -274,12 +270,31 @@ class TttAdaptationStrategy(BaseTrainingStrategy):
                 f"test_time_adaptation grades data consistency and needs {' and '.join(missing)} "
                 "on the batch, and this batch carries none."
             )
-        reconstructed = self.env.generator(input_batch)
-        mask = mask.to(reconstructed.device)
-        measured = measured.to(reconstructed.device)
-        k_diff = (fftnc(reconstructed, dims=(-2, -1)) - measured) * mask
-        dc_loss = torch.norm(k_diff) ** 2
-        return {
-            "g_total_loss": self.consistency_weight * dc_loss,
-            "dc_loss": dc_loss,
-        }
+        return PreparedInputs(step.input_batch, batch_context={"mask": mask, "measured": measured})
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        """Data consistency: the prediction's k-space against the measured k-space."""
+        reconstructed = prediction.output
+        mask = prepared.batch_context["mask"].to(reconstructed.device)
+        measured = prepared.batch_context["measured"].to(reconstructed.device)
+        predicted = fftnc(reconstructed, dims=(-2, -1))
+        return LossInputs(pred=predicted, target=measured, kwargs={"mask": mask})
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return ()
+
+    def _step_computer(self, terms: tuple[LossTerm, ...]) -> tuple[Any, dict[str, Any]]:
+        return ObjectiveComputer(self, self._consistency_loss), {}
+
+    def _consistency_loss(
+        self, pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, **_: Any
+    ) -> LossOutput:
+        # Squared, so a soft mask weighs the residual as ``|r * mask|^2`` does.
+        weight = mask.to(pred.real.dtype).square()
+        dc_loss = shared_loss("masked_kspace_l2")(pred, target, weight)
+        # The objective is the summed energy: the registered mean times its total weight.
+        entries = 2.0 * weight.expand_as(pred).sum()
+        total = self.consistency_weight * entries * dc_loss
+        return LossOutput(total=total, components={"dc_loss": dc_loss})

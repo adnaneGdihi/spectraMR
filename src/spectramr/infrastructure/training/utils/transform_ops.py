@@ -140,16 +140,3 @@ class ComplexTensorHandler:
             return torch.complex(real, imag)
         # Assume already complex or single channel
         return tensor
-
-
-def create_complex_handler() -> ComplexTensorHandler:
-    """Factory function for creating complex tensor handler.
-
-    NOTE: This now serves as a compatibility layer that uses
-    the unified complex operations from spectramr.infrastructure.physics.fft_ops.
-
-    Returns:
-        ComplexTensorHandler instance
-
-    """
-    return ComplexTensorHandler()

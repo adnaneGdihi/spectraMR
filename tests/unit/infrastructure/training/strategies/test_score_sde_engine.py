@@ -7,7 +7,6 @@ and the dispatch hooks call, so the test drives the production seams without bui
 from __future__ import annotations
 
 import inspect
-
 import types
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -24,8 +23,8 @@ from spectramr.infrastructure.training.strategies.score_sde_engine import (
     ScoreSDEEngine,
     build_score_sde_engine,
 )
+from spectramr.models.construction.construct import construct_generator
 from spectramr.models.diffusion.samplers.pc_consistency import GridRealConsistency
-from spectramr.models.factories.model_factory import ModelFactory
 from spectramr.models.generators.score_based_diffusion_generator import (
     ScoreBasedDiffusionGenerator,
 )
@@ -193,7 +192,7 @@ def test_production_setup_hook_builds_the_engine_for_a_factory_built_generator(
 ) -> None:
     """ModelFactory delivers the SDE knobs; the strategy's own setup hook builds the engine."""
     kw = config.model.model_kwargs
-    gen = ModelFactory().create_generator(
+    gen = construct_generator(
         "score_based_diffusion",
         in_channels=1,
         out_channels=1,

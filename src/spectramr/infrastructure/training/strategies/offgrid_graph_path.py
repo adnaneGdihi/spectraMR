@@ -92,7 +92,7 @@ class OffGridGraphPath(nn.Module):
             self.dc_method = dc.method
         self._dc: dict[tuple[int, int], NonCartesianDataConsistency] = {}
         self._b0_ops: dict[tuple[int, int], TimeSegmentedNUFFT] = {}
-        self._gain: dict[tuple, torch.Tensor] = {}
+        self._gain: dict[tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
     def provenance(self) -> dict[str, Any]:
         """What the path applies, for the run record."""
@@ -104,10 +104,12 @@ class OffGridGraphPath(nn.Module):
         }
 
     def _adjoint_gain(self, traj, dcf, im_size, device) -> torch.Tensor:
-        """DC gain of ``A^H W A`` (its response to a constant image), cached per trajectory.
+        """DC gain of ``A^H W A`` (its response to a constant image), cached per sample count.
 
         The unnormalised pair is not unit-gain (about 3e4 on a 256x256 spiral), so dividing it
-        out puts the adjoint image on the scale of the object that produced the samples.
+        out puts the adjoint image on the scale of the object that produced the samples. NaN where
+        the cached gain belongs to another trajectory or density of the same length: a run has one
+        trajectory, and a branch on the comparison would wait for the GPU at every step.
         """
         key = (traj.shape[-1], im_size, str(device))
         if key not in self._gain:
@@ -118,8 +120,11 @@ class OffGridGraphPath(nn.Module):
                 psf = nufft_dispatch.adjoint(be, y, traj, im_size).abs()
                 h, w = im_size
                 centre = psf[..., h // 4 : h - h // 4, w // 4 : w - w // 4]
-                self._gain[key] = centre.mean().clamp_min(1e-12)
-        return self._gain[key]
+                gain = centre.mean().clamp_min(1e-12)
+                self._gain[key] = (gain, traj.detach().clone(), dcf.detach().clone())
+        gain, seen_traj, seen_dcf = self._gain[key]
+        same = (seen_traj == traj).all() & (seen_dcf == dcf).all()
+        return torch.where(same, gain, torch.nan)
 
     def _with_off_resonance(self, y, hr, b0_hz, traj, im_size) -> torch.Tensor:
         """Re-simulate the measurement with the B0 map, keeping the stored measurement's scale."""

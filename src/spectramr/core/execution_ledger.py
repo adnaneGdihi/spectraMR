@@ -25,7 +25,7 @@ inventories currently need a human to discover.
 
 Layering. This module is a pure leaf: stdlib only, no ``torch``, and no imports
 from anywhere else in ``spectramr``. That is what lets ``config/settings.py``,
-``models/factories/``, and ``infrastructure/training/`` all record into it
+``models/construction/``, and ``infrastructure/training/`` all record into it
 without violating the inward-only dependency rule (non-negotiable #5). Pydantic
 models are handled by duck-typing (``model_fields`` / ``model_extra``) rather
 than importing pydantic, which also keeps the diff testable against fakes.
@@ -618,7 +618,7 @@ def diff_declared_vs_resolved(
     Walks the **pydantic field tree of** ``type(instance)``, not the raw dict's
     own shape, so each sub-block is classified by its own ``model_config``. That
     matters because strictness is per-block here: ``StrictSchema`` forbids
-    extras, ``CompatSchema`` ignores them (silently dropping the key -- the
+    extras, ``DeadKeySchema`` ignores the listed ones (silently dropping the key -- the
     issue #550 mechanism), and ``StrategySchema`` allows them (so 14 paradigm
     blocks arrive as raw dicts whose own bounds never run).
 

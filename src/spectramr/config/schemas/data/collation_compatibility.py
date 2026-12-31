@@ -44,7 +44,7 @@ COLLATION_COMPATIBILITY: dict[str, set[str]] = {
         "preprocessed",
     },
     "slab": {"nifti", "kspace", "image", "nifti_paired"},  # 3D data only
-    "flow": {"flow_synthetic", "noncartesian_samples"},
+    "flow": {"flow_synthetic", "noncartesian_samples", "solver_items", "scanner_twin"},
     "graph": {"graph", "graph_mri"},
     "sequence": {"sequence"},
     "physics": {"kspace", "fastmri", "m4raw"},  # Non-Cartesian physics

@@ -31,6 +31,8 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from spectramr.infrastructure.training.loop_state import LoopState  # noqa: E402
+
 
 def _strategy_with_mock_generator(generator: Any) -> Any:
     """Build a real DisentangledVAETrainingStrategy whose ``env.generator``
@@ -44,6 +46,11 @@ def _strategy_with_mock_generator(generator: Any) -> Any:
     strategy.config = SimpleNamespace(model=SimpleNamespace(model_type="mock"))
     strategy.env = SimpleNamespace(generator=generator)
     strategy.device = torch.device("cpu")
+    strategy.loop_state = LoopState()
+    strategy._term_weights = {"w_translation": 1.0, "w_anatomy": 1.0, "w_perceptual": 0.0}
+    strategy._physics = SimpleNamespace(
+        has_physics=True, source="x", vectors=lambda *a: (torch.zeros(1, 4), torch.zeros(1, 4))
+    )
     return strategy
 
 

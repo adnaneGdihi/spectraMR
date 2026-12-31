@@ -74,6 +74,41 @@ def test_staging_adapts_the_fed_batch_without_copying_it() -> None:
     assert staged.input is x and staged.target is y
 
 
+@pytest.mark.parametrize("keeps", [True, False])
+def test_a_depth_keeping_strategy_is_handed_the_volume_as_loaded(keeps) -> None:
+    from types import SimpleNamespace
+
+    import torch
+
+    from spectramr.config.schemas.model import ModelConfigSchema
+    from spectramr.pipelines.training.validation.staging import _flatten_validation_fields
+
+    class _Strategy:
+        validation_keeps_depth = keeps
+
+    config = SimpleNamespace(model=ModelConfigSchema(spatial_dims=2), data=None)
+    volume = torch.zeros(1, 1, 4, 4, 3, dtype=torch.complex64)
+    batch = {"input": volume, "target": volume}
+    _flatten_validation_fields(batch, config, _Strategy())
+    # ComplexGuard applies either way; only the depth step is skipped.
+    assert batch["input"].shape == ((1, 2, 4, 4, 3) if keeps else (3, 2, 4, 4))
+
+
+def test_a_kept_volume_is_padded_in_plane_to_the_training_crop() -> None:
+    """Unpadded, a side the network's stride does not divide decodes to another size and raises."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from spectramr.pipelines.training.validation.staging import _preprocess_validation_tensor
+
+    config = SimpleNamespace(data=SimpleNamespace(sampling=SimpleNamespace(patch_size=[16, 16, 8])))
+    volume = torch.rand(1, 1, 10, 13, 5)
+    padded = _preprocess_validation_tensor(volume, config, keep_depth=True)
+    assert padded.shape == (1, 1, 16, 16, 5)
+    assert torch.equal(padded[:, :, 3:13, 1:14], volume)
+
+
 @pytest.mark.parametrize("as_mapping", [False, True])
 def test_an_input_map_follows_its_slice_and_its_padding(as_mapping: bool) -> None:
     """Each slice of a volume keeps its own B1 values at its own voxels."""
@@ -94,7 +129,23 @@ def test_an_input_map_follows_its_slice_and_its_padding(as_mapping: bool) -> Non
         batch = {"input": images, "target": b1, "input_map_b1": b1}
     else:
         batch = TrainingBatch(input=images, target=b1, metadata={"input_map_b1": b1})
-    _flatten_validation_fields(batch, config)
+    _flatten_validation_fields(batch, config, None)
     got = batch["input_map_b1"] if as_mapping else batch.metadata["input_map_b1"]
     flat = batch["input"] if as_mapping else batch.input
     assert got.shape == (6, 1, 8, 8) and torch.equal(got[:, 0], flat[:, 0])
+
+
+def test_an_item_that_names_its_axes_is_left_as_loaded() -> None:
+    """A complex 4-D stack would otherwise be interleaved and its slices flattened."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from spectramr.data.batch_types import TrainingBatch
+    from spectramr.pipelines.training.validation.staging import _flatten_validation_fields
+
+    data = torch.randn(1, 4, 6, 5, dtype=torch.complex64)
+    batch = TrainingBatch(input=data, target=data.real, metadata={})
+    config = SimpleNamespace(data=SimpleNamespace(dataset_type="solver_items"))
+    _flatten_validation_fields(batch, config, None)
+    assert batch.input is data and batch.target.shape == (1, 4, 6, 5)  # ty: ignore[missing-union-attribute]

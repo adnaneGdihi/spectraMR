@@ -1,9 +1,4 @@
-"""Score-Based Diffusion Generator (Refactored)
-==============================================
-
-Score-based diffusion generator implementing the IGenerator interface.
-Refactored to use DiffusionMixin for shared diffusion logic.
-"""
+"""Score-based diffusion generator implementing the IGenerator interface."""
 
 from __future__ import annotations
 
@@ -17,13 +12,14 @@ from torch import Tensor, nn
 from spectramr.config.schemas.child_node import ChildNode
 from spectramr.core.compute_device import resolve_torch_device
 from spectramr.models.child_slots import ChildSlot
+from spectramr.models.construction.child_builder import build_child
 from spectramr.models.diffusion.score_sde.score_network import ScoreNetwork
 from spectramr.models.diffusion.score_sde.sde_spec import refuse_discrete_path, resolve_sde
-from spectramr.models.factories.child_builder import build_child
 from spectramr.models.generators.score_based_diffusion_api import ScoreBasedDiffusionApiMixin
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
+from .cold_diffusion_support import _denoiser_capabilities
 from .mixins import DiffusionMixin
 
 logger = logging.getLogger(__name__)
@@ -61,6 +57,12 @@ class ScoreBasedDiffusionGenerator(ScoreBasedDiffusionApiMixin, DiffusionMixin, 
             defaulted=frozenset({"in_channels", "out_channels"}), swept=False
         ),
     }
+
+    #: ``generate`` steps with the raw output as noise, so the strategy samples it instead.
+    needs_pixel_chain: ClassVar[bool] = True
+
+    #: Set by the strategy before ``sample``: the network was regressed on the clean image.
+    network_predicts_x0: bool = False
 
     def __init__(
         self,
@@ -229,11 +231,18 @@ class ScoreBasedDiffusionGenerator(ScoreBasedDiffusionApiMixin, DiffusionMixin, 
         Handles models that accept timestep (diffusion models) and
         those that don't (standard UNets).
         """
-        try:
-            return self.denoising_model(x, t)
-        except TypeError:
-            # Model doesn't accept timestep
-            return self.denoising_model(x)
+        # Decided from the signature: a TypeError raised inside the network must propagate.
+        takes_time, _ = _denoiser_capabilities(self.denoising_model)
+        return self.denoising_model(x, t) if takes_time else self.denoising_model(x)
+
+    def _predict_noise(self, x: Tensor, t: Tensor) -> Tensor:
+        """The noise the posterior samplers step with, whichever quantity the network was fit to."""
+        output = self._model_forward(x, t)
+        if not self.network_predicts_x0:
+            return output
+        signal = self._extract(self.sqrt_alphas_cumprod, t, x.shape)
+        spread = self._extract(self.sqrt_one_minus_alphas_cumprod, t, x.shape)
+        return (x - signal * output) / spread
 
     def sample(
         self,

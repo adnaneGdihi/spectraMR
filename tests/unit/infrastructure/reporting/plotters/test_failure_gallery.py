@@ -68,3 +68,20 @@ def test_a_path_is_refused_rather_than_opened_here(tmp_path):
     case["target"] = str(tmp_path / "missing.nii.gz")
     with pytest.raises(TypeError, match="takes arrays"):
         failure_gallery.make(pd.DataFrame(), tmp_path / "f.png", cases=[case])
+
+
+def test_anatomy_is_windowed_to_its_own_scale(tmp_path, monkeypatch):
+    """Images outside [0, 1] saturated to white under the overlay."""
+    figs = []
+    real = failure_gallery.save_plot
+    monkeypatch.setattr(
+        failure_gallery, "save_plot", lambda fig, *a, **k: (figs.append(fig), real(fig, *a, **k))[1]
+    )
+    target = np.random.default_rng(0).uniform(0, 80, (32, 32))
+    pred = target.copy()
+    pred[:4] += 20
+    case = {"prediction": pred, "target": target, "case_id": "s0"}
+    failure_gallery.make(pd.DataFrame(), tmp_path / "f.png", cases=[case], dpi=72)
+    base, overlay = figs[0].axes[0].images
+    assert base.get_clim()[1] > 70
+    assert np.asarray(overlay.get_alpha())[10:].max() == 0  # no error, no wash

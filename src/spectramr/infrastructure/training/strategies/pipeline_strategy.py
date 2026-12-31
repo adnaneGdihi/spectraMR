@@ -26,9 +26,8 @@ from typing import Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.config.schemas.enums import LifecycleStage, MetricMode
 from spectramr.config.schemas.training.pipeline import (
     ActionSchema,
     MultiStageSchema,
@@ -36,9 +35,12 @@ from spectramr.config.schemas.training.pipeline import (
     TrainingStateSchema,
 )
 from spectramr.config.settings import TrainingSettings
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.data.batch_types import batch_side_fields
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.checkpointing.restore import CheckpointPartMissingError, weights
+from spectramr.infrastructure.distributed.distributed_training import RankUtility
+from spectramr.infrastructure.distributed.owned_modules import OWNED_REDUCED
 from spectramr.infrastructure.services.metric_keys import resolve_metric_key
 from spectramr.infrastructure.training.builders.loss_builder import LossBuilder
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
@@ -49,6 +51,8 @@ from spectramr.infrastructure.training.strategies.loss_folding import scheduled_
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
 )
+from spectramr.infrastructure.training.strategies.pipeline_handoff import hand_off
+from spectramr.infrastructure.training.strategies.pipeline_replicas import StageReplicas
 from spectramr.infrastructure.training.trainable_selection import (
     freeze_lora_base_weights,
     set_trainable,
@@ -56,6 +60,7 @@ from spectramr.infrastructure.training.trainable_selection import (
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.initialization.initializer import refuse_non_default_scheme
 from spectramr.models.lora import inject_lora_adapters
+from spectramr.models.losses.elementary import shared_loss
 from spectramr.models.losses.weights import (
     build_loss_weight_table,
     refuse_default_gated_objective,
@@ -124,9 +129,16 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
 
     inference_family: ClassVar[str | None] = "multi"
 
-    # parallel_compat: Holds the stage models outside env.models, freezes them mid-run and builds
-    # its own per-stage optimizers.
-    parallel_compat = frozenset()
+    # parallel_compat: the stages live outside env.models with optimizers of their own, so the
+    # strategy averages their gradients itself (StageReplicas), which only ddp leaves it to do.
+    parallel_compat = frozenset({"replicated"})
+
+    @classmethod
+    def owned_module_declarations(cls, config: Any) -> tuple[tuple[str, str], ...]:
+        return (*super().owned_module_declarations(config), ("multi_stages", OWNED_REDUCED))
+
+    #: Replaced at setup; a single process has nothing to average.
+    _replicas = StageReplicas(None)
 
     def __init__(
         self,
@@ -151,6 +163,7 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
         )
         multi_cfg = self._get_multi_config()
 
+        self._replicas = StageReplicas(getattr(self.config, "parallel", None))
         self.multi_stages: dict[str, nn.Module] = {}
         self.stage_configs: dict[str, MultiStageSchema] = {}
 
@@ -169,7 +182,7 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
             self._log_stage_architecture(model, stage_cfg.name)
 
             model.to(self.device, non_blocking=True)
-            self.multi_stages[stage_cfg.name] = model
+            self.multi_stages[stage_cfg.name] = self._replicas.adopt(model)
             self.stage_configs[stage_cfg.name] = stage_cfg
 
         # Build routines dict (priority: routines > flow > sequential)
@@ -333,6 +346,15 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
             params.extend(p for p in model.parameters() if p.requires_grad)
         return params
 
+    @staticmethod
+    def _optimizer_params(optimizer: torch.optim.Optimizer) -> list[nn.Parameter]:
+        return [p for group in optimizer.param_groups for p in group["params"]]
+
+    def _global_params(self) -> list[nn.Parameter]:
+        """The trainable stage parameters no per-stage optimizer steps, so ``opt_g`` does."""
+        owned = {id(p) for o in self._stage_optimizers.values() for p in self._optimizer_params(o)}
+        return [p for p in self._trainable_params if id(p) not in owned]
+
     def _register_global_params(self) -> list[nn.Parameter]:
         """Hand global-optimizer trainable params to ``self.env.opt_g``.
 
@@ -352,16 +374,8 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
         if opt is None:
             return []
 
-        # Params already owned by a per-stage optimizer are stepped separately.
-        stage_owned: set[int] = set()
-        for optimizer in self._stage_optimizers.values():
-            for group in optimizer.param_groups:
-                stage_owned.update(id(p) for p in group["params"])
-
         existing = {id(p) for g in opt.param_groups for p in g["params"]}
-        new_params = [
-            p for p in self._trainable_params if id(p) not in existing and id(p) not in stage_owned
-        ]
+        new_params = [p for p in self._global_params() if id(p) not in existing]
         if new_params:
             opt.add_param_group({"params": new_params})
         return new_params
@@ -561,7 +575,10 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
         # Resolve input kwargs
         kwargs: dict[str, Any] = {}
         for param_name, source_ref in action.inputs.items():
-            kwargs[param_name] = self._resolve(source_ref, batch_data, state, loop_context)
+            value = self._resolve(source_ref, batch_data, state, loop_context)
+            if training:
+                value = self._cut_stepped_graph(value, state, node_name)
+            kwargs[param_name] = value
 
         # Determine callable: forward() or specific method
         if action.method:
@@ -607,6 +624,20 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
         else:
             state[node_name] = output
             self._state_stage[node_name] = node_name
+
+    def _cut_stepped_graph(self, value: Any, state: dict[str, Any], consumer: str) -> Any:
+        """Detach ``value`` when an earlier stage that steps its own optimizer produced it.
+
+        Such a stage trains on its own loss alone. Its in-place step runs before the later
+        backward passes, which would otherwise raise on its modified weights.
+        """
+        if not isinstance(value, torch.Tensor):
+            return value
+        stepped = any(
+            stage != consumer and stage in self._stage_optimizers and state.get(key) is value
+            for key, stage in self._state_stage.items()
+        )
+        return value.detach() if stepped else value
 
     def _execute_loop(
         self,
@@ -686,10 +717,9 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
         training: bool = True,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Fallback: execute stages in order (no routines configured)."""
-        intermediates: dict[str, torch.Tensor] = {}
-        x = input_tensor
+        last = self.stage_order[-1] if self.stage_order else None
 
-        for stage_name in self.stage_order:
+        def forward(stage_name: str, x: torch.Tensor) -> torch.Tensor:
             model = self.multi_stages[stage_name]
             stage_cfg = self.stage_configs[stage_name]
             is_frozen = (
@@ -697,19 +727,19 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
                 and not self._all_unfrozen
                 and not stage_cfg.training_state.inject_lora
             )
-
-            if is_frozen and training:
-                # no_grad (not inference_mode) so the re-arm below is legal —
-                # see _execute_action for the full rationale.
-                with torch.no_grad():
-                    x = model(x)
-                x = x.detach().requires_grad_(True)
-            else:
+            if not (is_frozen and training):
+                return model(x)
+            # no_grad (not inference_mode) so the re-arm below is legal —
+            # see _execute_action for the full rationale.
+            with torch.no_grad():
                 x = model(x)
+            return x.detach().requires_grad_(True)
 
-            intermediates[stage_name] = x
+        def passed_on(stage_name: str, x: torch.Tensor) -> torch.Tensor:
+            cut = training and stage_name in self._stage_optimizers and stage_name != last
+            return x.detach() if cut else x  # see _cut_stepped_graph
 
-        return x, intermediates
+        return hand_off(input_tensor, self.stage_order, forward, passed_on)
 
     # ------------------------------------------------------------------
     # Run a routine
@@ -769,6 +799,7 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
             # dedups against existing groups, so this only adds the new ones.
             self._register_global_params()
             self._all_unfrozen = True
+            self._replicas.trainable_changed()
             # The unfreeze released every stage, early-stopped ones included.
             self._es_frozen: set[str] = set()
 
@@ -785,25 +816,19 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
         """
         super().on_epoch_end(epoch, metrics)
 
-        if not metrics or not self._stage_early_stopping:
+        if not self._stage_early_stopping:
+            return
+        # Rank 0's metrics decide for every rank, so all freeze a stage at the same epoch end.
+        metrics = cast("dict[str, float]", RankUtility.broadcast_object(metrics))
+        if not metrics:
             return
 
         for stage_name, es_config in self._stage_early_stopping.items():
             if not es_config.enabled:
                 continue
 
-            # Determine the monitor metric. The default is the key
-            # ``validation_step`` actually emits for a stage:
-            # ``metrics[f"val_{stage}_l1"]`` (line ~1319), which it writes only
-            # when ``training.pipeline.evaluate_intermediates`` is on.
-            #
-            # This used to default to ``val_{stage}/l1`` -- a slash form that
-            # NOTHING in the repository emits -- with the underscore form as a
-            # hand-written fallback. So the primary lookup could never hit, and
-            # the pair was a second resolver of an invariant the framework has
-            # already elected an owner for (non-negotiable 17):
-            # ``metric_keys.resolve_metric_key``, which the training loop's own
-            # early stopping uses. Route through it instead of re-spelling it.
+            # The default is the key ``validation_step`` writes for a stage when
+            # ``training.pipeline.evaluate_intermediates`` is on.
             monitor = getattr(es_config, "metric", None) or f"val_{stage_name}_l1"
             resolved = resolve_metric_key(monitor, metrics.keys())
             if resolved is None:
@@ -832,8 +857,10 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
                 self._es_best: dict[str, float] = {}
                 self._es_wait: dict[str, int] = {}
 
-            best = self._es_best.get(stage_name, float("inf"))
-            if current_val < best:
+            maximize = es_config.mode is MetricMode.MAX
+            best = self._es_best.get(stage_name, float("-inf") if maximize else float("inf"))
+            gain = current_val - best if maximize else best - current_val
+            if gain > es_config.min_delta:
                 self._es_best[stage_name] = current_val
                 self._es_wait[stage_name] = 0
             else:
@@ -855,6 +882,7 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
                 set_trainable(self.multi_stages[stage_name], False)
                 self._es_frozen = {*getattr(self, "_es_frozen", ()), stage_name}
                 self._trainable_params = self._collect_trainable_params()
+                self._replicas.trainable_changed()
             elif wait > 0:
                 logger.info(
                     "[Multi] Stage '%s': no improvement (%d/%d), "
@@ -1131,6 +1159,7 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
             # Per-stage backward/step cycle
             optimizer.zero_grad(set_to_none=True)
             stage_total.backward(retain_graph=True)  # type: ignore
+            self._replicas.average(stage_name, self._optimizer_params(optimizer))
             optimizer.step()
 
             # Store detached losses for logging (these are already stepped)
@@ -1198,8 +1227,8 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
     ) -> dict[str, torch.Tensor]:
         """Aggregate per-stage losses into a single loss dict with g_total_loss.
 
-        Stages with their own optimizers are stepped independently via
-        ``_step_stage_optimizers()`` — their losses appear in the return dict
+        Stages with their own optimizers are stepped independently, on their own loss
+        only (``_cut_stepped_graph``), via ``_step_stage_optimizers()`` — their losses appear in the return dict
         (detached) for logging but do NOT contribute to ``g_total_loss``.
 
         Stages without their own optimizer contribute to ``g_total_loss``,
@@ -1246,6 +1275,7 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
                 "losses.* block builds none. Declare the arm's losses; there is no implicit L1+MSE."
             )
 
+        self._replicas.average_after_backward(total, "opt_g", self._global_params)
         all_losses["g_total_loss"] = total
         return all_losses
 
@@ -1267,7 +1297,6 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
         if no per-stage losses are configured.
         """
         losses: dict[str, torch.Tensor] = {}
-
         if self._use_routines:
             # Build batch_data dict
             batch_data = batch_side_fields(kwargs.get("batch"))
@@ -1286,7 +1315,7 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
                 for key, output in state.items():
                     if isinstance(output, torch.Tensor) and output.shape == target_batch.shape:
                         with torch.no_grad():
-                            losses[f"stage_{key}_l1"] = F.l1_loss(output.detach(), target_batch)
+                            losses[f"stage_{key}_l1"] = shared_loss("l1")(output.detach(), target_batch)
         else:
             # Sequential fallback
             final_output, intermediates = self._execute_sequential(input_batch, training=True)
@@ -1297,8 +1326,10 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
             if self._evaluate_intermediates:
                 for stage_name, output in intermediates.items():
                     with torch.no_grad():
-                        losses[f"stage_{stage_name}_l1"] = F.l1_loss(output.detach(), target_batch)
-
+                        losses[f"stage_{stage_name}_l1"] = shared_loss("l1")(
+                            output.detach(), target_batch
+                        )
+        self._replicas.sync_buffers(self.multi_stages.values())
         return losses
 
     # ------------------------------------------------------------------
@@ -1368,8 +1399,12 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
                     metrics[f"val_{loss_key}"] = loss_val.item()
 
             # Global validation metrics (always computed)
-            metrics["val_l1"] = F.l1_loss(final_output, target).item()
-            metrics["val_mse"] = F.mse_loss(final_output, target).item()
+            metrics["val_l1"] = shared_metric("mae", final_output.device)(
+                final_output, target
+            ).item()
+            metrics["val_mse"] = shared_metric("mse", final_output.device)(
+                final_output, target
+            ).item()
 
             # The declared validation metrics (val_psnr, ...) the arm's monitor reads.
             val_config = getattr(self.config, "validation", None)
@@ -1406,7 +1441,9 @@ class MultiTrainingStrategy(BaseTrainingStrategy):
             if self._evaluate_intermediates:
                 for key, output in intermediates.items():
                     if isinstance(output, torch.Tensor) and output.shape == target.shape:
-                        metrics[f"val_{key}_l1"] = F.l1_loss(output, target).item()
+                        metrics[f"val_{key}_l1"] = shared_metric("mae", output.device)(
+                            output, target
+                        ).item()
 
         return metrics
 

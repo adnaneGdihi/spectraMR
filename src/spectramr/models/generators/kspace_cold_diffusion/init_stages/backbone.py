@@ -226,6 +226,7 @@ def build_network(
             kspace_log_scaled=kspace_log_scaled,
             geometry_channels=geometry_width,
             seat_plan=self.seat_plan,
+            network_log_scale=self.network_log_scale,
             **({} if use_complex_conv is None else {"use_complex_conv": use_complex_conv}),
             **kwargs,
         )

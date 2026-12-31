@@ -251,50 +251,7 @@ def adapt(
     return losses
 
 
-def verify_data_consistency(self, y: torch.Tensor) -> torch.Tensor:
-    """Verify Ax̂ = y (up to numerical precision).
-
-    Args:
-        y: Original k-space
-
-    Returns:
-        Residual ||Ax̂ - y||
-    """
-    with torch.no_grad():
-        x_recon = self(y)
-        y_recon = self._forward_operator(x_recon)
-
-        # Compare only measured locations
-        if self.mask is not None:
-            residual = (y - y_recon) * self.mask.unsqueeze(0).unsqueeze(0)
-        else:
-            residual = y - y_recon
-
-        return residual.abs().mean()
-
-
-def create_nsp_tta(
-    hidden_channels: int = 64,
-    mask: torch.Tensor | None = None,
-) -> NSPTTA:
-    """Factory function for NSP-TTA.
-
-    Args:
-        hidden_channels: Feature channels
-        mask: Undersampling mask
-
-    Returns:
-        Configured NSP-TTA model
-    """
-    return NSPTTA(
-        in_channels=2,
-        hidden_channels=hidden_channels,
-        mask=mask,
-    )
-
-
 __all__ = [
     "NSPTTA",
     "NullSpaceNetwork",
-    "create_nsp_tta",
 ]

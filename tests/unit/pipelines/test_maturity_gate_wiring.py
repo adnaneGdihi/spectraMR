@@ -47,10 +47,9 @@ import yaml
 
 import spectramr.pipelines.infer as infer_mod
 import spectramr.pipelines.training as train_mod
-from spectramr.pipelines.training.pipeline import bootstrap_phase
-from spectramr.pipelines.training.pipeline import seeding
 from spectramr.config.settings import TrainingSettings
 from spectramr.domain.exceptions import WorkflowNotImplementedError
+from spectramr.pipelines.training.pipeline import bootstrap_phase, seeding
 from tests.fixtures.pipeline_source import pipeline_source
 
 # A STUB regime: the framework has no forward operator/losses/strategy for it,
@@ -108,7 +107,7 @@ def test_train_pipeline_calls_the_gate_with_train() -> None:
 
 
 def test_infer_pipeline_calls_the_gate_with_predict() -> None:
-    src = _code(infer_mod.run_inference_pipeline)
+    src = _code(infer_mod.open_model)
     assert 'enforce_pipeline_maturity_for_config(config, "predict")' in src
 
 

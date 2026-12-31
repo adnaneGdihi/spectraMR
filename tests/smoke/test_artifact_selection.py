@@ -2,12 +2,10 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
-from spectramr.config.schemas.seeds import RunSeedsSchema
 from spectramr.data.plane.datasets.preprocessed import PreprocessedMRIDataset
 from tests.utils import nifti_fixture as nii
 
@@ -80,55 +78,56 @@ class TestArtifactSelection(unittest.TestCase):
         pass
 
     def test_factory_passing(self):
-        """Test that factory passes config values to dataset.
-
-        Use the real ``DataConfigSchema`` Pydantic model rather than a
-        SimpleNamespace so every field gets a sensible default. The
-        previous SimpleNamespace approach forced this test to enumerate
-        every attribute the factory might read — which drifts every time
-        the factory adds a new field.
-        """
-        from spectramr.config.schemas.data import DataConfigSchema
+        """The artifact names of a real config reach both datasets, and the files they read."""
+        from spectramr.config.settings import TrainingSettings
         from spectramr.infrastructure.builders.context import BuilderContext
         from spectramr.infrastructure.builders.directors.data_pipeline_director import (
             DataPipelineDirector,
         )
+        from tests.unit.config.test_settings import _minimal_config
 
-        mock_config = DataConfigSchema(
-            dataset_type="preprocessed",
-            source={"root": str(self.root)},
-            sampling={"patch_size": (64, 64), "queue_length": 10, "samples_per_volume": 1},
-            loader={"batch_size": 4, "num_workers": 0, "pin_memory": False},
-            domain={"input_artifact": "custom_input", "target_artifact": "custom_target"},
-            max_queue_length=10,
+        settings = TrainingSettings(
+            **{
+                **_minimal_config(),
+                "data": {
+                    "dataset_type": "preprocessed",
+                    "source": {"root": str(self.root)},
+                    "sampling": {
+                        "patch_size": (64, 64),
+                        "queue_length": 10,
+                        "samples_per_volume": 1,
+                    },
+                    "loader": {"batch_size": 1, "num_workers": 0, "pin_memory": False},
+                    "domain": {"input_artifact": "custom_input", "target_artifact": "custom_target"},
+                },
+            }
         )
 
-        # We need to mock PreprocessedMRIDataset to check args passed
-        with patch(
-            "spectramr.data.plane.datasets.preprocessed.PreprocessedMRIDataset"
-        ) as MockDataset:
-            # Set length to avoid DataLoader error
-            MockDataset.return_value.__len__.return_value = 10
+        # A second subject: one subject cannot be split into a training and a validation side.
+        img = nii.Nifti1Image(np.ones((10, 10, 10), dtype=np.float32), np.eye(4))
+        for side in ("custom_input", "custom_target"):
+            nii.save(img, self.root / side / "sub-02.nii.gz")
 
-            # Was ConsolidatedDatasetFactory (deleted, 6a-iii). The
-            # DeprecationWarning suppression went with it: the director is the
-            # supported path and emits none, so a filterwarnings promotion has
-            # nothing left to catch here.
-            # The director reads `config.data.*`: BuilderContext expects a
-            # TrainingSettings-shaped object, not a bare DataConfigSchema, so the
-            # old call produced `data.data` and raised. Wrap it at the seam.
-            # The director seeds the M4Raw repetition pairing from `run.seed`.
-            # run.seeds is the real schema: SeedPlan reads its split and strict fields.
-            settings_like = SimpleNamespace(
-                data=mock_config, run=SimpleNamespace(seed=0, seeds=RunSeedsSchema())
-            )
-            director = DataPipelineDirector(BuilderContext(config=settings_like))
-            _ = director.build_dataloaders()
+        built = {}
+        real = PreprocessedMRIDataset.__init__
 
-            # Verify call args
-            _, kwargs = MockDataset.call_args
-            self.assertEqual(kwargs["input_artifact"], "custom_input")
-            self.assertEqual(kwargs["target_artifact"], "custom_target")
+        def spy(self, *args, **kwargs):
+            built[kwargs["split"]] = self
+            real(self, *args, **kwargs)
+
+        with patch.object(PreprocessedMRIDataset, "__init__", spy):
+            DataPipelineDirector(BuilderContext(config=settings)).build_dataloaders()
+
+        self.assertEqual(sorted(built), ["train", "val"])
+        paths = set()
+        for ds in built.values():
+            self.assertEqual(ds.input_artifact_override, "custom_input")
+            self.assertEqual(ds.target_artifact_override, "custom_target")
+            for s in ds._samples:
+                self.assertEqual(Path(s.input_path).parent.name, "custom_input")
+                self.assertEqual(Path(s.target_path).parent.name, "custom_target")
+                paths.add(Path(s.input_path).name)
+        self.assertEqual(paths, {"sub-01.nii.gz", "sub-02.nii.gz"})
 
 
 if __name__ == "__main__":

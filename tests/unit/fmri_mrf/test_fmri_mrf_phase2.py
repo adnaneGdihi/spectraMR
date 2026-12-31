@@ -54,29 +54,8 @@ def test_mrf_schema_rejects_unknown_schedule() -> None:
 # --- Multiband EPI simulator -----------------------------------------------
 
 
-def test_cartesian_mask_4d_respects_acceleration() -> None:
-    from spectramr.infrastructure.physics.epi_simulator import cartesian_mask_4d
-    mask = cartesian_mask_4d(
-        n_time=2, n_slice=2, height=16, width=16, in_plane_R=4, center_lines=4
-    )
-    assert mask.shape == (2, 2, 16, 16)
-    # 4× undersampling + 4 fully-sampled centre lines ⇒ rate close to 1/4 + 1/4
-    rate = mask.float().mean().item()
-    assert 0.2 < rate < 0.7
 
 
-def test_simulated_multiband_epi_round_trip_shape() -> None:
-    from spectramr.infrastructure.physics.epi_simulator import (
-        MultibandEPIConfig,
-        adjoint_multiband_epi,
-        simulated_multiband_epi,
-    )
-    cfg = MultibandEPIConfig(multiband_factor=2, caipi_shift=0.25, in_plane_R=2)
-    vol = torch.randn(1, 4, 4, 8, 8)
-    k = simulated_multiband_epi(vol, cfg=cfg)
-    assert k.shape == (1, 1, 4, 2, 8, 8)
-    back = adjoint_multiband_epi(k, cfg=cfg)
-    assert back.shape == vol.shape
 
 
 # --- MRF acquisition manifold ----------------------------------------------

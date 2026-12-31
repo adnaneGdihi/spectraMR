@@ -31,7 +31,7 @@ class TestAllowListSpellings:
         """A retired spelling never matches, so its exemption is silently dead."""
         from spectramr.config.schemas.renames import RENAMES
 
-        fold = {r.legacy: r.canonical for r in RENAMES.values() if r.posture == "fold"}
+        fold = {r.legacy: r.canonical for r in RENAMES.values()}
         stale = sorted(f"{p} -> {fold[p]}" for p in DEFAULT_DIFF_PATHS if p in fold)
         assert not stale, (
             "these allow-list paths are retired spellings, so the audit's path "
@@ -40,10 +40,10 @@ class TestAllowListSpellings:
         )
 
     def test_the_retired_path_check_can_fire(self) -> None:
-        """Anti-vacuity: an empty fold table would make the check above pass blind."""
+        """Anti-vacuity: an empty rename table would make the check above pass blind."""
         from spectramr.config.schemas.renames import RENAMES
 
-        assert any(r.posture == "fold" for r in RENAMES.values())
+        assert RENAMES
 
     def test_every_entry_is_dotted_and_stripped(self) -> None:
         bad = sorted(p for p in DEFAULT_DIFF_PATHS if p != p.strip() or not p)
@@ -109,6 +109,9 @@ class TestNexTargetAblationIsRepresentable:
             # The cohort's one attention ablation; attention stays a reported diff everywhere else.
             if "_attn_none_" in a.stem or "_attn_none_" in b.stem:
                 allowed.add("model.model_kwargs.attention_type")
+            # Arm H declares its model block as the one difference from arm B.
+            if "n2n_h_coil_gauge" in a.stem + b.stem:
+                allowed.add("model")
             # A pairing follows its target mode, so it may differ only where the mode does.
             if target_mode[a] != target_mode[b]:
                 allowed.add("data.n2n_pairing")

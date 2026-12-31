@@ -121,10 +121,13 @@ class HypersphericalVAE(nn.Module):
         (mu, logvar), so KL is supplied through the override channel.
         """
         mu, kappa = self.encode(x)
-        q = VonMisesFisher(mu, kappa, validate=False)
-        z = q.rsample()
+        # Full precision: the Dirichlet sampler has no half-precision kernel, and the unit norm
+        # and the Bessel terms lose their accuracy there.
+        with torch.autocast(x.device.type, enabled=False):
+            q = VonMisesFisher(F.normalize(mu.float(), dim=-1), kappa.float(), validate=False)
+            z = q.rsample()
+            kl = q.kl_uniform().mean()
         x_hat = self.decode(z, x.shape[-2:])
-        kl = q.kl_uniform().mean()
         return {"reconstruction": x_hat, "kl_override": kl}
 
 

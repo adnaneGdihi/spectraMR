@@ -122,7 +122,6 @@ KNOWN_NAMING_EXCEPTIONS: frozenset[str] = frozenset(
         "progress_bar_enabled",
         "topk_ratio",
         "use_adaptive_threshold",
-        "use_bn_in_head",
         "use_capacity_scheduling",
         "use_compile",
         "use_curriculum_scheduling",

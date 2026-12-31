@@ -13,6 +13,7 @@ import pandas as pd
 
 from spectramr.infrastructure.reporting.legend import arm_palette, sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata
+from spectramr.infrastructure.reporting.palette import REFERENCE
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
 from spectramr.infrastructure.reporting.style import column_width, use_default_style
 
@@ -48,15 +49,15 @@ def make(
         ax.scatter(
             sub["rep_variance"],
             sub["bias_squared"],
-            s=3,
+            s=5,
             color=colours[method],
-            alpha=0.3,
+            alpha=0.5,
             linewidths=0,
             rasterized=True,
             label=method,
         )
     lo, hi = float(pos.to_numpy().min()), float(pos.to_numpy().max())
-    ax.plot([lo, hi], [lo, hi], color="#666666", lw=0.6, ls=":")
+    ax.plot([lo, hi], [lo, hi], color=REFERENCE, lw=0.6, ls=":")
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_xlabel("repetition variance")

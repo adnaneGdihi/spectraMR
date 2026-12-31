@@ -88,10 +88,3 @@ class DomainClassifier(nn.Module):
         features = grad_reverse(x, alpha)
         domain_output = self.classifier(features)
         return domain_output
-
-
-class nn_Flatten(nn.Module):
-    """nn_Flatten class."""
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x.view(x.size(0), -1)

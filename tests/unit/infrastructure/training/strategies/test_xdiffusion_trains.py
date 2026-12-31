@@ -21,9 +21,11 @@ import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.diffusion import (
     XDiffusionTrainingStrategy,
 )
+from tests.utils.weight_table_stub import weight_table
 
 
 class _TinyGenerator(nn.Module):
@@ -55,7 +57,8 @@ def _make_strategy(generator: nn.Module) -> XDiffusionTrainingStrategy:
     s = object.__new__(XDiffusionTrainingStrategy)
     # The declared objective, as an arm writes it: the loss SSOT owns it (no fallback).
     s.env = types.SimpleNamespace(generator=generator, losses={"l2": nn.MSELoss()})
-    s._get_loss_weight = lambda name, **_: 1.0
+    s._loss_weight_table = weight_table({"l2": 1.0})
+    s.loop_state = LoopState()
     s.config = types.SimpleNamespace(
         training=types.SimpleNamespace(
             diffusion=types.SimpleNamespace(timesteps=50)
@@ -64,7 +67,6 @@ def _make_strategy(generator: nn.Module) -> XDiffusionTrainingStrategy:
         validation=None,
     )
     s.logging_service = types.SimpleNamespace(log_info=lambda *a, **k: None)
-    s._loss_dict_reuse = {}
     return s
 
 
@@ -204,7 +206,7 @@ def test_hand_summed_env_losses_are_reported_and_sum_to_the_loss(tmp_path) -> No
     gen = _TinyGenerator(channels=2)
     s = _make_strategy(gen)
     s.env.losses = {"l1": nn.L1Loss(), "mse": nn.MSELoss()}
-    s._get_loss_weight = lambda name, **_: {"l1": 1.0, "mse": 0.5}[name]
+    s._loss_weight_table = weight_table({"l1": 1.0, "mse": 0.5})
     rec = GradientConflict(tmp_path, 1)
     with rec.step(0):
         out = s._compute_losses_impl(

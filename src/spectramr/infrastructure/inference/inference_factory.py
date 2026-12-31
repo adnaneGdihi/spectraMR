@@ -46,12 +46,15 @@ from spectramr.infrastructure.inference.physics_driven_inference_strategy import
 from spectramr.infrastructure.inference.reconstruction_inference_strategy import (
     ReconstructionInferenceStrategy,
 )
+from spectramr.infrastructure.inference.segmentation_inference_strategy import (
+    SegmentationInferenceStrategy,
+)
 from spectramr.infrastructure.inference.ssl_inference_strategy import SSLInferenceStrategy
 from spectramr.infrastructure.inference.vae_inference_strategy import VAEInferenceStrategy
 from spectramr.infrastructure.inference.vqvae_inference_strategy import VQVAEInferenceStrategy
 
 #: Families whose inference strategy calls ``model(x)`` with the prepared input alone.
-SINGLE_FORWARD_FAMILIES: frozenset[str] = frozenset({"reconstruction", "gan"})
+SINGLE_FORWARD_FAMILIES: frozenset[str] = frozenset({"reconstruction", "gan", "segmentation"})
 
 
 def required_forward_arguments(model_cls: type) -> tuple[str, ...]:
@@ -93,13 +96,14 @@ def _refuse_unsatisfiable_single_forward(config: Any, strategy_cls: type, family
         )
 
 
-def resolve_inference_family(config: Any) -> str:
+def resolve_inference_family(config: Any, *, own_forward: bool = False) -> str:
     """The inference family of ``config``, read from the training strategy class it resolves to.
 
     One owner: the class ``TrainingStrategyFactory`` builds for the arm declares the family
     (``BaseTrainingStrategy.resolve_inference_family``). A strategy that declares none is
     refused with what its validation forward needs; a plain forward through another
-    paradigm's sampler is never a default.
+    paradigm's sampler is never a default. ``own_forward``: the caller calls the network itself with
+    everything it needs, so a forward of more than one input is not refused.
     """
     from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
 
@@ -123,7 +127,7 @@ def resolve_inference_family(config: Any) -> str:
             "Set `inference_family` on the strategy class to the inference strategy that "
             "reproduces its validation forward, or `inference_requires` to what it needs."
         )
-    if family in SINGLE_FORWARD_FAMILIES:
+    if family in SINGLE_FORWARD_FAMILIES and not own_forward:
         _refuse_unsatisfiable_single_forward(config, strategy_cls, family)
     return family
 
@@ -168,6 +172,7 @@ class InferenceStrategyFactory:
             "physics_driven": PhysicsDrivenInferenceStrategy,
             "geomamba_ulf": GeoMambaULFInferenceStrategy,
             "ssl": SSLInferenceStrategy,
+            "segmentation": SegmentationInferenceStrategy,
             "multi": MultiInferenceStrategy,
         }
 

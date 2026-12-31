@@ -17,6 +17,7 @@ from spectramr.infrastructure.checkpointing.layout import (
 )
 from spectramr.infrastructure.optimization.mode_connectivity import BarrierRefusedError
 from spectramr.infrastructure.optimization.weight_averaging import WeightAverager
+from spectramr.models.blocks.kan_regrid import state_on_grids_of
 
 
 class InsufficientStepFilesError(ValueError):
@@ -82,7 +83,8 @@ class Swa:
             )
         paths = swa_ingredient_paths(run_dir, cfg.last_k)
         metric = cfg.selection.metric
-        first, last = support.file_snapshot(ctx, paths[0]), support.file_snapshot(ctx, paths[-1])
+        last = support.file_snapshot(ctx, paths[-1])  # the newest knots fit the inputs best
+        first = state_on_grids_of(ctx.model, support.file_snapshot(ctx, paths[0]), last)
         barrier = support.barrier_between(
             ctx, first, last, metric=metric, grid=cfg.barrier.grid_points,
             num_batches=cfg.barrier.num_batches,
@@ -95,7 +97,7 @@ class Swa:
         averager = WeightAverager(ctx.model)
         averager.add(first)
         for path in paths[1:-1]:
-            averager.add(support.file_snapshot(ctx, path))
+            averager.add(state_on_grids_of(ctx.model, support.file_snapshot(ctx, path), last))
         averager.add(last)
         steps = torch.tensor([_step_of(p) for p in paths], dtype=torch.long)
         state, report = support.averaged_output(

@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from spectramr.config.settings import TrainingSettings
+from spectramr.data.index.paired_partition import declares_twin_heldout
 
 
 def _resolve_settings(
@@ -65,8 +66,10 @@ def _refuse_substitution_for_a_declared_test_set(config: TrainingSettings, split
         return
     data = config.data
     source = getattr(data, "source", None)
-    declared = bool(getattr(source, "test_index_path", None)) or bool(
-        getattr(data, "enable_test_split", False)
+    declared = (
+        bool(getattr(source, "test_index_path", None))
+        or bool(getattr(data, "enable_test_split", False))
+        or declares_twin_heldout(data)
     )
     if declared:
         raise RuntimeError(

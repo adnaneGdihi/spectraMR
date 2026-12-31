@@ -28,7 +28,6 @@ from collections.abc import Callable, Mapping
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.core.metrics.registry import MetricsRegistry
 from spectramr.data.batch_types import TrainingBatch, with_batch_fields
@@ -36,6 +35,7 @@ from spectramr.infrastructure.training.strategies.adversarial_robustness_steps i
     attack_validation_metrics,
 )
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 
 from .mixins.utils import pick_present
 from .reconstruction import ReconstructionTrainingStrategy
@@ -210,15 +210,16 @@ class AdversarialRobustnessStrategy(ReconstructionTrainingStrategy):
                 f"target={type(target).__name__}."
             )
 
-        clean = super()._compute_losses_impl(
-            input_batch=x, target_batch=target, epoch=epoch, **kwargs
+        # Copied: the step reuses one dict, which the adversarial call below overwrites.
+        clean = dict(
+            super()._compute_losses_impl(input_batch=x, target_batch=target, epoch=epoch, **kwargs)
         )
         # The clean-trained control: no attack, so no PGD forwards on the step.
         adv: dict[str, Any] = {}
         if self.adv_weight > 0.0:
 
             def loss_fn(z: torch.Tensor) -> torch.Tensor:
-                return F.l1_loss(gen(z), target)
+                return shared_loss("l1")(gen(z), target)
 
             adv_x = self.pgd_attack(x, loss_fn)
             adv_batch = self._with_input(batch, adv_x)

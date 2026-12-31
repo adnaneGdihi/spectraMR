@@ -364,6 +364,7 @@ def test_nifti_header_fields_equal_nibabels(tmp_path, counted) -> None:
     img.header.set_intent("t test", (3.0,), name="T1")
     img.header.set_slice_duration(0.1)
     img.header["slice_code"] = 2
+    img.header["slice_start"], img.header["slice_end"] = 1, 3
     img.header.set_qform(np.diag([2.0, 2.0, 2.0, 1.0]), code=1)
     img.header.set_sform(np.diag([2.0, 2.0, 2.0, 1.0]), code=2)
     img.header.extensions.append(nib.nifti1.Nifti1Extension("comment", b"hello"))
@@ -377,6 +378,7 @@ def test_nifti_header_fields_equal_nibabels(tmp_path, counted) -> None:
     assert native_rec.attrs["intent_name"] == "T1"
     assert native_rec.attrs["dim_info"] == (0, 1, 2)
     assert native_rec.attrs["slice_code"] == 2
+    assert (native_rec.attrs["slice_start"], native_rec.attrs["slice_end"]) == (1, 3)
     assert native_rec.attrs["qform_code"] == int(header["qform_code"])
     assert native_rec.attrs["sform_code"] == int(header["sform_code"])
     assert native_rec.attrs["tr"] == float(header["pixdim"][4])

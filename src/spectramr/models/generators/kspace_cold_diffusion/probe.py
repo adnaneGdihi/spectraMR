@@ -1,16 +1,15 @@
 """Synthetic-forward-probe hooks of the k-space cold-diffusion generator."""
 
 import logging
-import math
 from collections.abc import Mapping
 from typing import Any
 
 import torch
 
 from spectramr.infrastructure.physics.coil_basis import (
+    probe_coil_maps,
     raw_unit_noise_sigma,
     supplies_noise_sigma,
-    unit_coil_rss,
 )
 from spectramr.models.diffusion.reverse_training import operators_in_training
 from spectramr.models.generators.bridge_seats import (
@@ -97,21 +96,11 @@ def synthetic_forward_probe_kwargs(self, x: torch.Tensor) -> dict[str, torch.Ten
         mask = coverage.to(dtype=torch.float32, device=x.device)
     # The geometry planes are built from the mask, so every v2 forward needs one.
     geometry = {"mask": mask} if self.kspace_geometry_channels else {}
-    # Distinct smooth unit-RSS maps: all-ones maps would make the SENSE combine a plain coil sum.
     coil_maps: dict[str, torch.Tensor] = {}
     if getattr(self, "_backbone_reads_coil_maps", False):
         coils = int(x.shape[1]) if x.is_complex() else int(x.shape[1]) // 2
-        yy, xx = torch.meshgrid(
-            torch.linspace(-1.0, 1.0, h, device=x.device),
-            torch.linspace(-1.0, 1.0, w, device=x.device),
-            indexing="ij",
-        )
-        theta = torch.arange(coils, device=x.device, dtype=torch.float32) * (2 * math.pi / coils)
-        cy, cx = theta.sin()[:, None, None], theta.cos()[:, None, None]
-        maps = torch.polar(
-            torch.exp(-((yy - cy) ** 2 + (xx - cx) ** 2)), math.pi * (cx * xx + cy * yy)
-        )
-        coil_maps["smaps"] = unit_coil_rss(maps).expand(int(x.shape[0]), -1, -1, -1).contiguous()
+        maps = probe_coil_maps(coils, h, w, x.device)
+        coil_maps["smaps"] = maps.expand(int(x.shape[0]), -1, -1, -1).contiguous()
     # The noise-unit seat raises without sigma; the source's level at unit scale.
     units = (
         {}

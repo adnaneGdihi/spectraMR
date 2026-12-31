@@ -18,8 +18,8 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
-import torch.distributed as dist
 
+from spectramr.infrastructure.distributed.gradient_average import average_gradients
 from spectramr.infrastructure.distributed.pipeline_parallel.module import (
     PipelinedGenerator,
     pipelined_of,
@@ -30,27 +30,9 @@ __all__ = ["PipelineStepPolicy", "average_replica_gradients"]
 
 
 def average_replica_gradients(pipelined: PipelinedGenerator) -> None:
-    """Mean of each gradient over the replicated data-parallel group, one flat reduce per dtype.
-
-    A flat buffer has one dtype: flattening complex and real gradients together would
-    promote the real ones to complex and drop the imaginary parts on the way back.
-    """
-    group = pipelined.replica_group
-    if group is None:
-        return
-    by_dtype: dict[torch.dtype, list[torch.Tensor]] = {}
-    for p in pipelined.stage.parameters():
-        if p.grad is not None:
-            by_dtype.setdefault(p.grad.dtype, []).append(p.grad)
-    size = dist.get_world_size(group)
-    for grads in by_dtype.values():
-        flat = torch._utils._flatten_dense_tensors(grads)
-        dist.all_reduce(flat, group=group)
-        flat.div_(size)
-        for grad, synced in zip(
-            grads, torch._utils._unflatten_dense_tensors(flat, grads), strict=True
-        ):
-            grad.copy_(synced)
+    """Mean of each gradient of the stage over the replicated data-parallel group, if there is one."""
+    if pipelined.replica_group is not None:
+        average_gradients(pipelined.stage.parameters(), pipelined.replica_group)
 
 
 class PipelineStepPolicy(AMPPolicy):

@@ -13,14 +13,6 @@ import numpy as np
 import pytest
 import torch
 
-from spectramr.infrastructure.physics.kspace_trajectory_generator import (
-    TRAJECTORY_REGISTRY,
-    archimedean_spiral,
-    cartesian_sequential,
-    create_trajectory,
-    epi_boustrophedon,
-    radial_golden_angle,
-)
 from spectramr.models.blocks.topology_linearizer import (
     ImageTopologyLinearizer,
     _hilbert_2d_indices,
@@ -248,69 +240,14 @@ class TestImageTopologyLinearizer:
 # -----------------------------------------------------------------------
 
 
-class TestArchimedeanSpiral:
-    def test_output_shape(self):
-        traj = archimedean_spiral(num_arms=4, points_per_arm=128)
-        assert traj.shape == (2, 4 * 128)
-
-    def test_center_starts_near_zero(self):
-        traj = archimedean_spiral(num_arms=1, points_per_arm=128)
-        assert traj[:, 0].abs().max() < 0.01  # Starts at center
 
 
-class TestRadialGoldenAngle:
-    def test_output_shape(self):
-        traj = radial_golden_angle(num_spokes=10, points_per_spoke=64)
-        assert traj.shape == (2, 10 * 64)
-
-    def test_all_spokes_cross_dc(self):
-        """Each spoke should pass through k-space center (kx=0, ky=0)."""
-        traj = radial_golden_angle(num_spokes=10, points_per_spoke=64)
-        # The midpoint of each spoke should be at (0, 0)
-        for i in range(10):
-            mid = i * 64 + 32
-            assert traj[:, mid].abs().max() < 0.01
 
 
-class TestEPIBoustrophedon:
-    def test_output_shape(self):
-        traj = epi_boustrophedon(num_lines=16, points_per_line=32)
-        assert traj.shape == (2, 16 * 32)
-
-    def test_alternating_direction(self):
-        """Odd lines should be read in reverse direction."""
-        traj = epi_boustrophedon(num_lines=4, points_per_line=8)
-        # Line 0: kx goes from -max_k to +max_k
-        line0_kx = traj[0, :8]
-        assert line0_kx[0] < line0_kx[-1]  # Increasing
-        # Line 1: kx goes from +max_k to -max_k (reversed)
-        line1_kx = traj[0, 8:16]
-        assert line1_kx[0] > line1_kx[-1]  # Decreasing
 
 
-class TestCartesianSequential:
-    def test_output_shape(self):
-        traj = cartesian_sequential(num_pe_lines=16, num_fe_samples=32)
-        assert traj.shape == (2, 16 * 32)
 
 
-class TestTrajectoryRegistry:
-    def test_all_registered(self):
-        expected = {
-            "archimedean_spiral",
-            "radial_golden_angle",
-            "epi_boustrophedon",
-            "cartesian_sequential",
-        }
-        assert set(TRAJECTORY_REGISTRY.keys()) == expected
-
-    def test_create_by_name(self):
-        traj = create_trajectory("archimedean_spiral", num_arms=2, points_per_arm=64)
-        assert traj.shape == (2, 128)
-
-    def test_unknown_raises(self):
-        with pytest.raises(ValueError, match="Unknown trajectory"):
-            create_trajectory("nonexistent")
 
 
 

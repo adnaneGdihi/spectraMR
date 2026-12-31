@@ -93,7 +93,7 @@ _CAP_NAME = "schedule.step_to_reach_cap"
     _CAP_NAME,
     category=_CATEGORY,
     stage=Stage.CONSTRUCT,
-    tiers=(Tier.T2,),
+    tiers=(Tier.T1,),
     subjects=(Subject.CONFIG,),
     severity=Severity.INFO,
     description=(
@@ -109,14 +109,10 @@ _CAP_NAME = "schedule.step_to_reach_cap"
 def schedule_step_to_reach_cap(subject: WitnessSubject) -> WitnessVerdict:
     """C2 on declared estimates only — the config surface cannot estimate reach."""
     if not _is_cold_diffusion(subject.raw_config):
-        return _not_applicable(_CAP_NAME, Tier.T2, Severity.INFO)
+        return _not_applicable(_CAP_NAME, Tier.T1, Severity.INFO)
     from spectramr.core.metrics.manifold_diagnostics import step_budget_ratio
 
-    levels = [
-        lv
-        for lv in _declared_certification_levels(subject.raw_config)
-        if "delta_hat" in lv and "tau_hat" in lv
-    ]
+    levels = _declared_certification_levels(subject.raw_config, "delta_hat", "tau_hat")
     if not levels:
         return WitnessVerdict(
             witness_name=_CAP_NAME,
@@ -130,7 +126,7 @@ def schedule_step_to_reach_cap(subject: WitnessSubject) -> WitnessVerdict:
             severity=Severity.INFO,
             category=_CATEGORY,
             stage=Stage.CONSTRUCT,
-            tier=Tier.T2,
+            tier=Tier.T1,
         )
     verdicts = [
         (lv.get("t"), step_budget_ratio(float(lv["delta_hat"]), float(lv["tau_hat"])))
@@ -149,7 +145,7 @@ def schedule_step_to_reach_cap(subject: WitnessSubject) -> WitnessVerdict:
             severity=Severity.INFO,
             category=_CATEGORY,
             stage=Stage.CONSTRUCT,
-            tier=Tier.T2,
+            tier=Tier.T1,
         )
     t_worst, v_worst = max(offenders, key=lambda tv: tv[1]["kappa"])
     ill_posed = sum(1 for _, v in offenders if not v["well_posed"])
@@ -166,7 +162,7 @@ def schedule_step_to_reach_cap(subject: WitnessSubject) -> WitnessVerdict:
         severity=Severity.INFO,
         category=_CATEGORY,
         stage=Stage.CONSTRUCT,
-        tier=Tier.T2,
+        tier=Tier.T1,
         yaml_keys=("undersampling.certification",),
         fix_hint="Refine T rather than stride (C2); re-check tau_hat's uncertainty.",
     )
@@ -179,7 +175,7 @@ _DEFECT_NAME = "schedule.tangential_defect_margin"
     _DEFECT_NAME,
     category=_CATEGORY,
     stage=Stage.CONSTRUCT,
-    tiers=(Tier.T3,),
+    tiers=(Tier.T1,),
     subjects=(Subject.CONFIG,),
     severity=Severity.WARNING,
     description=(
@@ -195,14 +191,12 @@ _DEFECT_NAME = "schedule.tangential_defect_margin"
 def schedule_tangential_defect_margin(subject: WitnessSubject) -> WitnessVerdict:
     """C3 on declared estimates: contraction needs theta_t < 1 - kappa_t (2.9)."""
     if not _is_cold_diffusion(subject.raw_config):
-        return _not_applicable(_DEFECT_NAME, Tier.T3)
+        return _not_applicable(_DEFECT_NAME, Tier.T1)
     from spectramr.core.metrics.manifold_diagnostics import step_budget_ratio
 
-    levels = [
-        lv
-        for lv in _declared_certification_levels(subject.raw_config)
-        if "delta_hat" in lv and "tau_hat" in lv and "theta_hat" in lv
-    ]
+    levels = _declared_certification_levels(
+        subject.raw_config, "delta_hat", "tau_hat", "theta_hat"
+    )
     if not levels:
         return WitnessVerdict(
             witness_name=_DEFECT_NAME,
@@ -216,7 +210,7 @@ def schedule_tangential_defect_margin(subject: WitnessSubject) -> WitnessVerdict
             severity=Severity.WARNING,
             category=_CATEGORY,
             stage=Stage.CONSTRUCT,
-            tier=Tier.T3,
+            tier=Tier.T1,
         )
     offenders = []
     for lv in levels:
@@ -235,7 +229,7 @@ def schedule_tangential_defect_margin(subject: WitnessSubject) -> WitnessVerdict
             severity=Severity.WARNING,
             category=_CATEGORY,
             stage=Stage.CONSTRUCT,
-            tier=Tier.T3,
+            tier=Tier.T1,
         )
     t_worst, theta_worst, threshold_worst = max(offenders, key=lambda o: o[1] - o[2])
     return WitnessVerdict(
@@ -251,7 +245,7 @@ def schedule_tangential_defect_margin(subject: WitnessSubject) -> WitnessVerdict
         severity=Severity.WARNING,
         category=_CATEGORY,
         stage=Stage.CONSTRUCT,
-        tier=Tier.T3,
+        tier=Tier.T1,
         yaml_keys=("undersampling.certification",),
         fix_hint=("Reduce delta_t at the failing level or reorder the line removals."),
     )

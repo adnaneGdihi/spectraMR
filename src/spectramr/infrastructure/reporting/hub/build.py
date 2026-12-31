@@ -15,7 +15,13 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
-from spectramr.core.design_tokens import CATEGORICAL, CATEGORICAL_DARK, OVERFLOW
+from spectramr.core.design_tokens import (
+    CATEGORICAL,
+    CATEGORICAL_DARK,
+    ORDINAL_BANDS,
+    ORDINAL_BANDS_DARK,
+    OVERFLOW,
+)
 from spectramr.infrastructure.reporting.dashboard.shell import (
     Section,
     esc,
@@ -27,8 +33,10 @@ from .design import designs
 from .discover import campaigns
 from .harvest import harvest, relpath
 from .interactive import interactive_sections
+from .metric_specs import HEADLINE
 from .mlflow_sync import IDS
 from .pages import ASSETS, CAMPAIGN, DATA, HOME, RUN, SCRIPTS, write_page
+from .paired import compare_campaign, tally
 from .reports import entries_json, find_reports, listing, provenance, report_sections
 from .run_assets import run_assets
 
@@ -79,8 +87,11 @@ def build_hub(root: Path, out: Path, *, run_pages: bool = True, interactive: boo
     ``interactive`` (``reporting.interactive``) adds the per-case plotly views to run pages.
     """
     root, out = root.resolve(), out.resolve()
-    index = harvest(root, out, _write_data(out))
+    sink = _write_data(out)
+    index = harvest(root, out, sink)
+    index["headline"] = [m for m in HEADLINE if m in index["directions"]]
     index["palette"] = {"light": CATEGORICAL, "dark": CATEGORICAL_DARK, "overflow": OVERFLOW}
+    index["bands"] = {"light": ORDINAL_BANDS, "dark": ORDINAL_BANDS_DARK}
     found = [(name, cdir) for name, cdir, _runs, primary in campaigns(root) if primary]
     reports = find_reports(found)
     index["campaigns"] = designs(root, index["runs"], out)
@@ -88,6 +99,7 @@ def build_hub(root: Path, out: Path, *, run_pages: bool = True, interactive: boo
         meta["page"] = campaign_page_name(name)
         meta["reports"] = [e["page"] for e in reports if e["campaign"] == name]
     index["reports"] = entries_json(reports)
+    _compare(index, out, sink)
     assets, captions = {}, {}
     for r in index["runs"]:
         if r.get("dir"):
@@ -163,6 +175,17 @@ def build_hub(root: Path, out: Path, *, run_pages: bool = True, interactive: boo
             )
     _reports(out, reports, index, prov, found)
     return home
+
+
+def _compare(index: dict, out: Path, sink: Callable[[str, str, dict], None]) -> None:
+    """Pair every campaign's arms with their baselines; the rows load only where they are read."""
+    for i, (name, meta) in enumerate(index["campaigns"].items()):
+        members = [r for r in index["runs"] if r["campaign"] == name]
+        folders = compare_campaign(members, index["tests"], meta["ref"], out)
+        meta["tally"] = {v: tally(c["rows"]) for v, c in folders.items()}
+        if folders:
+            meta["paired"] = f"p{i}"
+            sink("paired", meta["paired"], folders)
 
 
 def _reports(

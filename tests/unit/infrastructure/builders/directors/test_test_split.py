@@ -15,13 +15,30 @@ ARM = "ei_multicoil_m4raw_r4"
 
 
 @pytest.fixture(scope="module")
-def config():
+def arm():
+    """The arm as committed: its test side is carved from one manifest's ``split_hint``."""
     from tests.fixtures.self_supervised_batches import load_arm
 
     return load_arm(ARM)
 
 
-def test_arm_declares_its_test_set(config):
+@pytest.fixture(scope="module")
+def config(arm):
+    """The arm with one manifest per split, so ``source.test_index_path`` names the test set."""
+    source = arm.data.source.model_copy(
+        update={
+            "index_path": "train.json",
+            "validation_index_path": "val.json",
+            "test_index_path": "test.json",
+        }
+    )
+    data = arm.data.model_copy(update={"source": source, "enable_test_split": False})
+    return arm.model_copy(update={"data": data})
+
+
+def test_arm_declares_its_test_set(arm, config):
+    assert arm.data.enable_test_split
+    assert declares_test_set(arm)
     assert declares_test_set(config)
 
 
@@ -130,7 +147,7 @@ def test_the_test_loader_scores_one_slice_per_batch(config, monkeypatch):
     }
 
 
-def test_a_hint_test_side_is_pinned_by_its_subjects(config, tmp_path):
+def test_a_hint_test_side_is_pinned_by_its_subjects(arm, tmp_path):
     """``split.type: manifest`` + ``enable_test_split``: the test pass is the hint's test side."""
     from tests.utils.manifest_v1 import build_m4raw_manifest
 
@@ -138,16 +155,20 @@ def test_a_hint_test_side_is_pinned_by_its_subjects(config, tmp_path):
         ("train", "train", "val", "test", "test"), start=1
     )]
     manifest = build_m4raw_manifest(tmp_path, files)
-    source = config.data.source.model_copy(
-        update={"index_path": str(manifest), "validation_index_path": None, "test_index_path": None}
+    # The arm itself declares `split.type: manifest` + `enable_test_split`; only the file differs.
+    source = arm.data.source.model_copy(update={"index_path": str(manifest)})
+    capped_loader = arm.validation.loader.model_copy(update={"num_batches": 3, "num_samples": 9})
+    arm = arm.model_copy(
+        update={
+            "data": arm.data.model_copy(update={"source": source}),
+            "validation": arm.validation.model_copy(update={"loader": capped_loader}),
+        }
     )
-    split = config.data.split.model_copy(update={"type": "manifest"})
-    data = config.data.model_copy(
-        update={"source": source, "split": split, "enable_test_split": True}
-    )
-    arm = config.model_copy(update={"data": data})
     assert declares_test_set(arm)
-    pinned = config_for_test_split(arm).data
+    test_config = config_for_test_split(arm)
+    loader = test_config.validation.loader
+    assert (loader.num_batches, loader.num_samples) == (None, None)
+    pinned = test_config.data
     assert pinned.split.type == "subjects"
     assert sorted(pinned.split.val_subjects) == ["2022061004", "2022061005"]
     assert pinned.enable_test_split is False

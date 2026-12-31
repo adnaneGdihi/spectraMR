@@ -53,6 +53,7 @@ class ResumeResult:
     reason: str
     #: The loader position the file recorded; None for files written before it was.
     data_position: dict[str, int] | None = None
+    condition_controller: dict[str, Any] | None = None
 
 
 def _gate(checkpoint_cfg: Any, name: str) -> bool:
@@ -171,7 +172,8 @@ def resume(
     horizon = ExitStack()
     try:
         logger.info("Loading checkpoint: %s", path)
-        state = codecs.read(path)
+        record: dict[str, Any] = codecs.read(path)
+        state = record
         meta = state["meta"]
         check_seed_record(meta, path, validate_only=validate_only)
         check_chain_device(meta, pipeline, path, validate_only=validate_only)
@@ -276,6 +278,7 @@ def resume(
             early_stopping=state.get("early_stopping"),
             reason=meta["reason"],
             data_position=meta.get("data_position"),
+            condition_controller=record.get("condition_controller"),
         )
     except Exception as exc:
         # The file and the type are part of the message: str(KeyError(0)) is a bare "0" (#2902).

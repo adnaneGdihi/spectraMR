@@ -9,7 +9,6 @@ from spectramr.pipelines.training.loop.context import LoopContext
 from spectramr.pipelines.training.loop.csv_columns import lr_column_name
 from spectramr.pipelines.training.loop.csv_rows import (
     _CsvRowSink,
-    classify_discarded_keys,
     host_logged_scalars,
     read_scheduler_lr,
 )
@@ -106,38 +105,16 @@ def log_train_row(ctx: LoopContext, iteration) -> None:
             new_discarded = discarded - csv_discarded_keys_warned
             if new_discarded:
                 csv_discarded_keys_warned |= new_discarded
-                # Classify, do NOT suppress. Every discarded key is still
-                # named and still warned about, because every one of them IS
-                # being thrown away -- that statement stays true for the
-                # executor aliases too. What the split adds is the ability
-                # to tell a DECIDED exclusion from a resolver disagreement,
-                # which is the difference between a known cost and a bug. An
-                # allowlist that silenced them would instead become a second,
-                # unaudited owner of "which keys are known duplicates".
-                known_aliases, unexplained = classify_discarded_keys(new_discarded)
-                # A decided exclusion is reported, at info; only a resolver
-                # disagreement is a warning (non-negotiable 4).
-                emit = logger.warning if unexplained else logger.info
-                emit(
+                logger.warning(
                     "[Pipeline] %d computed value(s) have no column in "
                     "%s and are being DISCARDED: %s. The header is built "
                     "from the config at startup, so this means the header "
                     "resolver and the loop disagree -- the value is measured "
-                    "and then thrown away. Columns present: %d."
-                    "%s",
+                    "and then thrown away. Columns present: %d.",
                     len(new_discarded),
                     getattr(csv_file, "name", csv_file),
                     sorted(new_discarded),
                     len(csv_fieldnames),
-                    (
-                        f" Of these, {known_aliases} are known step-executor "
-                        f"aliases of a strategy-stamped total that IS in the "
-                        f"header (no data is lost; excluded on purpose -- see "
-                        f"_EXECUTOR_ALIAS_KEYS), leaving {unexplained} "
-                        f"unexplained."
-                        if known_aliases
-                        else ""
-                    ),
                 )
 
             try:

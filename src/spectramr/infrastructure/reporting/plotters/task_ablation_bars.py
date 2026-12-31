@@ -32,8 +32,8 @@ import pandas as pd
 from matplotlib.patches import Patch
 
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.palette import INK, MUTED, REFERENCE, RULE, SERIES
 from spectramr.infrastructure.reporting.style import (
-    colour_for,
     panel_label,
     pretty_label,
     save_figure,
@@ -44,15 +44,17 @@ _LETTERS = "abcdefghijklmnopqrstuvwxyz"
 _REQUIRED_COLS = frozenset({"family", "role", "arm", "metric", "value"})
 
 
-# method / ablation / baseline are not registered method names, so colour_for
-# returns the Okabe-Ito fallback at these distinct indices (blue / vermilion /
-# green). ``baseline`` overlays external pretrained baselines (Task 8).
-_ROLE_FALLBACK: dict[str, int] = {"method": 5, "ablation": 6, "baseline": 2}
+# The method carries the colour; what it is compared with stays quiet.
+_ROLE_COLOURS: dict[str, str] = {
+    "method": SERIES,
+    "ablation": "#A9C4E4",
+    "baseline": REFERENCE,
+}
 
 
 def _role_colour(role: str) -> str:
-    """Deterministic role colour, routed through the style palette (SSOT)."""
-    return colour_for(f"__role_{role}", fallback_index=_ROLE_FALLBACK.get(role, 4))
+    """Bar colour of an arm's role; an unlisted role is drawn as a method."""
+    return _ROLE_COLOURS.get(role, SERIES)
 
 
 def _family_sort_key(family: str) -> tuple[int, str]:
@@ -156,9 +158,9 @@ def make(
             if arm in degenerate:
                 any_degenerate = True
                 bars[xi].set_hatch("////")
-                bars[xi].set_edgecolor("#333333")
+                bars[xi].set_edgecolor(INK)
                 bars[xi].set_linewidth(0.6)
-        ax.axhline(0.0, color="#999999", lw=0.5)  # visible zero line for negative PSNR
+        ax.axhline(0.0, color=REFERENCE, lw=0.5)  # visible zero line for negative PSNR
         ax.set_ylabel(pretty_label(metric))
         direction = "lower = better" if metric in lower_is_better else "higher = better"
         ax.text(
@@ -168,8 +170,8 @@ def make(
             transform=ax.transAxes,
             ha="right",
             va="bottom",
-            fontsize=5,
-            color="#666666",
+            fontsize="small",
+            color=MUTED,
         )
         panel_label(ax, _LETTERS[i])
 
@@ -183,7 +185,7 @@ def make(
         fam = _arm_family[arm]
         if prev_family is not None and fam != prev_family:
             for ax in axes:
-                ax.axvline(xi - 0.5, color="#dddddd", lw=0.6, zorder=0)
+                ax.axvline(xi - 0.5, color=RULE, lw=0.6, zorder=0)
             _family_header(top, group_start, xi - 1, prev_family)
             group_start = xi
         prev_family = fam
@@ -193,7 +195,7 @@ def make(
     bottom.set_xticks(x)
     notes = {a: n for a, n in (run_notes or {}).items() if a in arm_order}
     labels = [f"{_arm_label(a)} ‡" if a in notes else _arm_label(a) for a in arm_order]
-    bottom.set_xticklabels(labels, rotation=90, fontsize=5)
+    bottom.set_xticklabels(labels, rotation=90)
     footnotes = [f"‡ {_arm_label(a)}: {n}." for a, n in notes.items()]
     footnotes += [f"Not plotted: {_arm_label(a)} ({n})." for a, n in (excluded_runs or {}).items()]
     bottom.set_xlim(-0.7, len(arm_order) - 0.3)
@@ -206,11 +208,11 @@ def make(
         handles.append(Patch(facecolor=_role_colour("baseline"), label="baseline"))
     if any_degenerate:
         handles.append(
-            Patch(facecolor="#ffffff", edgecolor="#333333", hatch="////", label="degenerate output")
+            Patch(facecolor="#ffffff", edgecolor=INK, hatch="////", label="degenerate output")
         )
 
     if title:
-        fig.suptitle(title, fontsize=9, fontweight="bold", y=0.985)
+        fig.suptitle(title, fontweight="bold", y=0.985)
     # Reserve a strip below the tick labels for the status footnotes, one line
     # each, kept clear of the provenance stamp along the bottom edge.
     foot_h = 0.03 + 0.02 * len(footnotes) if footnotes else 0.0
@@ -223,10 +225,9 @@ def make(
         bbox_to_anchor=(0.5, 0.945),
         ncol=len(handles),
         frameon=False,
-        fontsize=6,
     )
     if footnotes:
-        fig.text(0.01, 0.025, "\n".join(footnotes), ha="left", va="bottom", fontsize=5)
+        fig.text(0.01, 0.025, "\n".join(footnotes), ha="left", va="bottom", fontsize="small")
     if metadata is not None:
         stamp_figure(fig, metadata)
 
@@ -252,7 +253,6 @@ def _family_header(ax, i0: int, i1: int, family: str) -> None:
         transform=ax.get_xaxis_transform(),
         ha="center",
         va="bottom",
-        fontsize=6,
         fontweight="bold",
-        color="#333333",
+        color=INK,
     )

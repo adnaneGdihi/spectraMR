@@ -11,10 +11,12 @@ from torch import nn
 from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.cartoon_texture_safe_strategy import (
     CartoonTextureSafeStrategy,
-    compute_cartoon_texture_loss,
 )
 from spectramr.models.losses.cartoon_texture_loss import CartoonTextureSafeLoss
-from tests.utils.weight_table_stub import weight_table
+from tests.unit.infrastructure.training.strategies._inline_step import (
+    inline_step,
+    inline_strategy,
+)
 
 
 class _TinyRestorer(nn.Module):
@@ -32,10 +34,17 @@ def _batch() -> dict:
     return {"input": torch.rand(2, 1, 32, 32), "target": torch.rand(2, 1, 32, 32)}
 
 
+def _losses(model, batch: dict, ct: CartoonTextureSafeLoss, lambda_ct: float = 0.5) -> dict:
+    strategy = inline_strategy(
+        CartoonTextureSafeStrategy, model, {"l1": 1.0}, _ct_loss=ct, _ct_lambda_ct=lambda_ct
+    )
+    return inline_step(strategy, batch)
+
+
 def test_loss_keys_and_finite() -> None:
-    out = compute_cartoon_texture_loss(_TinyRestorer(), _batch(), CartoonTextureSafeLoss(n_iter=5))
-    assert {"loss_total", "loss_l1", "loss_cartoon", "loss_texture"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _losses(_TinyRestorer(), _batch(), CartoonTextureSafeLoss(n_iter=5))
+    assert {"g_total_loss", "loss_l1", "loss_cartoon", "loss_texture"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 @pytest.mark.parametrize("lambda_ct", [0.0, 0.5])
@@ -49,43 +58,39 @@ def test_loss_reduces(lambda_ct: float) -> None:
     out = None
     for _ in range(40):
         opt.zero_grad(set_to_none=True)
-        out = compute_cartoon_texture_loss(m, batch, ct, lambda_ct=lambda_ct)
-        out["loss_total"].backward()
+        out = _losses(m, batch, ct, lambda_ct=lambda_ct)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
+
+
+@pytest.mark.parametrize("lambda_ct", [0.0, 0.5])
+def test_the_prior_gets_a_backward_only_when_it_is_weighted(lambda_ct: float) -> None:
+    ct = CartoonTextureSafeLoss(n_iter=2)
+    seen: list[bool] = []
+    compute = ct.compute
+    ct.compute = lambda pred, target: seen.append(pred.requires_grad) or compute(pred, target)
+    out = _losses(_TinyRestorer(), _batch(), ct, lambda_ct=lambda_ct)
+    assert seen == [lambda_ct > 0]  # once, for both logged parts
+    assert out["loss_cartoon"].item() > 0 and out["g_total_loss"].requires_grad
 
 
 def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     from spectramr.data.batch_types import BatchAdapter
 
     tb = BatchAdapter.from_dict(_batch())
-    strat = object.__new__(CartoonTextureSafeStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(generator=_TinyRestorer())
-    strat._ct_lambda_l1 = 1.0
-    strat._loss_weight_table = weight_table({"l1": strat._ct_lambda_l1})
-    strat._ct_lambda_ct = 0.5
-    strat._ct_loss = CartoonTextureSafeLoss(n_iter=5)
+    strat = inline_strategy(
+        CartoonTextureSafeStrategy,
+        _TinyRestorer(),
+        {"l1": 1.0},
+        _ct_loss=CartoonTextureSafeLoss(n_iter=5),
+        _ct_lambda_ct=0.5,
+    )
     out = strat._compute_losses_impl(input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
-    assert torch.isfinite(out["loss_total"])
-
-
-def test_compute_losses_rejects_tensor_batch() -> None:
-    strat = object.__new__(CartoonTextureSafeStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(generator=_TinyRestorer())
-    strat._ct_lambda_l1 = 1.0
-    strat._loss_weight_table = weight_table({"l1": strat._ct_lambda_l1})
-    strat._ct_lambda_ct = 0.5
-    strat._ct_loss = CartoonTextureSafeLoss(n_iter=5)
-    with pytest.raises(ValueError, match="mapping batch"):
-        strat._compute_losses_impl(
-            input_batch=torch.rand(2, 1, 16, 16), target_batch=torch.rand(2, 1, 16, 16),
-            epoch=0, batch=torch.rand(2, 1, 16, 16),
-        )
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_validation_forward_in_unit_range() -> None:

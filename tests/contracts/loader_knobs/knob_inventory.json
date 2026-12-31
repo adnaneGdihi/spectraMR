@@ -7,13 +7,13 @@
   {
    "name": "data.loader.batch_size",
    "schema": {
-    "where": "src/spectramr/config/schemas/data/loader.py:61",
+    "where": "src/spectramr/config/schemas/data/loader.py:66",
     "token": "    batch_size:"
    },
    "default": 4,
    "readers": [
     {
-     "where": "src/spectramr/data/builders/queue_config.py:146",
+     "where": "src/spectramr/data/builders/queue_config.py:142",
      "token": "batch_size = config.loader.batch_size"
     }
    ],
@@ -22,13 +22,13 @@
   {
    "name": "data.loader.num_workers",
    "schema": {
-    "where": "src/spectramr/config/schemas/data/loader.py:63",
+    "where": "src/spectramr/config/schemas/data/loader.py:68",
     "token": "    num_workers:"
    },
    "default": 4,
    "readers": [
     {
-     "where": "src/spectramr/infrastructure/training/builders/data_builder.py:99",
+     "where": "src/spectramr/infrastructure/training/builders/data_builder.py:115",
      "token": "num_workers = data_config.loader.num_workers"
     },
     {
@@ -40,7 +40,7 @@
      "token": "train = clamp_worker_count(declared_train"
     },
     {
-     "where": "src/spectramr/data/builders/queue_config.py:147",
+     "where": "src/spectramr/data/builders/queue_config.py:143",
      "token": "num_workers = config.loader.num_workers"
     }
    ],
@@ -49,7 +49,7 @@
   {
    "name": "data.loader.reserved_cores",
    "schema": {
-    "where": "src/spectramr/config/schemas/data/loader.py:81",
+    "where": "src/spectramr/config/schemas/data/loader.py:82",
     "token": "    reserved_cores:"
    },
    "default": 2,
@@ -59,7 +59,7 @@
      "token": "reserved = int(data_config.loader.reserved_cores)"
     },
     {
-     "where": "src/spectramr/core/worker_policy.py:128",
+     "where": "src/spectramr/core/worker_policy.py:127",
      "token": "usable = max(1, share - reserved_cores)"
     }
    ],
@@ -68,7 +68,7 @@
   {
    "name": "data.loader.persistent_workers",
    "schema": {
-    "where": "src/spectramr/config/schemas/data/loader.py:94",
+    "where": "src/spectramr/config/schemas/data/loader.py:95",
     "token": "    persistent_workers:"
    },
    "default": true,
@@ -82,7 +82,7 @@
      "token": "persistent_train=persistent and train.workers > 0"
     },
     {
-     "where": "src/spectramr/data/builders/queue_config.py:157",
+     "where": "src/spectramr/data/builders/queue_config.py:153",
      "token": "persistent_workers = config.loader.persistent_workers"
     }
    ],
@@ -91,7 +91,7 @@
   {
    "name": "data.loader.prefetch_factor",
    "schema": {
-    "where": "src/spectramr/config/schemas/data/loader.py:102",
+    "where": "src/spectramr/config/schemas/data/loader.py:104",
     "token": "    prefetch_factor:"
    },
    "default": "auto",
@@ -101,7 +101,7 @@
      "token": "prefetch_factor=resolve_plain_prefetch(data_config.loader.prefetch_factor)"
     },
     {
-     "where": "src/spectramr/data/builders/queue_config.py:156",
+     "where": "src/spectramr/data/builders/queue_config.py:152",
      "token": "prefetch_factor = config.loader.prefetch_factor"
     },
     {
@@ -114,7 +114,7 @@
   {
    "name": "data.loader.multiprocessing_context",
    "schema": {
-    "where": "src/spectramr/config/schemas/data/loader.py:135",
+    "where": "src/spectramr/config/schemas/data/loader.py:139",
     "token": "    multiprocessing_context:"
    },
    "default": "forkserver",
@@ -124,11 +124,11 @@
      "token": "data_config.loader.multiprocessing_context"
     },
     {
-     "where": "src/spectramr/data/builders/queue_config.py:184",
+     "where": "src/spectramr/data/builders/queue_config.py:180",
      "token": "multiprocessing_context=config.loader.multiprocessing_context"
     },
     {
-     "where": "src/spectramr/core/dataloader_workers.py:77",
+     "where": "src/spectramr/core/dataloader_workers.py:46",
      "token": "if multiprocessing_context not in MULTIPROCESSING_CONTEXTS"
     }
    ],
@@ -137,7 +137,7 @@
   {
    "name": "data.loader.worker_timeout_s",
    "schema": {
-    "where": "src/spectramr/config/schemas/data/loader.py:145",
+    "where": "src/spectramr/config/schemas/data/loader.py:147",
     "token": "    worker_timeout_s:"
    },
    "default": 1800.0,
@@ -147,11 +147,11 @@
      "token": "data_config.loader.worker_timeout_s"
     },
     {
-     "where": "src/spectramr/data/builders/queue_config.py:185",
+     "where": "src/spectramr/data/builders/queue_config.py:181",
      "token": "worker_timeout_s=config.loader.worker_timeout_s"
     },
     {
-     "where": "src/spectramr/core/dataloader_workers.py:82",
+     "where": "src/spectramr/core/dataloader_workers.py:51",
      "token": "if not worker_timeout_s >= 0"
     }
    ],
@@ -160,7 +160,7 @@
   {
    "name": "data.loader.pin_memory",
    "schema": {
-    "where": "src/spectramr/config/schemas/data/loader.py:155",
+    "where": "src/spectramr/config/schemas/data/loader.py:167",
     "token": "    pin_memory:"
    },
    "default": true,
@@ -174,7 +174,7 @@
      "token": "wanted = bool(data_config.loader.pin_memory) if requested is None else bool(requested)"
     },
     {
-     "where": "src/spectramr/data/builders/queue_config.py:153",
+     "where": "src/spectramr/data/builders/queue_config.py:149",
      "token": "pin_memory = config.loader.pin_memory"
     }
    ],
@@ -183,7 +183,7 @@
   {
    "name": "data.loader.device_prefetch",
    "schema": {
-    "where": "src/spectramr/config/schemas/data/loader.py:120",
+    "where": "src/spectramr/config/schemas/data/loader.py:122",
     "token": "    device_prefetch: int = Field("
    },
    "default": 0,
@@ -198,7 +198,7 @@
   {
    "name": "validation.loader.device_prefetch",
    "schema": {
-    "where": "src/spectramr/config/schemas/validation.py:195",
+    "where": "src/spectramr/config/schemas/validation.py:184",
     "token": "    device_prefetch: int = Field("
    },
    "default": 0,
@@ -208,7 +208,7 @@
      "token": "val_device_prefetch=validate_device_prefetch("
     },
     {
-     "where": "src/spectramr/pipelines/training/validation/loop.py:88",
+     "where": "src/spectramr/pipelines/training/validation/loop.py:117",
      "token": "vp._device_prefetch,"
     }
    ],
@@ -217,7 +217,7 @@
   {
    "name": "validation.loader.num_workers",
    "schema": {
-    "where": "src/spectramr/config/schemas/validation.py:115",
+    "where": "src/spectramr/config/schemas/validation.py:112",
     "token": "class ValidationLoaderConfigSchema"
    },
    "default": 0,
@@ -236,13 +236,13 @@
   {
    "name": "validation.loader.batch_size",
    "schema": {
-    "where": "src/spectramr/config/schemas/validation.py:132",
+    "where": "src/spectramr/config/schemas/validation.py:129",
     "token": "    batch_size: int | None"
    },
    "default": null,
    "readers": [
     {
-     "where": "src/spectramr/infrastructure/training/builders/data_builder.py:85",
+     "where": "src/spectramr/infrastructure/training/builders/data_builder.py:99",
      "token": "_val_bs = val_cfg.loader.batch_size"
     },
     {
@@ -272,11 +272,11 @@
      "token": "director.patch_plan = plan_patch("
     },
     {
-     "where": "src/spectramr/data/builders/queue_config.py:145",
+     "where": "src/spectramr/data/builders/queue_config.py:141",
      "token": "patch_size = resolved_loader_patch(config.sampling, patch_size)"
     },
     {
-     "where": "src/spectramr/data/collation/strategy_selector.py:364",
+     "where": "src/spectramr/data/collation/strategy_selector.py:367",
      "token": "patch_size = declared_patch_size(sampling, \"collation\")"
     }
    ],
@@ -291,11 +291,11 @@
    "default": 8,
    "readers": [
     {
-     "where": "src/spectramr/config/schemas/data/data_rules.py:182",
+     "where": "src/spectramr/config/schemas/data/data_rules.py:199",
      "token": "samples_per_volume=data.sampling.samples_per_volume"
     },
     {
-     "where": "src/spectramr/data/builders/queue_config.py:139",
+     "where": "src/spectramr/data/builders/queue_config.py:135",
      "token": "samples_per_volume = train_mode.sampler.samples_per_volume"
     }
    ],
@@ -310,11 +310,11 @@
    "default": 200,
    "readers": [
     {
-     "where": "src/spectramr/config/schemas/data/data_rules.py:183",
+     "where": "src/spectramr/config/schemas/data/data_rules.py:200",
      "token": "queue_length=data.sampling.queue_length"
     },
     {
-     "where": "src/spectramr/data/builders/queue_config.py:140",
+     "where": "src/spectramr/data/builders/queue_config.py:136",
      "token": "queue_length = train_mode.sampler.queue_length"
     }
    ]
@@ -328,7 +328,7 @@
    "default": "uniform",
    "readers": [
     {
-     "where": "src/spectramr/data/builders/queue_config.py:162",
+     "where": "src/spectramr/data/builders/queue_config.py:158",
      "token": "sampler_type = train_mode.sampler.type"
     },
     {
@@ -336,7 +336,7 @@
      "token": "queue_config.sampler_type == \"full\""
     },
     {
-     "where": "src/spectramr/data/plane/sampler_factory.py:89",
+     "where": "src/spectramr/data/plane/sampler_factory.py:86",
      "token": "if stype not in PATCH_SAMPLER_TYPES"
     }
    ],
@@ -351,7 +351,7 @@
    "default": 4,
    "readers": [
     {
-     "where": "src/spectramr/data/builders/queue_config.py:139",
+     "where": "src/spectramr/data/builders/queue_config.py:135",
      "token": "samples_per_volume = train_mode.sampler.samples_per_volume"
     }
    ],
@@ -366,7 +366,7 @@
    "default": 100,
    "readers": [
     {
-     "where": "src/spectramr/data/builders/queue_config.py:140",
+     "where": "src/spectramr/data/builders/queue_config.py:136",
      "token": "queue_length = train_mode.sampler.queue_length"
     }
    ]
@@ -395,7 +395,7 @@
    "default": null,
    "readers": [
     {
-     "where": "src/spectramr/data/builders/queue_config.py:163",
+     "where": "src/spectramr/data/builders/queue_config.py:159",
      "token": "sampler_label_name = train_mode.sampler.label_name"
     },
     {
@@ -413,7 +413,7 @@
    "default": null,
    "readers": [
     {
-     "where": "src/spectramr/data/builders/queue_config.py:164",
+     "where": "src/spectramr/data/builders/queue_config.py:160",
      "token": "sampler_label_probabilities = train_mode.sampler.label_probabilities"
     },
     {
@@ -431,7 +431,7 @@
    "default": null,
    "readers": [
     {
-     "where": "src/spectramr/data/builders/queue_config.py:165",
+     "where": "src/spectramr/data/builders/queue_config.py:161",
      "token": "sampler_probability_map = train_mode.sampler.probability_map"
     },
     {

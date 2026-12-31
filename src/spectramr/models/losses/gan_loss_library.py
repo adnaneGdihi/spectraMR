@@ -8,7 +8,7 @@ import enum
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import torch
 import torch.nn.functional as F
@@ -16,6 +16,7 @@ from torch import autograd, nn
 
 from spectramr.core.compute_device import resolve_torch_device
 from spectramr.core.metrics.diagnostic_columns import GP_NORM_COLUMN
+from spectramr.models.losses.elementary import shared_loss
 
 # Import SSOT Perceptual Loss
 from spectramr.models.losses.perceptual_loss import PerceptualLoss, rss_magnitude
@@ -1144,3 +1145,8 @@ def get_gan_loss(
         return strategy.compute_generator_loss(fake_outputs, real_outputs_d=real_outputs)
 
     return d_loss, (g_loss_relativistic if isinstance(strategy, RALSGANLoss) else g_loss)
+
+
+def shared_gan_loss(name: str) -> AdversarialLossStrategy:
+    """The shared instance of a registered adversarial loss, typed by its interface."""
+    return cast("AdversarialLossStrategy", shared_loss(name))

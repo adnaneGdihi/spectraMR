@@ -1,10 +1,6 @@
-"""``LossConfigSchema``'s domain lists, and the keys that used to vanish.
+"""``LossConfigSchema``'s domain lists, and the refusal of every key it does not know.
 
-This class is ``extra="ignore"``. That is load-bearing for the legacy keys other
-migrations own, and it was catastrophic for the loss LISTS: an invented or
-misspelled ``*_losses`` key was dropped in silence, ``uses_list_based_losses``
-stayed False, the "output_domain required" validator never fired, and the arm
-trained its default objective while advertising another one.
+A dropped key trains another objective than the config states.
 """
 
 from __future__ import annotations
@@ -65,7 +61,7 @@ class TestUndeclaredLossListsRaise:
             )
         msg = str(exc.value)
         assert "custom_losses" in msg
-        assert "silently discarded" in msg
+        assert "no entry in it would be trained" in msg
 
     def test_the_message_names_the_legal_lists(self) -> None:
         """A rejection that does not say where the entries go is worse than the
@@ -82,12 +78,54 @@ class TestUndeclaredLossListsRaise:
         )
         assert cfg.image_losses[0].name == "l1"
 
-    def test_non_loss_extra_keys_are_still_ignored(self) -> None:
-        """The guard is scoped to the ``*_losses`` suffix. Flipping the whole
-        class to ``extra='forbid'`` is a separate, larger migration (backlog
-        W8) and would reject legacy keys this phase does not own."""
-        cfg = LossConfigSchema(policy={"output_domain": "image"}, some_legacy_knob=3)
-        assert not hasattr(cfg, "some_legacy_knob")
+    @pytest.mark.parametrize("value", [3, {"lambda_x": 1.0}, None])
+    def test_any_other_unknown_key_is_refused_by_name(self, value: object) -> None:
+        with pytest.raises(ValidationError, match="has no setting 'nonsense'"):
+            LossConfigSchema(policy={"output_domain": "image"}, nonsense=value)
+
+
+#: A misspelled key of each block, and the key meant.
+_MISSPELLED = {
+    "reconstruction": ("lambda_ssmi", "lambda_ssim"),
+    "gan": ("lambda_advv", "lambda_adv"),
+    "diffusion": ("samplr", "sampler"),
+    "latent": ("lambda_kll", "lambda_kl"),
+    "physics": ("lambda_bloch_residul", "lambda_bloch_residual"),
+    "pinn": ("enable_pinn_dcc", "enable_pinn_dc"),
+    "ssl": ("lambda_contrastve", "lambda_contrastive"),
+    "evidential": ("lambda_evidentiall", "lambda_evidential"),
+    "spatial": ("lambda_hyperelastic_jacobean", "lambda_hyperelastic_jacobian"),
+    "composed": ("normalise_total", "normalize_total"),
+    "metrics": ("compute_ssmi", "compute_ssim"),
+    "policy": ("output_domian", "output_domain"),
+}
+
+
+class TestUnknownKeysBelowLosses:
+    """A misspelled weight inside a block used to load, and its term trained at the default."""
+
+    @pytest.mark.parametrize("block", _MISSPELLED)
+    def test_each_block_names_the_key_and_the_closest_one(self, block: str) -> None:
+        wrong, right = _MISSPELLED[block]
+        with pytest.raises(ValidationError) as exc:
+            LossConfigSchema(**{block: {wrong: 1}})
+        assert exc.value.errors()[0]["loc"] == (block,)
+        assert f"no setting {wrong!r} (did you mean {right!r}?)" in str(exc.value)
+
+    @pytest.mark.parametrize("home", ["image_losses", "composed"])
+    def test_an_entry_of_a_list_is_checked_too(self, home: str) -> None:
+        entries = [{"name": "l1", "weightt": 5.0}]
+        losses = {home: entries if home == "image_losses" else {"components": entries}}
+        with pytest.raises(ValidationError, match=r"'weightt' \(did you mean 'weight'\?\)"):
+            LossConfigSchema(policy={"output_domain": "image"}, **losses)
+
+    def test_every_block_has_a_case_here(self) -> None:
+        nested = {
+            name
+            for name, field in LossConfigSchema.model_fields.items()
+            if "Config" in str(field.annotation) and not name.endswith("_losses")
+        }
+        assert nested == set(_MISSPELLED)
 
 
 class TestLatentLosses:
@@ -291,12 +329,8 @@ class TestComposedComponentsUseTheSameActivationRule:
 class TestReconstructionRetiredSpellingsRaise:
     """#421: the eight keys retired out of `losses.reconstruction` must RAISE.
 
-    `ReconstructionLossesConfig` is ``extra="ignore"``. Without the
-    ``reject_renamed_keys("losses.reconstruction")`` mount these keys would not
-    be retired -- they would be silently swallowed, and an author would keep
-    writing them while training at the schema default. That is the exact
-    "stops working AND stops being visible" outcome the renames module docstring
-    calls strictly worse than leaving the ambiguity in place.
+    Without the ``reject_renamed_keys("losses.reconstruction")`` mount they would be
+    refused as unknown keys, without the path that replaced them.
 
     The mount is on `ReconstructionLossesConfig` rather than `LossConfigSchema`
     because `renames_for_block` selects records by `mount_path`, and these keys

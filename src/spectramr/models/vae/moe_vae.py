@@ -15,6 +15,8 @@ contrast it is seeing. It therefore does not declare
 Reference:
     [1] N. Shazeer *et al.*, "Outrageously large neural networks: the
         sparsely-gated mixture-of-experts layer," ICLR 2017.
+    [2] W. Fedus, B. Zoph, N. Shazeer, "Switch Transformers: Scaling to trillion
+        parameter models with simple and efficient sparsity," JMLR 23(120), 2022.
 """
 
 from __future__ import annotations
@@ -81,6 +83,8 @@ class MoEVAE(nn.Module):
         latent_dim: Gaussian latent width.
         hidden: Trunk / expert channel width.
         pooled_size: Spatial size pooled to before the latent heads.
+        load_balance_weight: Weight ``alpha`` of the load-balance term in the objective;
+            0.01 is the Switch Transformer value for this same loss [2].
     """
 
     def __init__(
@@ -91,8 +95,11 @@ class MoEVAE(nn.Module):
         latent_dim: int = 64,
         hidden: int = 128,
         pooled_size: int = 4,
+        load_balance_weight: float = 0.01,
     ) -> None:
         super().__init__()
+        if load_balance_weight < 0:
+            raise ValueError(f"load_balance_weight must be >= 0, got {load_balance_weight}")
         if num_experts < 2:
             raise ValueError(f"moe_vae requires num_experts >= 2, got {num_experts}")
 
@@ -102,6 +109,7 @@ class MoEVAE(nn.Module):
         self.latent_dim = latent_dim
         self.hidden = hidden
         self.pooled_size = pooled_size
+        self.load_balance_weight = float(load_balance_weight)
         feature_dim = hidden * pooled_size * pooled_size
 
         self.encoder = trunk_encoder(in_channels, hidden)
@@ -145,7 +153,7 @@ class MoEVAE(nn.Module):
         Returns a dict consumed by ``VAETrainingStrategy``:
             ``reconstruction`` — ``x_hat``;
             ``kl_override`` — the standard-normal KL (batch-mean scalar);
-            ``aux_loss`` — the load-balance term (>= 1.0 at uniform load).
+            ``aux_loss`` — ``load_balance_weight`` times the load-balance term.
 
         The Gaussian latent here *does* have a (mu, logvar), but we route KL
         via ``kl_override`` so the load-balance ``aux_loss`` travels with it
@@ -163,14 +171,14 @@ class MoEVAE(nn.Module):
                 dec = self.experts[k](z[mask])
                 if dec.shape[-2:] != out_hw:
                     dec = F.interpolate(dec, size=out_hw, mode="bilinear", align_corners=False)
-                x_hat[mask] = dec
+                x_hat[mask] = dec.to(x_hat.dtype)  # autocast decodes in half
 
         # Straight-through scaling so the routing gradient reaches the gate.
         gv = gate_val.view(-1, 1, 1, 1)
         x_hat = x_hat * gv + (x_hat * (1.0 - gv)).detach()
 
         kl = self.kl_standard_normal(mu, logvar)
-        aux_loss = self.router.load_balance_loss(k_star, gate_probs)
+        aux_loss = self.load_balance_weight * self.router.load_balance_loss(k_star, gate_probs)
         # NB: deliberately omit mu/logvar so the strategy's Gaussian-KL path
         # contributes ~0 (zeros) and KL is counted exactly once via kl_override.
         return {

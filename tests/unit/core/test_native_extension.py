@@ -153,3 +153,74 @@ def test_op_raises_when_the_build_lacks_the_entry_point(monkeypatch) -> None:
     monkeypatch.setattr(importlib, "import_module", lambda name: SimpleNamespace())
     with pytest.raises(ImportError, match=r"^the flip runs but .* lacks \['op'\]"):
         native_extension.op("the flip runs")
+
+
+def test_the_installed_library_is_named_with_its_solver_count() -> None:
+    """Two builds can share a version, so a refusal needs the count to tell them apart."""
+    import spectramr_io
+    from spectramr_io import solvers
+
+    from spectramr.core.native_extension import installed_solvers
+
+    said = installed_solvers()
+    assert spectramr_io.__version__ in said and f"({len(solvers.list_solvers())} solvers)" in said
+
+
+def test_a_solver_row_by_name_and_the_refusals_every_caller_shares() -> None:
+    row = native_extension.solver_row("cg_sense")
+    assert row["name"] == "cg_sense"
+    native_extension.refuse_unknown_parameters(row, {"mu": 1.0})
+    with pytest.raises(ValueError, match=r"^cg_sense: unknown parameter\(s\) \['iters'\]"):
+        native_extension.refuse_unknown_parameters(row, {"iters": 3})
+    with pytest.raises(ValueError, match=r"^'cg_sens' is not in the installed spectramr_io"):
+        native_extension.solver_row("cg_sens")
+
+
+class _Dist:
+    def __init__(self, **files: str) -> None:
+        self.files = files
+
+    def read_text(self, name: str) -> str | None:
+        return self.files.get(name.split(".")[0])
+
+
+def _build(monkeypatch, **files: str) -> dict[str, str] | None:
+    monkeypatch.setattr(native_extension, "distribution", lambda _: _Dist(**files))
+    return native_extension.extension_build()
+
+
+def test_two_builds_of_one_version_are_told_apart(monkeypatch) -> None:
+    record = (
+        "spectramr_io/a.py,sha256=1,9\nspectramr_io-0.1.0.dist-info/direct_url.json,sha256=7,2\n"
+    )
+    git = _build(monkeypatch, direct_url='{"vcs_info": {"commit_id": "abc"}}', RECORD=record)
+    wheel = _build(
+        monkeypatch, direct_url='{"archive_info": {}}', RECORD=record.replace("=7", "=8")
+    )
+    assert git["commit"] == "abc" and "commit" not in wheel
+    assert (
+        git["files_sha256"] == wheel["files_sha256"]
+    )  # where it was installed from is not the build
+    compiled = _build(monkeypatch, RECORD=record + "spectramr_io/__pycache__/a.pyc,,\n")
+    assert compiled == wheel
+    other = _build(monkeypatch, RECORD=record.replace("=1", "=2"))
+    assert other["files_sha256"] != wheel["files_sha256"]
+    assert _build(monkeypatch) is None
+
+
+def test_the_identity_is_the_commit_else_the_files_else_a_warning(monkeypatch, caplog) -> None:
+    def identity(build):
+        monkeypatch.setattr(native_extension, "extension_build", lambda: build)
+        return native_extension.extension_identity()
+
+    assert identity({"commit": "a", "files_sha256": "1"}) == "a"
+    assert identity({"files_sha256": "1"}) == "1" and not caplog.records
+    assert identity(None) is None and "neither its commit" in caplog.text
+
+
+def test_an_extension_without_metadata_has_no_build(monkeypatch) -> None:
+    def missing(_: str) -> None:
+        raise native_extension.PackageNotFoundError("spectramr-io")
+
+    monkeypatch.setattr(native_extension, "distribution", missing)
+    assert native_extension.extension_build() is None

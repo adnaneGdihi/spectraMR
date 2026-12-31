@@ -121,7 +121,9 @@ def sigma_from_kspace_batch(
     ``support_policy`` (:mod:`~spectramr.infrastructure.physics.pe_support`)
     decides which phase-encode columns form the image and corrects the result
     for their fraction: ``band`` requires one contiguous band per sample,
-    ``acs`` restricts a non-band sample to its central run. ``None`` (the
+    ``acs`` restricts a non-band sample to its central run and drops the central quarter
+    of the readout (dim -2), where the signal that leaks into the null space sits (an
+    object with hard edges keeps some leak at high readout frequencies). ``None`` (the
     default, kept for the existing caller) uses every column uncorrected, which
     is exact only for fully sampled k-space: zero-filled columns bias it low by
     :math:`\sqrt f`, and scattered undersampling aliases signal into the null
@@ -161,5 +163,14 @@ def sigma_from_kspace_batch(
     from spectramr.infrastructure.physics.pe_support import batch_fit_columns
 
     columns, fraction = batch_fit_columns(kspace, support_policy, acquired=acquired)
-    images = ifft2c(kspace * columns[:, None, None, :].to(kspace.dtype))
+    kept = kspace * columns[:, None, None, :].to(kspace.dtype)
+    if support_policy == "acs":
+        # A narrow ACS band blurs signal into the null space. Signal sits at low readout
+        # frequencies and noise does not, so the central quarter of the readout is dropped.
+        height = kspace.shape[-2]
+        readout = torch.ones(height, dtype=torch.bool, device=kspace.device)
+        readout[height // 2 - height // 8 : height // 2 + height // 8] = False
+        kept = kept * readout[:, None].to(kspace.dtype)
+        fraction = fraction * (height - 2 * (height // 8)) / height
+    images = ifft2c(kept)
     return sigma_from_coil_nullspace(images, maps, fraction=fraction)

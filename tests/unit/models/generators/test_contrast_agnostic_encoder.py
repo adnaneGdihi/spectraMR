@@ -2,31 +2,19 @@
 
 from __future__ import annotations
 
-import warnings
-
 import pytest
 import torch
 
+from spectramr.models.construction.construct import construct_generator
 from spectramr.models.generators.contrast_agnostic_encoder import ContrastAgnosticEncoder
 
 _TINY = {"base_channels": 4, "depth": 2, "projector_depth": 2, "projector_hidden_dim": 16}
 
 
-def _factory():
-    from spectramr.models.init_registry import populate_model_registry
-
-    populate_model_registry()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        from spectramr.models.factories.model_factory import ModelFactory
-
-        return ModelFactory()
-
-
 def test_registry_builds_the_real_encoder_through_the_factory() -> None:
     from spectramr.models.registry import MODEL_REGISTRY
 
-    model = _factory().create_generator(
+    model = construct_generator(
         model_type="contrast_agnostic_encoder",
         in_channels=1,
         out_channels=8,
@@ -64,7 +52,7 @@ def test_an_unread_knob_raises() -> None:
         "contrast_agnostic_encoder", "use_momentum_encoder", True
     )
     with pytest.raises(TypeError, match="use_momentum_encoder"):
-        _factory().create_generator(
+        construct_generator(
             model_type="contrast_agnostic_encoder",
             in_channels=1,
             out_channels=8,

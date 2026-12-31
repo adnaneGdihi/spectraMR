@@ -221,3 +221,20 @@ def test_the_cortical_surface_table_names_declared_symbols() -> None:
     from spectramr.data.readers import native
 
     assert {symbol for _, _, symbol in SURFACE_READS} <= set(native.DIRECT_SYMBOLS)
+
+
+def test_the_twin_config_names_the_sequences_and_anatomies_of_the_library() -> None:
+    library = pytest.importorskip("spectramr_io.sequence_library")
+    from spectramr_io.patient_twin import list_patients
+
+    from spectramr.config.schemas.data.scanner_twin_anatomy import ANATOMIES
+    from spectramr.config.schemas.data.scanner_twin_connected_body import BODY
+    from spectramr.config.schemas.data.scanner_twin_families import FAMILY_ROWS, UNSERVED
+    from spectramr.config.schemas.data.scanner_twin_protocol import _READS
+    from spectramr.config.schemas.data.scanner_twin_rodent import RODENTS
+
+    assert {*_READS, *FAMILY_ROWS} == set(library.families()) - set(UNSERVED)
+    for family, (needs, reads) in _READS.items():
+        # The closed form reads ideal_spoiling, not the sequence.
+        assert needs | reads <= {*library.family_options(family), "ideal_spoiling"}, family
+    assert set(ANATOMIES) - {*RODENTS, BODY} == {anatomy for anatomy, _, _ in list_patients()}

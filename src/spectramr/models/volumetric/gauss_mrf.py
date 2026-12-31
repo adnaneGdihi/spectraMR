@@ -181,12 +181,3 @@ class GaussMRF(nn.Module):
     @property
     def name(self) -> str:
         return "gauss_mrf"
-
-
-def create_gauss_mrf(
-    in_channels: int = 2,
-    out_channels: int = 2,
-    **kwargs,
-) -> GaussMRF:
-    """Factory function for GaussMRF."""
-    return GaussMRF(in_channels=in_channels, out_channels=out_channels, **kwargs)

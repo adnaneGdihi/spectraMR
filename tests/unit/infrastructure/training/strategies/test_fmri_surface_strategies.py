@@ -20,7 +20,11 @@ class _Computer:
 
 
 class _PerfectScore(nn.Module):
-    """The score training regresses (-noise / sigma, i.e. sigma-unit) that points at the clean sample."""
+    """The minimiser of each arm's training loss.
+
+    SPD noise is already scaled by sigma, so its target is ``-noise / sigma``. HRF noise is unit
+    variance, ``noisy = clean + sigma * noise``, so ``-noise / sigma = (clean - noisy) / sigma**2``.
+    """
 
     def __init__(self, clean: torch.Tensor, spd: bool) -> None:
         super().__init__()
@@ -29,7 +33,7 @@ class _PerfectScore(nn.Module):
     def forward(self, noisy: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
         if self.spd:
             return SPDManifold(n=noisy.shape[-1]).log_map(noisy, self.clean) / sigma.view(-1, 1, 1)
-        return (self.clean - noisy) / sigma.view(-1, 1)
+        return (self.clean - noisy) / sigma.view(-1, 1).square()
 
 
 def _strategy(cls: type, gen: nn.Module) -> object:

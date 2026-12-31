@@ -21,7 +21,7 @@ class TestHybridArchitecture:
         img = torch.randn(1, 1, 32, 32, device=device, requires_grad=True)
 
         # Forward pass
-        t1, t2, pd, b0, b1 = model(img)
+        t1, t2, pd, b0, b1 = model.predict_parameters(img)
 
         # Loss on predicted map
         loss = t1.mean() + t2.mean() + pd.mean() + b0.mean() + b1.mean()
@@ -45,11 +45,11 @@ class TestHybridArchitecture:
         img = torch.randn(1, 1, 16, 16, device=device)
 
         # 1. Standard grid inference
-        t1_grid, _, _, _, _ = model(img)  # (1, 1, 16, 16)
+        t1_grid, _, _, _, _ = model.predict_parameters(img)  # (1, 1, 16, 16)
 
         # 2. Manual coordinate inference
         coords = CoordinateSampler.get_full_grid(1, (16, 16), device)
-        t1_sampled, _, _, _, _ = model(img, query_coords=coords)  # (1, 1, 256)
+        t1_sampled, _, _, _, _ = model.predict_parameters(img, query_coords=coords)  # (1, 1, 256)
 
         # Reshape sampled to match grid
         t1_sampled_reshaped = t1_sampled.view(1, 1, 16, 16)
@@ -69,7 +69,7 @@ class TestHybridArchitecture:
         hr_coords = CoordinateSampler.get_full_grid(1, (32, 32), device)
 
         # Query
-        t1, t2, pd, b0, b1 = model(img, query_coords=hr_coords)
+        t1, *_ = model.predict_parameters(img, query_coords=hr_coords)
 
         assert t1.shape == (1, 1, 1024)  # 32*32
         assert torch.isfinite(t1).all()
@@ -87,7 +87,7 @@ class TestHybridArchitecture:
             1, 100, center=(0, 0), scale=0.1, device=device
         )
 
-        t1, t2, pd, b0, b1 = model(img, query_coords=roi_coords)
+        t1, *_ = model.predict_parameters(img, query_coords=roi_coords)
 
         assert t1.shape == (1, 1, 100)
         assert torch.isfinite(t1).all()

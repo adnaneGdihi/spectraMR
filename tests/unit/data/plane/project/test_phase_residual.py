@@ -14,7 +14,7 @@ from torch.nn.functional import avg_pool2d
 
 import spectramr.data.plane.project as P
 from tests.unit.data.plane._frozen_twin import twin
-from tests.unit.data.plane.project._parity import assert_same, build, owner_tio
+from tests.unit.data.plane.project._parity import assert_same, build, owner_tio, recorded
 from tests.unit.data.plane.project._parity import plane as T
 
 owner = twin(__name__, "spectramr.data.transforms.phase_residual")
@@ -94,6 +94,7 @@ def test_any_other_dtype_raises_a_type_error_naming_the_key(x):
 def test_absent_keys_leave_the_subject_unchanged():
     e = {"input": ("scalar", torch.randn(1, 4, 4, 1))}
     want = owner.PhaseResidualTransform(keys=("missing",))(build(owner_tio, e))
+    e = recorded(want, e, "input")
     assert_same(want, P.PhaseResidualTransform(keys=("missing",))(build(T, e)))
 
 

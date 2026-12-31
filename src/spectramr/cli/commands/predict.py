@@ -7,6 +7,7 @@ from pathlib import Path
 from spectramr.cli.inference_dispatch import (
     add_legacy_timesteps_flag,
     add_pe_gap_rule_flag,
+    inference_flag_kwargs,
 )
 from spectramr.cli.inference_dispatch_reverse import add_reverse_override_flags
 
@@ -30,13 +31,13 @@ def predict(args: argparse.Namespace) -> int:
     (pitfall #9).
     """
     config = getattr(args, "config", None)
-    from_yaml = bool(getattr(args, "from_yaml", False))
+    flags = inference_flag_kwargs(args)
     if config is None:
         from spectramr.infrastructure.validation.resolved_config_artifact import (
             resolved_config_beside,
         )
 
-        if from_yaml or resolved_config_beside(getattr(args, "model", None)) is None:
+        if flags["from_yaml"] or resolved_config_beside(getattr(args, "model", None)) is None:
             logger.error(
                 "predict requires --config <training.yaml> (the SSOT that produced the "
                 "checkpoint) unless the checkpoint's run directory holds resolved_config.json, "
@@ -61,11 +62,7 @@ def predict(args: argparse.Namespace) -> int:
         getattr(args, "device", None),
         pipeline="predict",
         checkpoint_path=args.model,
-        from_yaml=from_yaml,
-        legacy_checkpoint_timesteps=getattr(args, "legacy_checkpoint_timesteps", None),
-        pe_gap_rule=getattr(args, "pe_gap_rule", None),
-        reverse_mode=getattr(args, "reverse_mode", None),
-        reverse_observed_input=getattr(args, "reverse_observed_input", None),
+        **flags,
     )
 
     logger.info(f"Loading model from: {args.model}")
@@ -79,12 +76,8 @@ def predict(args: argparse.Namespace) -> int:
                 input_path=args.input,
                 output_path=args.output,
                 device=str(device),
-                from_yaml=from_yaml,
                 settings=settings,
-                legacy_checkpoint_timesteps=getattr(args, "legacy_checkpoint_timesteps", None),
-                pe_gap_rule=getattr(args, "pe_gap_rule", None),
-                reverse_mode=getattr(args, "reverse_mode", None),
-                reverse_observed_input=getattr(args, "reverse_observed_input", None),
+                **flags,
                 acceleration=getattr(args, "acceleration", None),
                 contrast_idx=getattr(args, "contrast_idx", None),
             )

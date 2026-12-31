@@ -22,6 +22,7 @@ from spectramr.data.plane.datasets.quantitative import QuantitativeMapDataset
 from spectramr.data.plane.project.multi_echo import BundleMultiEcho
 from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.models.generators import classical_recon as cr
+from spectramr.models.generators import classical_recon_refusals
 from spectramr.models.generators.classical_recon_arrays import solver_arrays, target_map_stack
 from spectramr.models.generators.classical_recon_health import STATUS, SolveTally
 from spectramr.models.interfaces.bottleneck import scored_reconstruction
@@ -117,7 +118,8 @@ def test_every_listed_solver_builds_or_is_refused_by_name() -> None:
 
 def _with_row(monkeypatch: pytest.MonkeyPatch, **changes) -> None:
     meta = {**cr.solver_meta("cg_sense"), **changes}
-    monkeypatch.setattr(cr, "solver_meta", lambda method: meta)
+    for module in (cr, classical_recon_refusals):
+        monkeypatch.setattr(module, "solver_meta", lambda method: meta)
 
 
 def test_planted_a_non_cartesian_method_is_refused(monkeypatch) -> None:

@@ -20,6 +20,7 @@ from tests.unit.infrastructure.training.strategies.test_flow_matching_strategy i
     mock_fm_config as _flow_matching_config,
 )
 from tests.utils.mock_environment import create_mock_training_env
+from tests.utils.weight_table_stub import declare
 
 
 class _Velocity2D(torch.nn.Module):
@@ -61,7 +62,7 @@ def _strategy(fm_config, **knobs: int):
     env = create_mock_training_env(
         config=fm_config, device="cpu", generator=gen, opt_g=opt, model_type="flow_matching"
     )
-    return RectifiedFlowStrategy(env=env), gen, opt
+    return declare(RectifiedFlowStrategy(env=env), velocity_matching=1.0), gen, opt
 
 
 def _data(n: int) -> torch.Tensor:
@@ -74,7 +75,7 @@ def _train(strategy, opt, epoch: int, steps: int = 400) -> dict[str, torch.Tenso
     for _ in range(steps):
         opt.zero_grad()
         out = strategy._compute_losses_impl(target_batch=_data(256), epoch=epoch)
-        out["loss_total"].backward()
+        out["g_total_loss"].backward()
         opt.step()
     return out
 

@@ -19,28 +19,14 @@ from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.elementary import shared_loss
+
+from .engine import PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
 from .reconstruction import ReconstructionTrainingStrategy
 from .ulf_lowpass_operator import UlfLowpassOperator, build_ulf_lowpass_operator
-
-
-def compute_redegrad_tta_train_loss(
-    model: Any, batch: dict[str, Any], *, lambda_l1: float = 1.0
-) -> dict[str, torch.Tensor]:
-    """Supervised L1 base-model training (the prior the TTA adapts at test time)."""
-    x = batch["input"]
-    y = batch["target"]
-    b_t = batch["field_strength_target"].reshape(-1).float()
-    pred = model(x, field_strength=b_t, contrast_id=batch.get("contrast_id"))
-    loss_l1 = F.l1_loss(pred, y)
-    return {
-        "loss_total": lambda_l1 * loss_l1,
-        "loss_l1": loss_l1,
-        # Grad-carrying pair for the loss-SSOT seam (popped in _compute_losses_impl).
-        "prediction": pred,
-        "target_image": y,
-    }
 
 
 def redegrad_tta_render(
@@ -84,7 +70,7 @@ def redegrad_tta_render(
         for step in range(adaptation_steps + 1):
             with torch.set_grad_enabled(step < adaptation_steps):
                 pred = model(source, field_strength=b_t, contrast_id=contrast_id)
-                res = F.mse_loss(op.apply(pred, contrast_id), source)
+                res = shared_loss("l2")(op.apply(pred, contrast_id), source)
                 loss = consistency_weight * res
             if step == 0:  # the base weights
                 best_res, best_pred = res.detach(), pred.detach()
@@ -104,7 +90,7 @@ def redegrad_tta_render(
     return best_pred.clamp(0.0, 1.0)
 
 
-class UlfReDegradationTTAStrategy(ReconstructionTrainingStrategy):
+class UlfReDegradationTTAStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train a ULF->HF translator; adapt per-sample at test time (B-2.10)."""
 
     reads_raw_batch_target = True
@@ -116,7 +102,7 @@ class UlfReDegradationTTAStrategy(ReconstructionTrainingStrategy):
         lifecycle_stage=None,
     )
 
-    #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
+    #: The step engine folds the other declared image entries.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
@@ -135,36 +121,16 @@ class UlfReDegradationTTAStrategy(ReconstructionTrainingStrategy):
                 "Leave it at 1.0, or set adaptation_lr / adaptation_steps."
             )
         self._ulf_lowpass = build_ulf_lowpass_operator(self.config)
-        self._tta_lambda_l1 = self._declared_inline_l1_weight()
+        self._declared_inline_l1_weight()  # raises when losses.image_losses declares no l1
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "UlfReDegradationTTAStrategy requires a mapping batch (dict/TrainingBatch) from the mrixfields "
-                f"dataset; got {type(batch)!r}."
-            )
-        out = compute_redegrad_tta_train_loss(
-            self.env.generator, batch, lambda_l1=self._live_loss_weight("l1")
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
+        b_t = batch["field_strength_target"].reshape(-1).float()
+        return PreparedInputs(
+            model_input=batch["input"],
+            forward_kwargs={"field_strength": b_t, "contrast_id": batch.get("contrast_id")},
+            batch_context={"target": batch["target"]},
         )
-        # Loss-SSOT seam: fold declarative image losses (hfen/ms_ssim) onto the base-model
-        # objective; the inline l1 is skipped by the seam (no double-count). The TTA proxy
-        # is a separate test-time objective and is unaffected.
-        pred = out.pop("prediction", None)
-        target_image = out.pop("target_image", None)
-        if pred is not None and target_image is not None:
-            aux = self._apply_builder_image_losses(pred, target_image, out)
-            if aux is not None:
-                out["loss_total"] = out["loss_total"] + aux
-            self._last_prediction = pred
-            self._last_target = target_image
-        return out
 
     def validation_step(
         self,

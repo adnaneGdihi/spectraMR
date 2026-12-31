@@ -126,3 +126,49 @@ def test_planted_a_coil_resolved_method_on_a_series_raises() -> None:
     model = cr.ClassicalRecon(6, 6, method="grappa")
     with pytest.raises(ValueError, match="scores images only"):
         model(kspace, mask, maps)
+
+
+_JOINT = {"method": "llr", "solver_params": {"lam": 0.01, "shift": "fixed", "max_iter": 5}}
+
+
+def test_images_folded_into_the_batch_are_solved_as_the_series_they_are() -> None:
+    images, coils, n = 3, 2, 16
+    gen = torch.Generator().manual_seed(0)
+    x = torch.randn(2, images, coils, n, n, dtype=torch.complex64, generator=gen)
+    mask = torch.zeros(2, images, n, n)
+    for i in range(images):
+        mask[:, i, :, i % 2 :: 2] = 1.0
+    x = x * mask[:, :, None]
+    maps = torch.full((2, coils, n, n), 2**-0.5, dtype=torch.complex64)
+    folded = torch.view_as_real(x.flatten(0, 1)).permute(0, 1, 4, 2, 3).flatten(1, 2)
+    rows = {
+        "mask": mask.flatten(0, 1)[:, None],
+        "sensitivity_maps": maps.repeat_interleave(images, 0),
+    }
+    out = cr.ClassicalRecon(2 * coils, 2, joint_images=images, **_JOINT)(folded, **rows)
+    want = cr.solvers.solve(
+        "llr", x, mask=mask, maps=maps[:, None], **_JOINT["solver_params"]
+    ).image
+    assert out.shape == (2 * images, 2, n, n)
+    got = torch.complex(out[:, 0], out[:, 1]).unflatten(0, (2, images))
+    assert torch.equal(got, want.reshape(got.shape))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "says"),
+    [
+        ({**_JOINT, "joint_images": 1}, "int >= 2"),
+        ({**_JOINT, "joint_images": True}, "int >= 2"),
+        ({"method": "cg_sense", "joint_images": 3}, "'cg_sense' does not"),
+    ],
+)
+def test_planted_a_joint_series_the_method_cannot_solve_is_refused(kwargs, says) -> None:
+    with pytest.raises(ValueError, match=says):
+        cr.ClassicalRecon(4, 2, **kwargs)
+    assert says in str(cr.ClassicalRecon.model_kwarg_refusals(kwargs, out_channels=2)[0])
+
+
+def test_planted_rows_of_no_whole_series_are_refused() -> None:
+    model = cr.ClassicalRecon(4, 2, joint_images=3, **_JOINT)
+    with pytest.raises(ValueError, match="joint_images: 3 does not divide"):
+        model(torch.zeros(4, 4, 8, 8), mask=torch.ones(4, 1, 8, 8))

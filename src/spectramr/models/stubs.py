@@ -168,22 +168,11 @@ def register_aliases() -> None:
     if "configurable_unet" in MODEL_REGISTRY:
         MODEL_REGISTRY.setdefault("standard_unet", MODEL_REGISTRY["configurable_unet"])
         MODEL_REGISTRY.setdefault("enhanced_deep_unet", MODEL_REGISTRY["configurable_unet"])
-        # `enhanced_unet` joins them, and is a PLAIN ASSIGNMENT, not setdefault
-        # (#977). Until this change the squeeze-excitation `EnhancedUNet` in
-        # generators/convolution_variants.py claimed the name here via
-        # @register_model, while ModelFactory -- the only build path -- bound it
-        # to the configurable UNet. 11 arms declared it and got the configurable
-        # UNet; MODEL_REGISTRY told every other consumer, including
-        # infer_output_domain's capability lookup, that they had the SE variant.
-        #
-        # setdefault would reintroduce exactly that: it makes the binding
-        # conditional on import order, so a future @register_model claim on this
-        # name would silently win here and still lose in the factory. The two
-        # registries now agree on `enhanced_unet` unconditionally.
+        # A plain assignment, not setdefault: a @register_model claim on this name would
+        # otherwise win or lose by import order (#977).
         MODEL_REGISTRY["enhanced_unet"] = MODEL_REGISTRY["configurable_unet"]
 
-    # Names that resolve to the class ModelFactory builds, which used to bind them by hand in a
-    # second table. A name already bound to another class raises rather than being overwritten.
+    # Second names of a registered class. A name already bound to another class raises rather than being overwritten.
     _built_class_aliases = {
         "b0_mapping": "b0_estimator",
         "disentangled_vae": "disentangled_mri",

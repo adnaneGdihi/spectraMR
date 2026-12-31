@@ -177,6 +177,13 @@ def chain_config_from_training_config(config, *, patch_size: Any = None) -> "Tra
         dt_degradation_only = getattr(_dt, "transform_degradation_only", True)
         dt_field_strength_t = _physics.field_strength
 
+    _reads = [getattr(_physics, "data_consistency", None), getattr(_physics, "kspace", None)]
+    _pairing = getattr(config, "pairing", None)
+    _served = {
+        *(getattr(_pairing, "contrasts", None) or ()),
+        *(getattr(_pairing, "target_contrasts", None) or ()),
+    }
+
     # Hoist optional sub-configs once (config may be a TrainingSettings, a
     # `from_settings` view, or a bare DataConfigSchema, so read defensively), then
     # access their fields with single (non-nested) getattr below.
@@ -204,6 +211,13 @@ def chain_config_from_training_config(config, *, patch_size: Any = None) -> "Tra
         digital_twin_degradation_only=dt_degradation_only,
         digital_twin_field_strength_t=dt_field_strength_t,
         run_seed=_run_seed_of(config),
+        served_contrasts=tuple(sorted(_served)) or None,
+        repetition_time_s=(
+            config.fmri.tr_seconds if getattr(config, "dataset_type", None) == "fmri" else None
+        ),
+        reads_measurement=bool(
+            getattr(_reads[0], "enabled", False) or getattr(_reads[1], "enable_kspace_recon", False)
+        ),
         nufft_backend=config.nufft_backend,
         normalize_kspace=normalize_kspace,
         kspace_percentile=kspace_percentile,
@@ -262,6 +276,7 @@ def chain_config_from_training_config(config, *, patch_size: Any = None) -> "Tra
         ),
         # ── Phase 4b-extra: multi-echo bundling ───────────────────────
         multi_echo_enabled=bool(getattr(_quant, "enabled", False)),
+        complex_images=getattr(_quant, "input_holds", "magnitude") == "complex",
         # ── Phase 4b-extra: DWI metadata loader ───────────────────────
         # Activate when acquisition_metadata is enabled AND the user
         # declares one of the DWI fields (b_value / bvec). Keeps the

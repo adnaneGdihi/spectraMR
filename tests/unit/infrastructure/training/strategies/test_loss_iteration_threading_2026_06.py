@@ -100,7 +100,8 @@ def test_vae_threads_iteration_to_loss_computer():
 
     s.loss_computer = rec
     s.device = torch.device("cpu")
-    s._loss_dict_reuse = {}
+    s.loop_state = LoopState(iteration=_ITER)
+    s._kl_window = None
     class _Gen(torch.nn.Module):
         def forward(self, _x):
             return recon, mu, logvar

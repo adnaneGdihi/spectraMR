@@ -20,6 +20,7 @@ from matplotlib.lines import Line2D
 
 from spectramr.infrastructure.reporting.legend import arm_palette, shared_legend
 from spectramr.infrastructure.reporting.metadata import RunMetadata
+from spectramr.infrastructure.reporting.palette import MUTED
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
 from spectramr.infrastructure.reporting.plotters.distributions.embedding import (
     HAVE_SKLEARN,
@@ -106,8 +107,8 @@ def make(
     ax.set_xticks([])
     ax.set_yticks([])
     handles = [
-        Line2D([], [], marker="o", ls="", markerfacecolor="white", markeredgecolor="#555555", ms=5),
-        Line2D([], [], marker="o", ls="", color="#555555", ms=5),
+        Line2D([], [], marker="o", ls="", markerfacecolor="white", markeredgecolor=MUTED, ms=5),
+        Line2D([], [], marker="o", ls="", color=MUTED, ms=5),
     ]
     names = ["target", "prediction"]
     if len(arms) > 1:

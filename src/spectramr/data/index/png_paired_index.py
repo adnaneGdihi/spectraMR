@@ -75,6 +75,7 @@ def build_png_paired_index(
                 "target": str(hr / name),
                 "lesion": lesion_path,
                 "stem": name,
+                "file_id": name,  # the split guard digests records by file_id
             }
         )
     return records

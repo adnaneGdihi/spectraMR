@@ -26,6 +26,7 @@ __all__ = [
     "padded_resolution",
     "relative_position_index",
     "window_partition",
+    "window_partition_padded",
     "window_reverse",
 ]
 
@@ -44,6 +45,17 @@ def window_partition(x: torch.Tensor, window_size: int) -> torch.Tensor:
     x = x.view(B, H // window_size, window_size, W // window_size, window_size, C)
     windows = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(-1, window_size, window_size, C)
     return windows
+
+
+def window_partition_padded(x: torch.Tensor, window_size: int) -> tuple[torch.Tensor, dict]:
+    """Zero-pad ``(B, H, W, C)`` to whole windows, partition, and record the padding."""
+    _, H, W, _ = x.shape
+    padded_h, padded_w = padded_resolution(H, W, window_size)
+    pad_h, pad_w = padded_h - H, padded_w - W
+    if pad_h or pad_w:
+        x = torch.nn.functional.pad(x, (0, 0, 0, pad_w, 0, pad_h))
+    padding_info = {"original_H": H, "original_W": W, "pad_h": pad_h, "pad_w": pad_w}
+    return window_partition(x, window_size), padding_info
 
 
 def window_reverse(windows: torch.Tensor, window_size: int, H: int, W: int) -> torch.Tensor:

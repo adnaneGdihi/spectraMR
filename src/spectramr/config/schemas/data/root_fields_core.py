@@ -26,15 +26,12 @@ from spectramr.config.schemas.m4raw_triplet import M4RawTripletConfigSchema
 
 
 class _DataCoreFields(BaseModel):
-    model_config = ConfigDict(protected_namespaces=(), extra="ignore", frozen=True)
+    model_config = ConfigDict(protected_namespaces=(), extra="forbid", frozen=True)
 
     # ---- phase 9: grouped sub-blocks -------------------------------------
     # The flat spellings still LOAD -- `fold_renamed_keys` moves each into its
-    # sub-block before validation -- but they are gone from Python. That matters
-    # more here than it did for `optimization:`: this block is `extra="ignore"`,
-    # so a key the fold table forgot does not raise, it VANISHES and the arm
-    # trains on the default (#550). `tests/unit/config/schemas/test_renames.py`
-    # pins all 86 pre-phase-9 scalars against that.
+    # sub-block before validation -- but they are gone from Python. `test_renames.py`
+    # pins all 86 pre-phase-9 scalars.
     loader: DataLoaderConfigSchema = Field(default_factory=DataLoaderConfigSchema)
     expose: DataExposeConfigSchema = Field(default_factory=DataExposeConfigSchema)
     groups: DataGroupsConfigSchema = Field(default_factory=DataGroupsConfigSchema)

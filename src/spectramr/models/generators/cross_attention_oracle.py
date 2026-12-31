@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.models.blocks.double_conv import gn_double_conv
 from spectramr.models.registry import register_model
 
 logger = logging.getLogger(__name__)
@@ -166,13 +167,13 @@ class CrossAttentionOracleUNet(nn.Module):
         self.pools = nn.ModuleList()
         prev_ch = in_channels
         for feat in features:
-            self.encoders.append(self._conv_block(prev_ch, feat))
+            self.encoders.append(gn_double_conv(prev_ch, feat, nn.GELU))
             self.pools.append(nn.MaxPool2d(2))
             prev_ch = feat
 
         # ── Bottleneck ──
         bottleneck_ch = features[-1] * 2
-        self.bottleneck = self._conv_block(features[-1], bottleneck_ch)
+        self.bottleneck = gn_double_conv(features[-1], bottleneck_ch, nn.GELU)
 
         # Marker branch. Off, it is not built: the VF strategy then sees no
         # ``cross_attention`` attribute and passes no marker, and no parameter idles.
@@ -193,7 +194,7 @@ class CrossAttentionOracleUNet(nn.Module):
             self.upconvs.append(
                 nn.ConvTranspose2d(bottleneck_ch, features[i], kernel_size=2, stride=2)
             )
-            self.decoders.append(self._conv_block(features[i] * 2, features[i]))
+            self.decoders.append(gn_double_conv(features[i] * 2, features[i], nn.GELU))
             bottleneck_ch = features[i]
 
         # ── Output ──
@@ -210,17 +211,6 @@ class CrossAttentionOracleUNet(nn.Module):
             features,
             embedding_dim,
             sum(p.numel() for p in self.parameters()),
-        )
-
-    @staticmethod
-    def _conv_block(in_ch: int, out_ch: int) -> nn.Sequential:
-        return nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, 3, padding=1),
-            nn.GroupNorm(min(8, out_ch), out_ch),
-            nn.GELU(),
-            nn.Conv2d(out_ch, out_ch, 3, padding=1),
-            nn.GroupNorm(min(8, out_ch), out_ch),
-            nn.GELU(),
         )
 
     def forward(
@@ -241,7 +231,8 @@ class CrossAttentionOracleUNet(nn.Module):
 
         Returns:
             Reconstruction [B, out_channels, H, W].
-            If return_latent: (reconstruction, Z_latent)."""
+            If return_latent: (reconstruction, Z_latent), with or without a marker;
+            a ``use_marker=False`` network has no latent and returns the image alone."""
         # ── Encoder ──
         skip_connections = []
         h = x
@@ -271,6 +262,9 @@ class CrossAttentionOracleUNet(nn.Module):
 
             # Upsample back to bottleneck spatial size
             h = h + F.interpolate(h_recon, size=(H_b, W_b), mode="bilinear", align_corners=False)
+        elif return_latent and self.use_marker:
+            # Blind student: the token projection distillation regresses onto the teacher's.
+            z_latent = self.token_proj(self.to_tokens(h).flatten(2).transpose(1, 2)).mean(dim=1)
         else:
             z_latent = None
 

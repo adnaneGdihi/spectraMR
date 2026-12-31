@@ -163,14 +163,15 @@ def _volume_entries(seed: int) -> dict:
 
 
 def _ref_entries(seed: int) -> dict:
-    """Images of three shapes on one affine: the reference, a scalar and a label resampled to it."""
+    """Images of three shapes on one affine, each over at least half of the reference: the reference,
+    a scalar and a label resampled to it."""
     import torch
 
     g = torch.Generator().manual_seed(seed)
     return {
         "input": ("scalar", torch.rand(1, 10, 8, 3, generator=g)),
         "scalar": ("scalar", torch.rand(2, 7, 9, 3, generator=g)),
-        "label": ("label", (torch.rand(1, 13, 5, 2, generator=g) > 0.5).float()),
+        "label": ("label", (torch.rand(1, 13, 5, 4, generator=g) > 0.5).float()),
     }
 
 

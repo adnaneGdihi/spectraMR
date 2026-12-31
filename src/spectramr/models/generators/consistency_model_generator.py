@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from spectramr.models.blocks.timestep_embedding import private_sinusoid_frequencies
+from spectramr.models.diffusion.objective_pair import ObjectivePair, concat_condition
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -146,8 +147,12 @@ class ConsistencyModelGenerator(nn.Module, IGenerator):
 
     For inference, this allows 1-step generation: x_0 = f_θ(x_T, T)
 
-    Training uses Consistency Training (CT) or Consistency Distillation (CD).
+    ``DiffusionTrainingStrategy`` trains it by Consistency Training (CT). Input channels
+    beyond ``out_channels`` carry the measured image.
     """
+
+    #: The diffusion loss pass takes its regression pair from :meth:`objective_pair`.
+    owns_training_objective = True
 
     def __init__(
         self,
@@ -160,21 +165,28 @@ class ConsistencyModelGenerator(nn.Module, IGenerator):
         rho: float = 7.0,
         distillation_steps: int = 2,
         num_timesteps: int | None = None,
+        discretization_steps: int = 18,
         **kwargs,
     ):
         """
         Args:
-            in_channels (int): Input channels.
-            out_channels (int): Output channels.
+            in_channels (int): Input channels: the noisy image plus the condition, if any.
+            out_channels (int): Image channels.
             features (list[int] | None): Channel sizes per U-Net level. Defaults to [64, 128, 256, 512].
             time_embedding_dim (int): Time embedding dimension.
             sigma_min (float): Minimum noise sigma.
             sigma_max (float): Maximum noise sigma.
             rho (float): Schedule exponent (rho=7 matches CM paper).
-            distillation_steps (int): Number of distillation steps for CT.
+            distillation_steps (int): Sampling steps of :meth:`generate`.
             num_timesteps (int | None): Horizon an integer timestep is drawn from
                 (``training.diffusion.timesteps``, injected by the builder).
+            discretization_steps (int): Intervals of the noise grid CT draws adjacent pairs from.
         """
+        if in_channels < out_channels or discretization_steps < 1:
+            raise ValueError(
+                f"consistency_model needs in_channels >= out_channels and discretization_steps "
+                f">= 1; got {in_channels}, {out_channels} and {discretization_steps}."
+            )
         if features is None:
             features = [64, 128, 256, 512]
         logger.debug(
@@ -188,6 +200,8 @@ class ConsistencyModelGenerator(nn.Module, IGenerator):
         self.sigma_max = sigma_max
         self.rho = rho
         self.distillation_steps = distillation_steps
+        self.condition_channels = in_channels - out_channels
+        self.discretization_steps = int(discretization_steps)
         self.num_timesteps = None if num_timesteps is None else int(num_timesteps)
         self._train_range_checked = False
 
@@ -204,12 +218,12 @@ class ConsistencyModelGenerator(nn.Module, IGenerator):
         self.register_buffer("_sigma_data", torch.tensor(0.5))
 
     def c_skip(self, sigma: torch.Tensor) -> torch.Tensor:
-        """Skip connection coefficient."""
-        return (self._sigma_data**2) / (sigma**2 + self._sigma_data**2)
+        """Skip connection coefficient; 1 at ``sigma_min``, where f(x, sigma_min) = x."""
+        return (self._sigma_data**2) / ((sigma - self.sigma_min) ** 2 + self._sigma_data**2)
 
     def c_out(self, sigma: torch.Tensor) -> torch.Tensor:
-        """Output coefficient."""
-        return sigma * self._sigma_data / torch.sqrt(sigma**2 + self._sigma_data**2)
+        """Output coefficient; 0 at ``sigma_min``."""
+        return (sigma - self.sigma_min) * self._sigma_data / torch.sqrt(sigma**2 + self._sigma_data**2)
 
     def c_in(self, sigma: torch.Tensor) -> torch.Tensor:
         """Input scaling."""
@@ -254,17 +268,15 @@ class ConsistencyModelGenerator(nn.Module, IGenerator):
         self,
         x: torch.Tensor,
         t: torch.Tensor | None = None,
-        measurement: torch.Tensor | None = None,
-        mask: torch.Tensor | None = None,
+        condition: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """Forward pass.
 
         Args:
-            x: Input (noisy or measurement) [B, C, H, W]
+            x: Noisy image ``x_0 + sigma(t) * n`` [B, C, H, W]
             t: Timestep [B] (optional, defaults to sigma_max for inference)
-            measurement: K-space measurement for DC [B, C, H, W]
-            mask: Sampling mask [B, 1, H, W]
+            condition: Measured image, the input channels beyond ``out_channels``
 
         Returns:
             Denoised output [B, C, H, W]"""
@@ -284,86 +296,62 @@ class ConsistencyModelGenerator(nn.Module, IGenerator):
         c_in = self.c_in(sigma_view)
 
         # Network prediction
-        F_theta = self.net(c_in * x, t)
+        raw_output = self.net(concat_condition(c_in * x, condition, self.condition_channels), t)
 
         # Skip connection + output scaling
-        output = c_skip * x + c_out * F_theta
-
-        # Apply data consistency if available
-        if measurement is not None and mask is not None:
-            output = output * (1 - mask) + measurement * mask
-
-        return output
+        return c_skip * x + c_out * raw_output
 
     def multistep_inference(
         self,
         x: torch.Tensor,
         steps: int = 2,
-        measurement: torch.Tensor | None = None,
-        mask: torch.Tensor | None = None,
+        condition: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Multi-step inference for improved quality.
+        """Multistep consistency sampling (Song et al. 2023, Algorithm 1).
 
         Args:
-            x: Initial noise [B, C, H, W]
-            steps: Number of denoising steps (1-2 typical)
-            measurement: K-space measurement
-            mask: Sampling mask
+            x: Standard normal noise [B, C, H, W]; scaled to ``sigma_max`` here.
+            steps: Number of network evaluations (1-2 typical)
+            condition: Measured image the network was trained with.
 
         Returns:
-            Reconstructed output
+            The clean-image estimate of the last evaluation.
         """
-        B = x.shape[0]
-
-        # Create timestep schedule
         ts = torch.linspace(1.0, 0.0, steps + 1, device=x.device)[:-1]
+        sample = self.forward(self.sigma_max * x, ts[0].expand(x.shape[0]), condition)
+        for t in ts[1:]:
+            # The estimate already sits at sigma_min, so only the remaining variance is added.
+            spread = torch.sqrt(self.t_to_sigma(t) ** 2 - self.sigma_min**2)
+            noisy = sample + spread * torch.randn_like(sample)
+            sample = self.forward(noisy, t.expand(x.shape[0]), condition)
+        return sample
 
-        z = x
-        for t_val in ts:
-            t = torch.full((B,), t_val, device=x.device)
-            z = self.forward(z, t, measurement, mask)
+    def objective_pair(
+        self, network: nn.Module, x_0: torch.Tensor, condition: torch.Tensor | None = None
+    ) -> ObjectivePair:
+        """The consistency-training pair: this model at two adjacent levels of one noise draw.
 
-        return z
-
-    def compute_loss(
-        self,
-        x_0: torch.Tensor,
-        x_1: torch.Tensor,  # Not used, for API compatibility
-        measurement: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Compute Consistency Training loss.
-
-        Uses the CT objective: ||f(x + σn, σ) - f(x + σ'n', σ')||^2
-        where (σ, σ') are adjacent timesteps.
+        The lower level is the target and carries no gradient; at ``sigma_min`` it is ``x_0``
+        itself, which ties the chain of regressions to the data. ``network`` is this model as
+        the trainer wrapped it.
         """
-        B = x_0.shape[0]
-        device = x_0.device
-
-        # Sample timesteps
-        t = torch.rand(B, device=device)
-        t_next = (t - 1.0 / self.distillation_steps).clamp(min=0)
-
-        sigma = self.t_to_sigma(t)
-        sigma_next = self.t_to_sigma(t_next)
-
-        # Add noise
+        b = x_0.shape[0]
+        level = torch.randint(0, self.discretization_steps, (b,), device=x_0.device)
         noise = torch.randn_like(x_0)
-        x_t = x_0 + sigma.view(B, 1, 1, 1) * noise
-        x_t_next = x_0 + sigma_next.view(B, 1, 1, 1) * noise
 
-        # Get predictions (target uses stop_gradient)
+        def at(index: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            t = index / self.discretization_steps
+            return x_0 + self.t_to_sigma(t).view(b, *([1] * (x_0.dim() - 1))) * noise, t
+
+        x_hi, t_hi = at(level + 1)
+        prediction = network(x_hi, t_hi, condition=condition)
         with torch.no_grad():
-            target = self.forward(x_t_next, t_next)
-
-        pred = self.forward(x_t, t)
-
-        # Consistency loss
-        loss = F.mse_loss(pred, target)
-
-        return loss
+            target = self.forward(*at(level), condition=condition)
+        horizon = (self.num_timesteps or self.discretization_steps + 1) - 1
+        return ObjectivePair(prediction, target, x_hi, (t_hi * horizon).long())
 
     def generate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:
-        """Generate output from noise."""
+        """Generate output from standard normal noise ``z``."""
         return self.multistep_inference(z, steps=self.distillation_steps, **kwargs)
 
     def get_parameter_count(self) -> int:

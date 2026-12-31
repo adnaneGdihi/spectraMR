@@ -30,6 +30,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from spectramr.config.schemas.strictness import DeadKeySchema
+
 from .enums import AccelerationSchedule, reject_log_schedule
 from .renames import reject_renamed_keys
 from .severity_axes import (
@@ -37,10 +39,11 @@ from .severity_axes import (
     reject_degradation_range_bounds,
     reject_severity_overlap,
 )
+from .solver_seats import SolverSeatsConfig
 from .theta_prior import ThetaPriorConfig
 
 
-class DataConsistencyConfig(BaseModel):
+class DataConsistencyConfig(DeadKeySchema):
     """Data consistency constraint configuration with realistic noise simulation.
 
     **CRITICAL DATA LEAK FIX**: Added noise level parameters to prevent the model
@@ -65,6 +68,11 @@ class DataConsistencyConfig(BaseModel):
         "extra": "ignore",
         "frozen": True,
     }
+    DEAD_KEYS = frozenset(
+        {
+            "mode",
+        }
+    )
 
     # ==================== ACS & STABILIZATION (Phase 2) ====================
     enable_acs_decoupling: bool = Field(
@@ -210,7 +218,7 @@ DEFAULT_DC_METHOD: str = DataConsistencyConfig.model_fields["method"].default
 DEFAULT_DC_NOISE_SIGMA_SOURCE: str = DataConsistencyConfig.model_fields["noise_sigma_source"].default
 
 
-class CoilSensitivityConfig(BaseModel):
+class CoilSensitivityConfig(DeadKeySchema):
     """Coil sensitivity estimation configuration.
 
     Coil sensitivities describe the spatial sensitivity pattern of each
@@ -229,6 +237,13 @@ class CoilSensitivityConfig(BaseModel):
         "extra": "ignore",
         "frozen": True,
     }
+    DEAD_KEYS = frozenset(
+        {
+            "compute_sensitivities",
+            "enforce_hermitian_symmetry",
+            "use_cached_sensitivities",
+        }
+    )
 
     # `estimation_method` was never read (#306); the estimator is chosen by
     # physics.coil_processing.estimation.method. Refused here, record in removals.py.
@@ -259,7 +274,7 @@ class CoilSensitivityConfig(BaseModel):
     )
 
 
-class KSpaceConfig(BaseModel):
+class KSpaceConfig(DeadKeySchema):
     """K-space domain processing configuration.
 
     K-space is the Fourier domain of the MRI signal where acquisitions occur.
@@ -278,6 +293,11 @@ class KSpaceConfig(BaseModel):
         "extra": "ignore",
         "frozen": True,
     }
+    DEAD_KEYS = frozenset(
+        {
+            "normalize",
+        }
+    )
 
     enable_kspace_recon: bool = Field(
         default=False,
@@ -320,7 +340,7 @@ class RegularizationConfig(BaseModel):
 
     model_config = {
         "protected_namespaces": (),
-        "extra": "ignore",
+        "extra": "forbid",
         "frozen": True,
     }
 
@@ -393,7 +413,7 @@ class B0SimulationConfig(BaseModel):
 
     model_config = {
         "protected_namespaces": (),
-        "extra": "ignore",
+        "extra": "forbid",
         "frozen": True,
     }
 
@@ -424,21 +444,19 @@ class MotionCorrectionConfig(BaseModel):
     Motion during acquisition causes artifacts that can sometimes be corrected.
 
     Example:
-        >>> motion_config = MotionCorrectionConfig(
-        ...     enable_motion_correction=True,
-        ...     motion_type="translational",
-        ... )
+        >>> MotionCorrectionConfig().enable_motion_correction
+        False
     """
 
     model_config = {
         "protected_namespaces": (),
-        "extra": "ignore",
+        "extra": "forbid",
         "frozen": True,
     }
 
     enable_motion_correction: bool = Field(
         default=False,
-        description="Enable motion artifact correction",
+        description="Not implemented: true is refused.",
     )
     motion_type: str = Field(
         default="translational",
@@ -452,6 +470,17 @@ class MotionCorrectionConfig(BaseModel):
         default="standard",
         description="Method for motion correction: standard, rigid_slice_to_volume, etc.",
     )
+
+    @field_validator("enable_motion_correction")
+    @classmethod
+    def _no_motion_correction_stage(cls, value: bool) -> bool:
+        """No stage reads this block, so ``true`` would report a correction that never ran."""
+        if value:
+            raise ValueError(
+                "physics.motion_correction.enable_motion_correction is not implemented; "
+                "set it to false."
+            )
+        return value
 
 
 class CompressedSensingConfig(BaseModel):
@@ -471,7 +500,7 @@ class CompressedSensingConfig(BaseModel):
 
     model_config = {
         "protected_namespaces": (),
-        "extra": "ignore",
+        "extra": "forbid",
         "frozen": True,
     }
 
@@ -539,7 +568,7 @@ PINN_PDE_TYPES: tuple[str, ...] = (
 )
 
 
-class PINNConfig(BaseModel):
+class PINNConfig(DeadKeySchema):
     """Physics-Informed Neural Network (PINN) configuration.
 
     PINNs incorporate PDE constraints into the loss function.
@@ -559,6 +588,12 @@ class PINNConfig(BaseModel):
         "extra": "ignore",
         "frozen": True,
     }
+    DEAD_KEYS = frozenset(
+        {
+            "maxwell_constraints",
+            "sequence_parameters",
+        }
+    )
 
     enabled: bool = Field(
         default=False,
@@ -637,7 +672,7 @@ class BlochSimulationConfig(BaseModel):
 
     model_config = {
         "protected_namespaces": (),
-        "extra": "ignore",
+        "extra": "forbid",
         "frozen": True,
     }
 
@@ -788,7 +823,7 @@ class DigitalTwinAcquisitionConfig(BaseModel):
         return self
 
 
-class DigitalTwinConfig(BaseModel):
+class DigitalTwinConfig(DeadKeySchema):
     """Digital Twin MRI Simulator configuration.
 
     Controls the virtual fiducial marker embedding and physics-based
@@ -808,8 +843,14 @@ class DigitalTwinConfig(BaseModel):
         "extra": "ignore",
         "frozen": True,
     }
+    DEAD_KEYS = frozenset(
+        {
+            "amplitude",
+            "num_modes",
+        }
+    )
 
-    # Retired keys are refused here, not ignored under extra="ignore" (removals.py).
+    # Retired keys are refused here by name (removals.py).
     _reject_renamed = model_validator(mode="before")(
         classmethod(reject_renamed_keys("physics.digital_twin"))  # type: ignore[arg-type]
     )
@@ -1427,7 +1468,7 @@ class DigitalTwinConfig(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class ConcomitantFieldConfig(BaseModel):
+class ConcomitantFieldConfig(DeadKeySchema):
     """Concomitant-field correction at low B0 (idea 1: CAUR).
 
     Maxwell concomitant fields scale ~ G²/(2 B0) and become non-negligible
@@ -1439,6 +1480,11 @@ class ConcomitantFieldConfig(BaseModel):
         "extra": "ignore",
         "frozen": True,
     }
+    DEAD_KEYS = frozenset(
+        {
+            "field_strength_T",
+        }
+    )
 
     enabled: bool = Field(
         default=False,
@@ -1469,7 +1515,7 @@ class RelaxationPriorsConfig(BaseModel):
 
     model_config = {
         "protected_namespaces": (),
-        "extra": "ignore",
+        "extra": "forbid",
         "frozen": True,
     }
 
@@ -1519,11 +1565,24 @@ class CoilEstimationConfig(BaseModel):
     enabled: bool = True
     kernel_size: int = Field(default=6, ge=1)
     acs_size: int = Field(default=24, ge=1)
+    # Rows (dim -2, the readout of a line mask) of the box when taller than acs_size;
+    # None keeps the acs_size square.
+    acs_rows: int | None = Field(default=None, ge=1)
     # Conditioning maps of k-space cold diffusion: the input's full ACS (the behaviour
     # before this knob), or only k-space every mask of the ladder keeps (calibration_core).
     calibration_region: Literal["full_input_acs", "guaranteed_core"] = "full_input_acs"
     eigen_threshold: float = Field(default=0.95, gt=0, le=1)
     maps_path: str | None = None
+
+    @model_validator(mode="after")
+    def _acs_rows_extend_a_power_iter_box(self) -> "CoilEstimationConfig":
+        if self.acs_rows is None:
+            return self
+        if self.method != "power_iter":
+            raise ValueError(f"acs_rows needs method: power_iter, got {self.method!r}.")
+        if self.acs_rows < self.acs_size:
+            raise ValueError(f"acs_rows={self.acs_rows} is below acs_size={self.acs_size}.")
+        return self
 
 
 class CoilCombineConfig(BaseModel):
@@ -2734,7 +2793,7 @@ class MultiAcquisitionConfig(BaseModel):
         return self
 
 
-class PhysicsConfigSchema(BaseModel):
+class PhysicsConfigSchema(DeadKeySchema):
     """Comprehensive physics configuration for MRI reconstruction.
 
     Aggregates all physics-related parameters including data consistency,
@@ -2760,6 +2819,11 @@ class PhysicsConfigSchema(BaseModel):
         "extra": "ignore",
         "frozen": True,
     }
+    DEAD_KEYS = frozenset(
+        {
+            "non_cartesian",
+        }
+    )
 
     # Unread blocks removed on 2026-11-13 are refused here; records in removals.py.
     _reject_renamed = model_validator(mode="before")(
@@ -2770,6 +2834,11 @@ class PhysicsConfigSchema(BaseModel):
     data_consistency: DataConsistencyConfig = Field(
         default_factory=DataConsistencyConfig,
         description="Data consistency constraint configuration",
+    )
+
+    solvers: SolverSeatsConfig | None = Field(
+        default=None,
+        description="spectramr_io solvers before, inside and after the network, by position",
     )
 
     # Coil sensitivities
@@ -2869,6 +2938,19 @@ class PhysicsConfigSchema(BaseModel):
             "pulse-sequence co-design (idea 4). None disables."
         ),
     )
+
+    @model_validator(mode="after")
+    def _one_data_consistency(self) -> "PhysicsConfigSchema":
+        """A pinning layer and a solver step would both own the network's consistency."""
+        dc = self.data_consistency
+        seated = self.solvers is not None and self.solvers.data_consistency is not None
+        if seated and dc.enabled and str(dc.method).lower() != "none":
+            raise ValueError(
+                f"physics.data_consistency (method {dc.method!r}) pins the measured bins and "
+                "physics.solvers.data_consistency solves for them: declare one. Set "
+                "physics.data_consistency.enabled: false to keep the solver."
+            )
+        return self
 
     @model_validator(mode="after")
     def _scanner_preset_matches_field_strength(self) -> "PhysicsConfigSchema":

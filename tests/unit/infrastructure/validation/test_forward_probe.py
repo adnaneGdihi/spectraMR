@@ -1195,7 +1195,7 @@ def _ssot_witness_config(log_scaling: bool = True):
                 "enable_log_scaling": log_scaling,
             },
         },
-        undersampling={"enabled": True},
+        undersampling={},
         physics={
             "data_consistency": {"enabled": True, "method": "soft", "weight": 0.5}
         },
@@ -1514,3 +1514,35 @@ def test_the_probe_builds_a_loss_with_its_entry_kwargs(monkeypatch: pytest.Monke
     assert default.window_size == create_loss("ssim").window_size
     x, t = torch.rand(1, 1, 32, 32), torch.rand(1, 1, 32, 32)
     assert not torch.isclose(with_kwargs(x, t), default(x, t))
+
+
+class _MeasurementModel(torch.nn.Module):
+    """Reads ``measured``, not ``x``, and returns one map of ``x``'s channels."""
+
+    synthetic_forward_probe_output_channels = 1
+    synthetic_forward_probe_output_key = "map"
+    synthetic_forward_probe_kwargs_follow_input = True
+
+    def __init__(self, in_channels: int = 3, out_channels: int = 3, **kwargs: Any):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(in_channels, 1, 3, padding=1)
+
+    def synthetic_forward_probe_kwargs(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        return {"measured": x.clone()}
+
+    def forward(self, x: torch.Tensor, *, measured: torch.Tensor) -> dict[str, torch.Tensor]:
+        return {"flat": torch.ones_like(x), "map": self.conv(measured)}
+
+
+def test_probe_follows_a_declared_measurement_and_output_width(
+    _patch_registry: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from spectramr.models import registry as registry_mod
+
+    monkeypatch.setattr(registry_mod, "get_model_class", lambda name: _MeasurementModel)
+    cfg = _cfg(model_type="measurement", in_channels=3, out_channels=3)
+    result = synthetic_forward_probe(cfg, device="cpu", backward=True)
+    assert result.passed, result.message
+    # Without the declaration the output cannot depend on a different ``x``.
+    monkeypatch.setattr(_MeasurementModel, "synthetic_forward_probe_kwargs_follow_input", False)
+    assert synthetic_forward_probe(cfg, device="cpu").category == "input_invariant"

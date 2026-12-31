@@ -38,6 +38,5 @@ class TestAccelerationConfigSchema:
             AccelerationConfigSchema(schedule_steps=0)
 
     def test_extra_fields(self):
-        # extra="ignore" - extra fields are silently ignored for flexibility
-        schema = AccelerationConfigSchema(extra_field="value")
-        assert not hasattr(schema, "extra_field")  # Ignored, not added
+        with pytest.raises(ValidationError, match="no setting 'extra_field'"):
+            AccelerationConfigSchema(extra_field="value")

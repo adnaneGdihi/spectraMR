@@ -24,6 +24,18 @@ from spectramr.models.registry import register_model
 logger = logging.getLogger(__name__)
 
 
+def steady_state_mz(
+    pd: torch.Tensor, t1: torch.Tensor, tr: float | torch.Tensor
+) -> torch.Tensor:
+    """Longitudinal magnetisation ``PD * (1 - exp(-TR/T1))`` ahead of a 90-degree pulse (ms).
+
+    ``tr`` is a scalar or one value per sample ``[B]``; the maps are ``[B, 1, H, W]``.
+    """
+    if torch.is_tensor(tr) and tr.ndim:
+        tr = tr.view(-1, 1, 1, 1)
+    return pd * -torch.expm1(-tr / t1.clamp_min(1.0))
+
+
 class MultimodalEncoder(nn.Module):
     """Encoder for multimodal MRI data with Modality-Dropout."""
 
@@ -147,7 +159,7 @@ class PaDNet(nn.Module, IGenerator):
 
         Returns:
             - Training: Predicted noise [B, 3, H, W]
-            - Inference: Synthesized image [B, 1, H, W]"""
+            - Without timesteps: image [B, 1, H, W] rendered from the predicted q-maps"""
         if timesteps is not None:
             # Training Mode
             if context is None:
@@ -159,10 +171,9 @@ class PaDNet(nn.Module, IGenerator):
 
             return self.forward_diffusion(x, timesteps, context)
         else:
-            # Inference Mode
-            # Assume x is the condition image
-            sequence_params = kwargs.get("sequence_params", {})
-            return self.generate(x, sequence_params=sequence_params, **kwargs)
+            # Differentiable: DDIM sampling (``generate``) runs under no_grad, so an image loss
+            # through it trains nothing.
+            return self._render(self.predict_q_maps(x), kwargs.get("sequence_params") or {})
 
     def forward_diffusion(
         self,
@@ -286,30 +297,36 @@ class PaDNet(nn.Module, IGenerator):
             num_inference_steps=50,  # Default to 50 steps
         )
 
-        # 3. Physics-Informed Decode
+        return self._render(q_maps, sequence_params)  # ty: ignore[invalid-argument-type]
+
+    def _render(self, q_maps: torch.Tensor, sequence_params: dict[str, float]) -> torch.Tensor:
+        """Decode q-maps [B, 3, H, W] (T1, T2, PD) to a magnitude image [B, 1, H, W]."""
         # Bloch solver expects m0 (PD), T1, T2.
         # q_maps channels: 0=T1, 1=T2, 2=PD
         t1_map = q_maps[:, 0:1]
         t2_map = q_maps[:, 1:2]
         pd_map = q_maps[:, 2:3]
 
-        # Construct m0 tensor for Bloch solver: [B, H, W, 3] (Mx, My, Mz)
-        # Initially Mz = PD, Mx=My=0
+        # [B, H, W, 3] (Mx, My, Mz): the solver excites Mz and applies T2 only, so Mz enters
+        # as the spin-echo steady state PD * (1 - exp(-TR/T1)).
+        tr = sequence_params.get("tr", 500.0)
+        pd_map = steady_state_mz(pd_map, t1_map, tr)
         m0 = torch.zeros(q_maps.shape[0], q_maps.shape[2], q_maps.shape[3], 3, device=q_maps.device)
         m0[..., 2] = pd_map.squeeze(1)
 
         # Update solver params
-        self.bloch_solver.tr = sequence_params.get("tr", 500.0)
+        self.bloch_solver.tr = tr
         self.bloch_solver.te = sequence_params.get("te", 10.0)
-        self.bloch_solver.t1 = t1_map.squeeze(
+        self.bloch_solver.t1 = t1_map.squeeze(  # ty: ignore[invalid-assignment]
             1
         )  # This might need to be passed per voxel if solver supports it
-        self.bloch_solver.t2 = t2_map.squeeze(1)
+        self.bloch_solver.t2 = t2_map.squeeze(1)  # ty: ignore[invalid-assignment]
 
         # Solve
         signal = self.bloch_solver(m0)
 
         # Signal is [B, H, W, 2] (real, imag)
         # Return magnitude
-        magnitude = torch.sqrt(signal[..., 0] ** 2 + signal[..., 1] ** 2)
+        # exp(-TE/T2) underflows for short T2, and sqrt has an infinite slope at zero.
+        magnitude = torch.sqrt(signal[..., 0] ** 2 + signal[..., 1] ** 2 + 1e-12)
         return magnitude.unsqueeze(1)  # [B, 1, H, W]

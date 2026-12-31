@@ -5,7 +5,7 @@ This package provides the TRELLIS Structured LATent representation system
 for unified 3D generation and decoding to multiple output formats.
 """
 
-from .interfaces import ISLATDecoder, ISLATEcoder, ISLATRepresentation, SLATConfig
+from .interfaces import SLATConfig
 from .renderers import (
     BaseRenderer,
     RendererOutput,
@@ -15,9 +15,6 @@ from .renderers import (
 )
 
 __all__ = [
-    "ISLATDecoder",
-    "ISLATEcoder",
-    "ISLATRepresentation",
     "SLATConfig",
     # Renderers
     "RendererOutput",

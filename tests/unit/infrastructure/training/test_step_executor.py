@@ -118,7 +118,7 @@ class TestSingleStep:
 
         result = trainer.execute_step([config], epoch=0, global_step=0)
 
-        assert "generator_loss" in result
+        assert "g_total_loss" in result
         assert amp_policy.backward_and_step.called
         kw = amp_policy.backward_and_step.call_args.kwargs
         assert kw["model_name"] == "generator"
@@ -172,8 +172,8 @@ class TestMultiStep:
 
         result = trainer.execute_step(configs, epoch=1, global_step=10)
 
-        assert "discriminator_loss" in result
-        assert "generator_loss" in result
+        assert "d_total_loss" in result
+        assert "g_total_loss" in result
         assert amp_policy.backward_and_step.call_count == 2
 
 

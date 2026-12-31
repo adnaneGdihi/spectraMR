@@ -7,8 +7,8 @@ permanently and costs a version number rather than an amend. Each check is chose
 for a failure that is *quiet* at build time:
 
 * **completeness** -- the wheel payload must equal ``src/spectramr`` plus the declared
-  ``force-include`` trees exactly; a ``[tool.hatch.build] exclude`` can take the config
-  presets with it.
+  ``force-include`` trees exactly; a ``[tool.hatch.build] exclude`` can take a packaged
+  data file with it.
 * **version agreement** -- four files state the version independently and nothing
   else compares them. ``--expect-version`` adds the git tag as a fifth, the one
   disagreement that cannot be repaired: ``v0.1.1`` at a tree declaring ``0.1.0``

@@ -254,28 +254,7 @@ class ScoreDisentangle(nn.Module):
         return x_t
 
 
-def create_score_disentangle(
-    hidden_channels: int = 64,
-    guidance_scale: float = 2.0,
-) -> ScoreDisentangle:
-    """Factory function for Score-Disent.
-
-    Args:
-        hidden_channels: Feature channels
-        guidance_scale: CFG weight
-
-    Returns:
-        Configured model
-    """
-    return ScoreDisentangle(
-        in_channels=2,
-        hidden_channels=hidden_channels,
-        guidance_scale=guidance_scale,
-    )
-
-
 __all__ = [
     "ScoreDisentangle",
     "ScoreNetwork",
-    "create_score_disentangle",
 ]

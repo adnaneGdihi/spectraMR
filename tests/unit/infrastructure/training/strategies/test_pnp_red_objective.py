@@ -11,15 +11,13 @@ that silently no-ops). The fix adds a Regularization-by-Denoising term
 where the generator ``D`` denoises the current reconstruction ``x``. These
 tests assert the KEY properties of the fix:
 
-* ``_compute_losses_impl`` returns a ``loss_red`` key distinct from the base
-  recon loss, and folds it into ``g_total_loss``;
+* the strategy declares a ``loss_red`` term for the step engine;
 * the RED term flows gradient into the generator/denoiser parameters
   (so it actually shapes training, not a detached constant);
 * the weight is the declared ``training.pnp.lambda_red`` (schema default 0.05).
 
 The strategy is constructed via ``object.__new__`` with only the attributes
-the tested method touches; the parent ``_compute_losses_impl`` is stubbed so
-the test isolates the RED contribution.
+the term touches.
 """
 
 from __future__ import annotations
@@ -29,10 +27,10 @@ import types
 import torch
 import torch.nn as nn
 
-from spectramr.infrastructure.training.strategies import reconstruction as recon_mod
 from spectramr.infrastructure.training.strategies.pnp_strategy import (
     PnPStrategy,
 )
+from spectramr.infrastructure.training.strategies.ulf_map_strategy import UlfMapStrategy
 
 
 class _Denoiser(nn.Module):
@@ -56,71 +54,46 @@ def _make_strategy(generator: nn.Module, lambda_red: float) -> PnPStrategy:
     return s
 
 
-def _stub_parent(monkeypatch, base_dict):
-    """Stub ReconstructionTrainingStrategy._compute_losses_impl -> base_dict."""
-
-    def _fake(self, *, input_batch=None, target_batch=None, epoch=0, **kwargs):
-        # The parent exposes its grad-carrying prediction on the strategy.
-        self._last_prediction = self.env.generator(input_batch)
-        return dict(base_dict)
-
-    monkeypatch.setattr(
-        recon_mod.ReconstructionTrainingStrategy,
-        "_compute_losses_impl",
-        _fake,
-    )
+def _red_terms(strategy, prediction: torch.Tensor) -> dict[str, torch.Tensor]:
+    """The declared terms, computed on ``prediction`` as the step engine does."""
+    ctx = types.SimpleNamespace(graded=types.SimpleNamespace(pred=prediction))
+    return {term.name: term.compute(ctx) for term in strategy._plan_step(None)[1]}
 
 
 class TestPnPRedObjective:
-    def test_adds_red_term_distinct_from_base(self, monkeypatch):
+    def test_declares_a_red_term(self):
         gen = _Denoiser()
         s = _make_strategy(gen, lambda_red=0.1)
-        base_recon = torch.tensor(3.0, requires_grad=True)
-        _stub_parent(monkeypatch, {"g_total_loss": base_recon, "loss_l1": base_recon})
+        out = _red_terms(s, gen(torch.randn(2, 2, 8, 8)))
 
-        target = torch.randn(2, 2, 8, 8)
-        # RED regularizes the reconstruction = gen(input_batch); supply a real
-        # undersampled input so the denoiser runs on the model's OUTPUT (not the
-        # ground-truth target, which was the pre-fix no-op).
-        out = s._compute_losses_impl(
-            input_batch=torch.randn(2, 2, 8, 8), target_batch=target, epoch=0
-        )
-
-        assert "loss_red" in out, "PnP did not add a RED prior term"
-        # RED term is a non-trivial penalty distinct from the base recon loss.
+        assert list(out) == ["loss_red"], "PnP did not declare a RED prior term"
         assert out["loss_red"].item() > 0.0
-        assert not torch.equal(out["loss_red"], out["loss_l1"])
-        # g_total_loss must include the RED contribution.
-        expected_total = base_recon + out["loss_red"]
-        assert torch.allclose(out["g_total_loss"], expected_total)
 
-    def test_red_flows_gradient_to_denoiser(self, monkeypatch):
+    def test_red_flows_gradient_to_denoiser(self):
         gen = _Denoiser()
         s = _make_strategy(gen, lambda_red=0.5)
-        _stub_parent(monkeypatch, {"g_total_loss": torch.zeros(())})
+        _red_terms(s, gen(torch.randn(1, 2, 8, 8)))["loss_red"].backward()
 
-        target = torch.randn(1, 2, 8, 8)
-        out = s._compute_losses_impl(
-            input_batch=torch.randn(1, 2, 8, 8), target_batch=target, epoch=0
-        )
-
-        out["g_total_loss"].backward()
         grads = [p.grad for p in gen.parameters()]
         assert all(g is not None for g in grads), "RED term detached from denoiser"
         assert any(g.abs().sum().item() > 0 for g in grads), (
             "RED term produced zero gradient on the denoiser params"
         )
 
-    def test_weight_is_the_declared_pnp_lambda_red(self, monkeypatch):
+    def test_weight_is_the_declared_pnp_lambda_red(self):
         gen = _Denoiser()
-        _stub_parent(monkeypatch, {"g_total_loss": torch.zeros(())})
-        x = torch.randn(1, 2, 8, 8)
-        out = _make_strategy(gen, lambda_red=2.5)._compute_losses_impl(
-            input_batch=x, target_batch=x, epoch=0
-        )["loss_red"]
+        s = _make_strategy(gen, lambda_red=2.5)
+        x = gen(torch.randn(1, 2, 8, 8))
+        out = _red_terms(s, x)["loss_red"]
         with torch.no_grad():
-            expected = 2.5 * _make_strategy(gen, 2.5)._red_prior(gen(x))
+            expected = 2.5 * s._red_prior(x)
         torch.testing.assert_close(out.detach(), expected)
+
+    def test_a_subclass_keeps_the_parent_terms(self):
+        s = object.__new__(UlfMapStrategy)
+        s._pnp_cfg = types.SimpleNamespace(enabled=True, lambda_red=0.1)
+        assert [t.name for t in s._plan_step(None)[1]] == ["loss_red"]
+        assert not UlfMapStrategy.runs_plain_step()
 
     def test_schema_default_and_validation(self):
         from pydantic import ValidationError
@@ -131,7 +104,7 @@ class TestPnPRedObjective:
         with pytest.raises(ValidationError):
             PnPTrainingConfigSchema(lambda_red=-1.0)
 
-    def test_weight_scales_red_term(self, monkeypatch):
+    def test_weight_scales_red_term(self):
         # Same denoiser + input, two weights -> RED term scales linearly.
         torch.manual_seed(0)
         gen = _Denoiser()
@@ -139,11 +112,10 @@ class TestPnPRedObjective:
 
         s_small = _make_strategy(gen, lambda_red=0.1)
         s_large = _make_strategy(gen, lambda_red=1.0)
-        _stub_parent(monkeypatch, {"g_total_loss": torch.zeros(())})
 
         with torch.no_grad():
-            red_small = s_small._red_prior(target) * 0.1
-            red_large = s_large._red_prior(target) * 1.0
+            red_small = _red_terms(s_small, target)["loss_red"]
+            red_large = _red_terms(s_large, target)["loss_red"]
         assert torch.allclose(red_large, red_small * 10.0)
 
 
@@ -367,13 +339,11 @@ class TestPnPComplexLayout:
         assert out.is_complex()
 
 
-def test_red_is_skipped_when_pnp_is_disabled(monkeypatch):
+def test_red_is_skipped_when_pnp_is_disabled():
     gen = _Denoiser()
     s = _make_strategy(gen, None)
     s._pnp_cfg = types.SimpleNamespace(enabled=False)
-    _stub_parent(monkeypatch, {"g_total_loss": torch.zeros(())})
-    x = torch.randn(1, 2, 8, 8)
-    assert "loss_red" not in s._compute_losses_impl(input_batch=x, target_batch=x, epoch=0)
+    assert s._plan_step(None)[1] == ()
 
 
 def test_unconsumed_admm_knob_raises():

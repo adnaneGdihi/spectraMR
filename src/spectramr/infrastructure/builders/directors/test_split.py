@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader
 
 from spectramr.config.schemas.enums import SplitRole
 from spectramr.data.index.manifest_v1 import ManifestRefusedError, read_v1
-from spectramr.data.index.paired_partition import declares_test_set_in
+from spectramr.data.index.paired_partition import declares_test_set_in, declares_twin_heldout
 from spectramr.data.splits.split_guard import assert_disjoint_subjects
 
 #: A held-out or inference pass is never capped.
@@ -47,6 +47,8 @@ def config_for_test_split(config: Any) -> Any:
             "on a partition that carves one. Refusing to build a 'test' loader from the "
             "validation or training manifest."
         )
+    if declares_twin_heldout(config.data):
+        return _config_for_held_out_patients(config)
     source = config.data.source
     if not source.test_index_path:
         return _config_for_partition_test(config)
@@ -151,6 +153,17 @@ def _config_validating_on(config: Any, index_path: str) -> Any:
     return config.model_copy(update=update)
 
 
+def _config_for_held_out_patients(config: Any) -> Any:
+    """A copy whose validation split serves the scanner twin's held-out patients, uncapped."""
+    twin = config.data.scanner_twin.model_copy(update={"held_out_as_validation": True})
+    update: dict[str, Any] = {"data": config.data.model_copy(update={"scanner_twin": twin})}
+    validation = getattr(config, "validation", None)
+    if validation is not None:
+        loader = validation.loader.model_copy(update=UNCAPPED_LOADER)
+        update["validation"] = validation.model_copy(update={"loader": loader})
+    return config.model_copy(update=update)
+
+
 def _config_for_partition_test(config: Any) -> Any:
     """The partition's test subjects, pinned, become the validation subjects of a copy.
 
@@ -183,6 +196,13 @@ def _config_for_partition_test(config: Any) -> Any:
     return config.model_copy(update=update)
 
 
+def measured_test_sessions(config: Any) -> list[str]:
+    """The session files the held-out pass reads instead of the simulated people; empty: none."""
+    mixed = getattr(getattr(config, "data", None), "mixed", None)
+    sessions = getattr(mixed, "real_sessions", None)
+    return list(sessions.test_sessions) if sessions is not None else []
+
+
 def build_test_loader(config: Any, device: Any = None, **loader_kwargs: Any) -> DataLoader:
     """The test loader for ``config``; ``loader_kwargs`` are ``build_dataloaders``' arguments.
 
@@ -193,6 +213,10 @@ def build_test_loader(config: Any, device: Any = None, **loader_kwargs: Any) -> 
         DataPipelineDirector,
     )
 
+    if measured_test_sessions(config):
+        from spectramr.data.builders.real_sessions import session_test_loader
+
+        return session_test_loader(config.data, TEST_BATCH_SIZE)
     director = DataPipelineDirector(config_for_test_split(config), device)
     _, test_loader = director.build_dataloaders(
         **loader_kwargs,
@@ -209,4 +233,5 @@ __all__ = [
     "config_for_calibration_split",
     "config_for_test_split",
     "declares_test_set",
+    "measured_test_sessions",
 ]

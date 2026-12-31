@@ -4,6 +4,8 @@ import argparse
 import logging
 from pathlib import Path
 
+from spectramr.cli.commands._shared import parse_slurm_overrides
+
 logger = logging.getLogger(__name__)
 
 
@@ -17,21 +19,11 @@ def campaign_submit(args: argparse.Namespace) -> int:
     # --only is a comma-separated list. --include / --exclude are repeatable
     # `key=value` selectors (key in {name, role, tag.<key>}).
     only = [s for raw in (args.only or []) for s in raw.split(",") if s]
-    # --slurm is `key=value`, repeatable. Split once from the left so a value
-    # containing '=' survives; the orchestrator owns key/type validation.
-    slurm_overrides: dict[str, str] = {}
-    for raw in getattr(args, "slurm", None) or []:
-        if "=" not in raw:
-            logger.error(f"Invalid --slurm {raw!r}: expected 'key=value' form.")
-            return 1
-        key, value = raw.split("=", 1)
-        slurm_overrides[key.strip()] = value.strip()
-    # --time is sugar for --slurm time=...; two spellings of one value must agree.
-    if getattr(args, "time", None) is not None:
-        if slurm_overrides.get("time", args.time) != args.time:
-            logger.error("Conflicting --time and --slurm time=...; pass one.")
-            return 1
-        slurm_overrides["time"] = args.time
+    try:
+        slurm_overrides = parse_slurm_overrides(args)
+    except ValueError as exc:
+        logger.error(str(exc))
+        return 1
     try:
         orchestrator = CampaignOrchestrator(
             base_dir=base_dir,

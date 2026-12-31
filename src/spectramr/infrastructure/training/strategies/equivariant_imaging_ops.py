@@ -29,6 +29,7 @@ from spectramr.infrastructure.physics.multicoil_ei_operator import (
     MulticoilEIOperator,
     interleaved_to_complex,
 )
+from spectramr.models.losses.elementary import shared_loss
 from spectramr.models.losses.masked_kspace_l2_loss import MaskedKSpaceL2Loss
 
 __all__ = [
@@ -124,14 +125,12 @@ def alternate_repetition_anchor(
     context: dict[str, Any],
     operator: MulticoilEIOperator | None,
     emits_kspace: bool,
-    env: Any,
+    masked_l2: Callable[..., torch.Tensor],
 ) -> torch.Tensor:
     r"""Rep-EI's measurement term: :math:`\lVert M(\hat k - y^{(2)})\rVert^2`.
 
     Scored by the arm's declared ``masked_kspace_l2``, the loss the CoNEX
     ``same``-mask arm trains on, so ``alpha_equivariance: 0`` reproduces that arm.
-    Resolved from the built losses rather than constructed: an anchor the YAML
-    does not declare would be a second, unaudited objective.
     """
     loss_mask = context.get("loss_mask")
     if loss_mask is None:
@@ -139,13 +138,6 @@ def alternate_repetition_anchor(
             "equivariant_imaging.measurement_target: alternate_repetition scores the "
             "lines `loss_mask` selects, and the batch carries none. Declare the "
             "`complementary_rep_masking` transform."
-        )
-    losses = (getattr(env, "losses", None) or {}) if env is not None else {}
-    masked_l2 = next((fn for fn in losses.values() if isinstance(fn, MaskedKSpaceL2Loss)), None)
-    if masked_l2 is None:
-        raise ValueError(
-            "equivariant_imaging.measurement_target: alternate_repetition needs "
-            "`masked_kspace_l2` in losses.kspace_losses; none was built."
         )
     predicted = network_kspace(output, operator, emits_kspace)
     return masked_l2(predicted, target, loss_mask=loss_mask)
@@ -177,8 +169,7 @@ def measured_anchor(
     r""":math:`\lVert A\hat x - y\rVert^2` averaged, or the GSURE risk under Robust EI."""
     if gsure is not None:
         return gsure(predicted, measured)
-    resid = predicted - measured
-    return (resid.conj() * resid).real.mean()
+    return shared_loss("measurement_consistency")(predicted, measured)
 
 
 def model_domains(config: Any) -> tuple[bool, bool]:

@@ -9,12 +9,12 @@ from __future__ import annotations
 from typing import Any
 
 from spectramr.domain.exceptions import ConfigurationError
-from spectramr.infrastructure.validation.config_health.support import strategy_class_tolerating
-from spectramr.infrastructure.validation.witness.checks.classical_recon_masks import (
+from spectramr.infrastructure.solver_seats.masks import (
     DrawnMask,
     mask_defects,
 )
-from spectramr.models.generators.classical_recon_arrays import DELIVERED_AXES, KSPACE_SERIES
+from spectramr.infrastructure.validation.config_health.support import strategy_class_tolerating
+from spectramr.models.generators.classical_recon_axes import DELIVERED_AXES, KSPACE_SERIES
 from spectramr.models.generators.classical_recon_frames import BASIS, TemporalBasis
 
 __all__ = ["series_defects"]

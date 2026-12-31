@@ -2,8 +2,7 @@
 
 * :class:`SpatiotemporalMRFReconStrategy`
   (``spatiotemporal_mrf_recon``) — 4D Beltrami SFC over spiral
-  ``(k_x, k_y, t)`` MRF acquisitions. Reuses
-  :class:`SeparableBeltrami4DSolver`.
+  ``(k_x, k_y, t)`` MRF acquisitions.
 * :class:`RiemannianMRFDiffusionStrategy`
   (``riemannian_mrf_diffusion``) — Riemannian DSM on the
   Bloch parameter manifold. Score is provided by
@@ -22,7 +21,6 @@ import logging
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.data.batch_types import read_batch_field
@@ -32,32 +30,21 @@ from spectramr.infrastructure.physics.manifolds.bloch_mrf_manifold import (
     inverse_cayley_hilbert_chart,
 )
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
-from spectramr.infrastructure.training.strategies.loss_folding import (
-    declared_loss_weights,
-    scheduled_overrides,
-)
-from spectramr.infrastructure.training.strategies.loss_folding_apply import (
-    fold_builder_image_losses,
-)
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
+from spectramr.infrastructure.training.strategies.sfc_conformal_losses import _inline_weight
 from spectramr.models.capabilities import StrategyCapabilities
+
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term, graded_loss
+from .fmri_surface_steps import log_uniform_sigma
 
 logger = logging.getLogger(__name__)
 
 
-def _inline_weight(declared: dict[str, float], name: str, spelling: str, owner: str) -> float:
-    """The declared weight of an inline term; an undeclared term cannot be weighted."""
-    weight = declared.get(name)
-    if weight is None:
-        raise ValueError(
-            f"{owner} computes an inline {spelling} term whose weight lives on "
-            f"losses.image_losses: declare `- {{name: {spelling}, weight: <w>}}`."
-        )
-    return float(weight)
-
-
-class SpatiotemporalMRFReconStrategy(BaseTrainingStrategy):
+class SpatiotemporalMRFReconStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """4D Beltrami SFC for spiral MRF reconstruction.
 
     Treats ``input_batch[B, C, T, H, W]`` as the spiral MRF data and
@@ -97,37 +84,11 @@ class SpatiotemporalMRFReconStrategy(BaseTrainingStrategy):
                 "input). Set training.spatiotemporal_mrf_recon.lambda_mu and lambda_nu to 0.0."
             )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch
-        recon = self.generator_model(input_batch)
-        recon_loss = F.l1_loss(recon, target_batch)
-        total = self._live_loss_weight("l1") * recon_loss
-        out = {
-            "g_total_loss": total,
-            "stmrf_param_fidelity": recon_loss.detach(),
-        }
-        aux = fold_builder_image_losses(
-            getattr(self.env, "losses", None),
-            self._weight_table,
-            scheduled_overrides(self),
-            recon,
-            target_batch,
-            out,
-            inline_managed=self.inline_losses,
-            iteration=resolve_loop_iteration(self),
-        )
-        if aux is not None:
-            out["g_total_loss"] = total + aux
-        return out
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (Term("stmrf_param_fidelity", graded_loss("l1"), "l1"),)
 
 
-class RiemannianMRFDiffusionStrategy(BaseTrainingStrategy):
+class RiemannianMRFDiffusionStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Riemannian DSM on the Bloch parameter manifold (MRF §2).
 
     Forward noising: chart-space Brownian motion. Reverse: tangent
@@ -171,30 +132,21 @@ class RiemannianMRFDiffusionStrategy(BaseTrainingStrategy):
         )
         self.manifold = BlochMRFManifold()
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """Noise the clean parameters in the chart; the score model also reads the fingerprint."""
+        target_batch = step.target_batch
         if target_batch.shape[-1] != 5:
             raise ValueError("RiemannianMRFDiffusionStrategy expects [..., 5] Bloch params")
-        device = target_batch.device
-        b = target_batch.shape[0]
-        log_lo, log_hi = (
-            torch.full((), self.sigma_min, device=device).log(),
-            torch.full((), self.sigma_max, device=device).log(),
-        )
-        sigma = (log_lo + torch.rand(b, device=device) * (log_hi - log_lo)).exp()
+        sigma = log_uniform_sigma(self, target_batch.shape[0], target_batch.device)
         z_clean = cayley_hilbert_chart(target_batch)
         noise = torch.randn_like(z_clean)
         z_noisy = z_clean + sigma.view(-1, 1) * noise
         theta_noisy = inverse_cayley_hilbert_chart(z_noisy)
-        fingerprint = kwargs.get("fingerprint")
+        fingerprint = step.extras.get("fingerprint")
         if fingerprint is None:
-            fingerprint = read_batch_field(self._resolve_legacy_batch(input_batch, kwargs), "fingerprint")
+            fingerprint = read_batch_field(
+                self._resolve_legacy_batch(step.input_batch, step.extras), "fingerprint"
+            )
         if fingerprint is None:
             raise ValueError(
                 "RiemannianMRFDiffusionStrategy requires a 'fingerprint' key on "
@@ -219,13 +171,28 @@ class RiemannianMRFDiffusionStrategy(BaseTrainingStrategy):
             {"theta_noisy": theta_noisy, "sigma": sigma},
             extra={"model_input_key": "theta_noisy"},
         )
-        score = self.generator_model(theta_noisy, sigma, fingerprint)
-        target_score = -noise / sigma.view(-1, 1).clamp_min(1e-6)
-        loss = F.mse_loss(score, target_score)
-        return {
-            "g_total_loss": self._live_loss_weight("l2") * loss,
-            "riemannian_mrf_dsm": loss.detach(),
-        }
+        return PreparedInputs(
+            theta_noisy, batch_context={"sigma": sigma, "fingerprint": fingerprint, "noise": noise}
+        )
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        ctx = prepared.batch_context
+        return Prediction(
+            self.generator_model(prepared.model_input, ctx["sigma"], ctx["fingerprint"])
+        )
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        # sigma^2 weighting (Song & Ermon 2019): the target is -noise / sigma, so an unweighted
+        # error is dominated by sigma_min by a factor (sigma_max / sigma_min)^2.
+        sigma = prepared.batch_context["sigma"]
+        return LossInputs(
+            pred=sigma.view(-1, 1) * prediction.output, target=-prepared.batch_context["noise"]
+        )
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (Term("riemannian_mrf_dsm", graded_loss("l2"), "l2"),)
 
 
 __all__ = [

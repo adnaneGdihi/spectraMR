@@ -6,13 +6,6 @@ from spectramr.core.compute_device import resolve_torch_device
 
 from .base_diffusion import Diffusion
 
-try:
-    from scipy.stats import rice
-
-    SCIPY_AVAILABLE = True
-except ImportError:
-    SCIPY_AVAILABLE = False
-
 
 class RicianDiffusion(Diffusion):
     """Implements a diffusion process using Rician noise.
@@ -41,10 +34,6 @@ class RicianDiffusion(Diffusion):
         self.device = device
 
         super().__init__(timesteps, beta_schedule, device)
-        if not SCIPY_AVAILABLE:
-            raise ImportError(
-                "SciPy is required for RicianDiffusion. Please install it: pip install scipy",
-            )
 
         self.v_min = v_min
         self.v_max = v_max
@@ -62,6 +51,8 @@ class RicianDiffusion(Diffusion):
         # standardization.
         # This is done once at initialization for efficiency.
         v_schedule_np = self.v_schedule.cpu().numpy()
+        from scipy.stats import rice  # deferred: registry import does not need scipy.stats
+
         # Assuming scale (sigma) = 1 for the base Gaussians used to generate
         # Rician noise.
         means_np = np.array([rice.mean(v, scale=1) for v in v_schedule_np])
@@ -70,21 +61,18 @@ class RicianDiffusion(Diffusion):
         self.means = torch.from_numpy(means_np).float().to(device)
         self.stds = torch.from_numpy(stds_np).float().to(device)
 
+    def forward_noise(self, like: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        """Rician noise at the non-centrality of step ``t``, standardised to mean 0, variance 1."""
+        v_t = self._extract(self.v_schedule, t, like.shape)
+        mean_t = self._extract(self.means, t, like.shape)
+        std_t = self._extract(self.stds, t, like.shape)
+        # R = sqrt((g1 + v)^2 + g2^2) with g1, g2 ~ N(0, 1).
+        rician = torch.sqrt((torch.randn_like(like) + v_t) ** 2 + torch.randn_like(like) ** 2)
+        return (rician - mean_t) / std_t
+
     def q_sample(self, x_start, t, noise=None):
         if noise is None:
-            # Extract scheduled parameters for the given timesteps t
-            v_t = self._extract(self.v_schedule, t, x_start.shape)
-            mean_t = self._extract(self.means, t, x_start.shape)
-            std_t = self._extract(self.stds, t, x_start.shape)
-
-            # Generate Rician noise: R = sqrt((g1+v)^2 + g2^2) where
-            # g1, g2 ~ N(0,1)
-            g1 = torch.randn_like(x_start)
-            g2 = torch.randn_like(x_start)
-            rician_unstd = torch.sqrt((g1 + v_t) ** 2 + g2**2)
-
-            # Standardize the noise to have mean=0, variance=1
-            noise = (rician_unstd - mean_t) / std_t
+            noise = self.forward_noise(x_start, t)
 
         sqrt_alphas_cumprod_t = self._extract(
             self.sqrt_alphas_cumprod,

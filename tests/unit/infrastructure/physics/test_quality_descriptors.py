@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from typing import Any
 
 import pytest
 import torch
 
 from spectramr.core.metrics.registry import get_metric
+from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.infrastructure.physics.quality_descriptors import (
     QualityDescriptor,
     UnmeasurableAttributeError,
@@ -315,3 +317,24 @@ def test_resample_to_spacing_runs_the_area_op_and_matches_torch(monkeypatch):
     out = resample_to_spacing(vol, (5.0, 1.0, 1.0), (5.0, 4.0, 4.0), return_to_source_grid=False)
     assert ("resample:area", "cpu") in seen
     torch.testing.assert_close(out, F.interpolate(vol[None, None], size=(6, 4, 4), mode="area")[0, 0])
+
+
+def test_kspace_method_cuts_in_plane_and_averages_slices():
+    vol = torch.rand(4, 32, 32)
+    kw: dict[str, Any] = {"method": "kspace", "apodization": 0.6}
+    same_slices = resample_to_spacing(vol, (2.0, 1.0, 1.0), (2.0, 2.0, 2.0), **kw)
+    k = fft2c(same_slices.to(torch.complex64)).abs()
+    assert k[:, :7].max() < 1e-2 * k.max()  # lines beyond the kept extent (magnitude leaks a little)
+    coarse = resample_to_spacing(
+        vol, (2.0, 1.0, 1.0), (4.0, 2.0, 2.0), return_to_source_grid=False, **kw
+    )
+    thin = resample_to_spacing(
+        vol, (2.0, 1.0, 1.0), (2.0, 2.0, 2.0), return_to_source_grid=False, **kw
+    )
+    torch.testing.assert_close(coarse, thin.reshape(2, 2, 16, 16).mean(1))
+
+
+@pytest.mark.parametrize("bad", [{"method": "sinc"}, {"method": "kspace"}, {"apodization": 0.6}])
+def test_unknown_or_incomplete_resampling_method_raises(bad):
+    with pytest.raises(ValueError, match="method"):
+        resample_to_spacing(torch.rand(1, 8, 8), (5.0, 1.0, 1.0), (5.0, 2.0, 2.0), **bad)

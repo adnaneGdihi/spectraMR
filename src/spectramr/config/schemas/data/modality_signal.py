@@ -135,6 +135,7 @@ class AcquisitionMetadataConfigSchema(BaseModel):
             "TI":  float (ms),    # -1 sentinel when no IR
             "FA":  float (deg),
             "B0":  float (T),
+            "PLD": float (ms),    # and asl_label, offset_ppm, mt_state: one per image
             "contrast_type": "spin_echo" | "inversion_recovery" | "gradient_echo" | "diffusion_weighted",
         }
 
@@ -174,7 +175,12 @@ class AcquisitionMetadataConfigSchema(BaseModel):
     fields: list[_ScanField] = Field(
         default_factory=_default_scan_fields,
         description="Which scan parameters to read. ``TI`` only meaningful for "
-        "inversion-recovery sequences; ``b_value``/``bvec`` only for DWI.",
+        "inversion-recovery sequences; ``b_value``/``bvec`` only for DWI; ``PLD``, ``LD`` (label duration, ms) "
+        "and ``asl_label`` (1 control, -1 label) for ASL; ``offset_ppm`` for CEST and WASSR; "
+        "``mt_state`` (1 with the MT pulse) for magnetisation transfer. A quantitative record may "
+        "state ``b_values``, ``post_label_delay_ms``, ``asl_label`` or ``saturation_offset_ppm`` "
+        "itself when they differ between records; the field is then named here and not in "
+        "``defaults``.",
     )
     defaults: dict[str, float | str | list[float]] = Field(
         default_factory=dict,

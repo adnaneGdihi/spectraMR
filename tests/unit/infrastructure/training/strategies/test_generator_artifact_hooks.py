@@ -9,13 +9,14 @@ import torch
 from spectramr.infrastructure.training.strategies import reconstruction
 from spectramr.infrastructure.training.strategies.generator_artifact_hooks import (
     auxiliary_loss_keys,
+    collect_auxiliary_losses,
     corrupted_input_metrics,
     fold_auxiliary_losses,
 )
 from spectramr.infrastructure.training.strategies.mixins.model_validation import (
     ModelValidationMixin,
 )
-from spectramr.models.factories.model_factory import ModelFactory
+from spectramr.models.construction.construct import construct_generator
 
 # Importing the module registers the generator; run alone, nothing else imports it.
 from spectramr.models.generators import artifact_aware_augmentation  # noqa: F401
@@ -31,7 +32,7 @@ BLOCK = {
 
 
 def _model():
-    return ModelFactory().create_generator(
+    return construct_generator(
         "artifact_robust_generator",
         in_channels=4,
         out_channels=4,
@@ -96,3 +97,14 @@ def test_the_strategy_declares_the_detector_column_for_the_csv_header() -> None:
     strategy.config = SimpleNamespace(model=SimpleNamespace(model_type="artifact_robust_generator"))
     strategy.env = SimpleNamespace(generator=_model())
     assert "artifact_detector_bce" in strategy.declared_metric_keys()
+
+
+def test_terms_collected_before_a_second_forward_are_the_ones_folded() -> None:
+    """A loss that runs the generator again must not change what the first forward owes."""
+    model = torch.nn.Identity()
+    setattr(model, "auxiliary_losses", lambda: {"aux": model.term})  # noqa: B010
+    model.term = torch.tensor(1.0)
+    terms = collect_auxiliary_losses(model)
+    model.term = torch.tensor(9.0)
+    assert fold_auxiliary_losses(model, torch.tensor(2.0), {}, terms) == 3.0
+    assert fold_auxiliary_losses(model, torch.tensor(2.0), {}, {}) == 2.0

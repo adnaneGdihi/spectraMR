@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -98,6 +99,8 @@ _PLAIN = {
     "split_hint": "split_hint",
     "field_strength": "field_strength",
     "qc": "qc",
+    "volume": "volume",
+    "target_volume": "target_volume",
 }
 #: Crate record column -> loader record key, for the paths joined onto the manifest root.
 _PATHS = {"path": "primary_path", "target_path": "target_path", "coil_map_path": "sensitivity_path"}
@@ -110,15 +113,29 @@ def _stem(path: str) -> str:
     return name[:dot] if 0 < dot < len(name) - 1 else name
 
 
+def _file_ids(records: list[Record]) -> None:
+    """Names each record that is one volume of a DICOM folder after its manifest id (path and volume).
+
+    Folder names repeat between subjects, and a folder may hold several volumes.
+    """
+    named = [r for r in records if "volume" in r]
+    for r in named:
+        r["file_id"] = re.sub(r"[^\w.+-]+", "_", str(r["manifest_id"])).strip("_")
+    twice = [k for k, n in Counter(r["file_id"] for r in named).items() if n > 1]
+    if twice:
+        raise ValueError(f"records with different ids would share the file id {twice[0]!r}")
+
+
 def records_from_columns(columns: Mapping[str, list[Any]], root: str | Path) -> list[Record]:
     """The loader's records from the crate's ``{column: [value | None, ...]}`` table.
 
-    ``path`` becomes ``primary_path`` (and stays as ``relative_path``) and ``file_id`` its stem; ``target_path`` and
+    ``path`` becomes ``primary_path`` (and stays as ``relative_path``) and ``file_id`` its stem (a
+    DICOM volume's is its manifest id); ``target_path`` and
     ``coil_map_path`` (as ``sensitivity_path``) are joined onto ``root``; ``site`` fills
     ``metadata.site``, the one place the site resolver reads.
 
     Raises:
-        ValueError: a column's length differs from ``path``'s.
+        ValueError: a column's length differs from ``path``'s, or two DICOM volumes share a file id.
     """
     rel = columns["path"]
     n = len(rel)
@@ -146,6 +163,7 @@ def records_from_columns(columns: Mapping[str, list[Any]], root: str | Path) -> 
         rec["relative_path"] = rel[i]
         rec["file_id"] = _stem(rec["primary_path"])
         out.append(rec)
+    _file_ids(out)
     return out
 
 

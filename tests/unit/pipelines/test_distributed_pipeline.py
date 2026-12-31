@@ -244,6 +244,13 @@ class TestCleanupDistributed:
         cleanup_distributed(failed=True)
         mock_destroy.assert_not_called()
 
+    def test_a_failed_rank_log_names_no_parallel_strategy(self, caplog):
+        """The path serves ddp, fsdp and deepspeed, so its label must not say DDP."""
+        from spectramr.pipelines.distributed import cleanup_distributed
+
+        cleanup_distributed(failed=True)
+        assert "Rank failed" in caplog.text and "DDP" not in caplog.text
+
 
 def _gpu_host():
     """Stub the launcher's own run-device lookup as an accelerator host.

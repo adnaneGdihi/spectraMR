@@ -131,3 +131,12 @@ def test_subject_without_input_key_passes_through() -> None:
     subj = tio.Subject(target=tio.ScalarImage(tensor=torch.zeros(1, 4, 4, 2)))
     out = BundleMultiEcho()(subj)
     assert "n_echoes" not in out  # no input to count from
+
+
+def test_a_complex_echo_is_two_channels() -> None:
+    data = torch.zeros(6, 4, 4, 2)
+    given = {"acquisition_metadata": {"TE": [5.0, 10.0, 20.0]}}
+    subj = tio.Subject(input=tio.ScalarImage(tensor=data), **given)
+    assert BundleMultiEcho(complex_channels=True)(subj)["n_echoes"] == 3
+    with pytest.raises(ValueError, match="channels"):
+        BundleMultiEcho()(tio.Subject(input=tio.ScalarImage(tensor=data), **given))

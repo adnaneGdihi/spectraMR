@@ -58,3 +58,8 @@ def test_correlation_drops_constant_series(tmp_path):
 
 def test_correlation_total_on_empty_frame(tmp_path):
     assert metric_correlation.make(pd.DataFrame(), tmp_path / "c.pdf") is None
+
+
+def test_the_cap_keeps_quality_metrics_not_the_alphabet():
+    names = ["val_acquired_bin_nrmse", "val_cascade_x", "val_psnr", "val_psnr_8x", "val_ssim"]
+    assert metric_correlation._leading_columns(names, 2) == ["val_psnr", "val_ssim"]

@@ -408,7 +408,7 @@ def test_nex_merge_survives_phase_drift() -> None:
 
 def test_nex_merge_equals_loader_phase_aligned_mean() -> None:
     """The pseudo-GT reference and the loader's NEX target share one reduction."""
-    from spectramr.data.m4raw.nex import _average_reps
+    from spectramr.data.nex_averaging import reduce_reps as _average_reps
     from spectramr.infrastructure.physics.m4raw_pseudo_gt import nex_merge
 
     _, reps = _drifted_reps((0.3, -1.1, 2.0))

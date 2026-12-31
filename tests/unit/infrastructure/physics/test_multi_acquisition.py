@@ -11,15 +11,15 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from spectramr.infrastructure.physics.multi_acquisition import (
+from spectramr.infrastructure.physics.mrf_fingerprint import invert_mrf  # noqa: E402
+from spectramr.infrastructure.physics.multi_acquisition import (  # noqa: E402
     PAIRED_METHODS,
     MultiAcquisitionSimulator,
     invert_afi,
     invert_bloch_siegert,
     invert_bssfp_banding,
-    invert_dual_echo,
     invert_double_angle,
-    invert_mrf,
+    invert_dual_echo,
 )
 
 
@@ -157,15 +157,15 @@ def test_subvoxel_sr_accepts_cuda_generator() -> None:
     assert res.stack.device.type == "cuda"
 
 
-def test_mrf_round_trip_recovers_tissue_parameter() -> None:
+def test_mrf_round_trip_recovers_both_tissue_parameters() -> None:
     sim = MultiAcquisitionSimulator("mrf", n_timepoints=16)
     img, g = _phantom(5)
     res = sim(img, generator=g)
-    assert res.stack.shape == (2, 16, 32, 32)  # [B, T, H, W] transient
+    assert res.stack.shape == (2, 16, 32, 32)  # [B, T, H, W] per-pixel transient
     assert res.field.shape == (2, 2, 32, 32)  # (T1_norm, T2_norm)
-    f_rec = invert_mrf(res.stack, dict_size=256)
-    # dictionary matching recovers the (T1,T2)-coupled parameter (grid-quantised)
-    assert ((f_rec - res.field[:, 0:1]).abs().mean()).item() < 0.03
+    assert not torch.allclose(res.field[:, 0], res.field[:, 1])  # two unknowns, not one
+    f_rec = invert_mrf(res.stack, dict_size=500)
+    assert (f_rec - res.field).abs().mean(dim=(0, 2, 3)).max().item() < 0.03
 
 
 def test_bloch_siegert_round_trip_recovers_b1() -> None:
@@ -499,29 +499,12 @@ def test_at_severity_widens_the_b1_deviation_and_restores_it() -> None:
 # ── declared b1_range / temporal_noise_std: existing arms stay bit-identical ─────
 
 
-def _old_mrf_stack(sim: MultiAcquisitionSimulator, img, g):
-    """The pre-knob MRF synthesis, verbatim: no B1 field, per-step ``fa.item()``."""
-    import math
-
-    from spectramr.infrastructure.physics import multi_acquisition as ma
-
-    pd = img
-    f = ma._smooth_field(pd.shape, 0.0, 1.0, pd.device, g)
-    t1m = torch.exp(ma._MRF_T1_LOG[0] + (ma._MRF_T1_LOG[1] - ma._MRF_T1_LOG[0]) * f)
-    t2m = torch.exp(ma._MRF_T2_LOG[0] + (ma._MRF_T2_LOG[1] - ma._MRF_T2_LOG[0]) * f)
-    sched = torch.sin(torch.linspace(0.1, math.pi, sim.n_timepoints)) * math.radians(60.0)
-    frames = [sim._bloch(t1m, t2m, pd, 10.0, 2.0, fa.item()) for fa in sched]
-    return torch.cat(frames, dim=1), torch.cat([f, f], dim=1)
-
-
-def test_mrf_without_b1_range_is_bit_identical_to_the_pre_knob_synthesis() -> None:
-    sim = MultiAcquisitionSimulator("mrf", n_timepoints=16)
+def test_mrf_unit_b1_equals_no_b1_field() -> None:
     img, _ = _phantom()
-    res = sim(img, generator=torch.Generator().manual_seed(7))
-    stack, field = _old_mrf_stack(sim, img, torch.Generator().manual_seed(7))
-    assert sim.b1_range is None
-    assert torch.equal(res.stack, stack)
-    assert torch.equal(res.field, field)
+    plain = MultiAcquisitionSimulator("mrf")(img, generator=torch.Generator().manual_seed(7))
+    unit = MultiAcquisitionSimulator("mrf", b1_range=(1.0, 1.0 + 1e-7))
+    with_unit = unit(img, generator=torch.Generator().manual_seed(7))
+    assert torch.allclose(plain.stack, with_unit.stack, atol=1e-6)
 
 
 def test_mrf_b1_range_is_drawn_after_the_tissue_field() -> None:

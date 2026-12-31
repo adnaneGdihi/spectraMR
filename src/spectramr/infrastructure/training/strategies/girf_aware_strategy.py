@@ -21,8 +21,9 @@ Loss = parent recon fidelity
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -33,7 +34,12 @@ from spectramr.infrastructure.physics.girf import (
     apply_girf,
     waveform_to_trajectory,
 )
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 
+from .engine import LossTerm
+from .engine.parts import with_step_batch
+from .engine.terms import Term
+from .listed_loss_build import listed_loss
 from .owned_param_groups import add_owned_param_group
 from .reconstruction import ReconstructionTrainingStrategy
 
@@ -54,8 +60,11 @@ class GIRFAwareStrategy(ReconstructionTrainingStrategy):
 
     n_axes: int = 3
     kernel_size: int = 21
-    lambda_ridge: float = 1e-3
     dt: float = 1e-5
+
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "girf_ridge": "kspace_losses",
+    }
 
     @classmethod
     def owned_module_declarations(cls, config: Any) -> tuple[tuple[str, str], ...]:
@@ -78,16 +87,10 @@ class GIRFAwareStrategy(ReconstructionTrainingStrategy):
                 )
         return self._girf
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
-        # See TODO/audit/smoke_audit_20260516.md §F6.
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
         waveform = read_batch_field(batch, "gradient_waveform")
         if waveform is None:
             raise ValueError(
@@ -105,16 +108,8 @@ class GIRFAwareStrategy(ReconstructionTrainingStrategy):
         patched = with_batch_fields(
             batch, trajectory=traj, corrected_gradient_waveform=corrected
         )
-        base = super()._compute_losses_impl(
-            input_batch=input_batch,
-            target_batch=target_batch,
-            epoch=epoch,
-            **{**kwargs, "batch": patched},
+        step, terms = super()._plan_step(with_step_batch(step, patched))
+        ridge = Term(
+            "loss_girf_ridge", lambda _: listed_loss(self, "girf_ridge")(girf.kernel), "girf_ridge"
         )
-        ridge = self.lambda_ridge * girf.delta_distance()
-        base["loss_girf_ridge"] = ridge
-        for total_key in ("loss_total", "g_total_loss"):
-            if total_key in base:
-                base[total_key] = base[total_key] + ridge
-                break
-        return base
+        return step, (*terms, ridge)

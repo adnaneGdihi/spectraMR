@@ -302,8 +302,22 @@ def test_validation_scores_the_loss_pass(monkeypatch: pytest.MonkeyPatch) -> Non
     assert len(images) == len(preds) == 1
     assert torch.equal(images[0], torch.cat([ifft2c(k), s.fiducial(batch_size=2)], dim=1))
     target = torch.cat([ifft2c(k).real, ifft2c(k).imag], dim=1)
-    mse = torch.nn.functional.mse_loss(preds[0], target)
-    assert out["val_psnr"] == pytest.approx(float(-10 * torch.log10(mse)), abs=1e-4)
+    mse = (preds[0] - target).pow(2).flatten(1).mean(dim=1)
+    assert out["val_psnr"] == pytest.approx(float((-10 * torch.log10(mse)).mean()), abs=1e-4)
+
+    seen: list[dict] = []
+
+    def compute(pred, _target, **kwargs):
+        seen.append(kwargs)
+        if len(seen) == 2:
+            raise RuntimeError("metric broke")
+        return {"psnr": pred.mean()}
+
+    monkeypatch.setattr(type(s), "validation_metrics_computer", SimpleNamespace(compute=compute))
+    assert "psnr" in s.validation_step(k, k)
+    assert any(isinstance(v, (tuple, list)) for v in seen[0].values()), "phase metrics lost the pair"
+    with pytest.raises(RuntimeError, match="metric broke"):
+        s.validation_step(k, k)
 
 
 def test_single_task_control_validates_on_random_motion() -> None:

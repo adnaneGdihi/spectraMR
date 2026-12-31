@@ -43,6 +43,8 @@ class NetworkFields(BaseModel):
 
     network_log_compress: bool | None = None
 
+    network_log_scale: str | None = None
+
     norm_type: Any | None = None
 
     num_physical_coils: Any | None = None

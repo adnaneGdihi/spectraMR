@@ -9,6 +9,7 @@ import pytest
 import torch
 
 import spectramr.models.generators.latent_flow_generator  # noqa: F401  (registers latent_flow)
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.builders.model_builder import _autoencoder_loader
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
 from spectramr.models.generators.autoencoder_pretrain_generator import (
@@ -105,6 +106,10 @@ def test_reachability_registry_strategy_and_decoded_validation_output():
     cfg = SimpleNamespace(training=SimpleNamespace(strategy_class=None, training_mode="generative"))
     strategy_cls = TrainingStrategyFactory().get_strategy_class(cfg)
     strategy = strategy_cls.__new__(strategy_cls)
+    strategy.loop_state, strategy.env = LoopState(), SimpleNamespace(generator=model, losses={})
+    strategy.config = SimpleNamespace(
+        training=cfg.training, validation=SimpleNamespace(loader=SimpleNamespace(chunk_size=64))
+    )
 
     target, aliased = torch.randn(2, 1, 16, 16), torch.randn(2, 1, 16, 16)
     seen = {}
@@ -118,7 +123,7 @@ def test_reachability_registry_strategy_and_decoded_validation_output():
     out = strategy._compute_losses_impl(aliased, target, epoch=0, model=model)
     assert seen["condition"] is aliased
     assert torch.isfinite(out["loss_nll"])
-    out["loss"].backward()
+    out["g_total_loss"].backward()
     assert all(p.grad is None for p in model.autoencoder.parameters())
     assert any(p.grad is not None for p in model.flow_blocks.parameters())
     assert model.cond_net[0].weight.grad is not None
@@ -127,9 +132,6 @@ def test_reachability_registry_strategy_and_decoded_validation_output():
     # forward below is what predict and image snapshots read.
     assert strategy_cls.validation_step.__qualname__ == "GenerativeTrainingStrategy.validation_step"
     strategy.env = SimpleNamespace(generator=model.eval())
-    strategy.config = SimpleNamespace(
-        validation=SimpleNamespace(loader=SimpleNamespace(chunk_size=64))
-    )
     with torch.no_grad():
         pred = strategy._validation_generator_forward(aliased)
     assert pred.shape == target.shape

@@ -87,6 +87,7 @@ _STAMPS = (
     "dataset_route",
     "plane",
     "synthetic_draws",
+    "mixed",
 )
 
 
@@ -120,6 +121,8 @@ class SplitProvenance:
     dataset_route: Mapping[str, Any] | None = None
     #: The plane build's spec digest, patch resolution and loader mapping (every build).
     plane: Mapping[str, Any] | None = None
+    #: A run of two training sources (``data.mixed``, ``item_mix``): counts and their own stamps.
+    mixed: Mapping[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         """The flat ``data_split`` object: ``domains``, the partition keys, then each stamp.

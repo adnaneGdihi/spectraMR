@@ -8,10 +8,7 @@ equivariance probe ``f(rho_g x) ~= rho_g f(x)``.
 
 ``rho_g`` for the cyclic group C_n acting on the regular representation is
 a cyclic shift of the group axis combined with the corresponding spatial
-rotation; since the lift tiles a (rotation-invariant under the test's
-symmetric input) image, the probe checks the group-axis-shift commutation.
-
-Written but not executed here; they run on the cluster.
+rotation; the probes use the 90-degree elements, which are exact on a pixel grid.
 """
 
 from __future__ import annotations
@@ -20,15 +17,17 @@ import pytest
 import torch
 
 from spectramr.models.blocks.equivariant.group_actnorm import GroupActNorm2d
-from spectramr.models.blocks.equivariant.group_conv import GroupConv2d
+from spectramr.models.blocks.equivariant.group_conv import GroupConv2d, ring_rotation_index
 from spectramr.models.blocks.equivariant.group_coupling import GroupCoupling
 from spectramr.models.generative.equivariant_flow import EquivariantFlow
 from spectramr.models.registry import MODEL_REGISTRY, get_model_class
 from tests.unit.models._flow_base import assert_log_prob_finite
 
 
-def _roll_group_axis(x: torch.Tensor, group_order: int, shift: int) -> torch.Tensor:
-    """Cyclically shift the group axis of a regular-representation tensor."""
+def _rotate_field(x: torch.Tensor, group_order: int, quarter_turns: int) -> torch.Tensor:
+    """The group action: rotate every map by 90-degree steps and shift the group axis to match."""
+    x = torch.rot90(x, quarter_turns, dims=(-2, -1))
+    shift = quarter_turns * group_order // 4
     b, c, h, w = x.shape
     base = c // group_order
     xr = x.view(b, base, group_order, h, w)
@@ -47,15 +46,30 @@ class TestGroupConv2d:
         out = conv(x)
         assert out.shape == (2, 16, 6, 6)
 
-    def test_equivariance(self):
-        # A group-axis shift on the input must produce the same shift on
-        # the output (the defining property of a C_n group convolution).
-        n = 4
+    @pytest.mark.parametrize("order", [4, 8])
+    @pytest.mark.parametrize("kernel_size", [3, 5])
+    def test_kernel_rotation_is_a_group_action(self, order, kernel_size):
+        index = ring_rotation_index(kernel_size, order)
+        w = torch.randn(kernel_size, kernel_size)
+        for r in range(order):
+            assert torch.equal(index[r][index[1]], index[(r + 1) % order])
+        for s in range(4):
+            rotated = w.flatten()[index[s * order // 4]].view_as(w)
+            assert torch.equal(rotated, torch.rot90(w, s))
+
+    def test_order_without_a_kernel_action_is_refused(self):
+        with pytest.raises(ValueError, match="C_16"):
+            GroupConv2d(16, 16, group_order=16)
+
+    @pytest.mark.parametrize("n", [4, 8])
+    def test_equivariance(self, n):
+        # Rotating the input field must rotate the output field (the
+        # defining property of a C_n group convolution).
         conv = GroupConv2d(2 * n, 3 * n, kernel_size=3, group_order=n)
         x = torch.randn(1, 2 * n, 8, 8)
-        for s in range(n):
-            lhs = conv(_roll_group_axis(x, n, s))
-            rhs = _roll_group_axis(conv(x), n, s)
+        for s in range(4):
+            lhs = conv(_rotate_field(x, n, s))
+            rhs = _rotate_field(conv(x), n, s)
             assert torch.allclose(lhs, rhs, atol=1e-4)
 
 
@@ -108,24 +122,58 @@ class TestEquivariantFlow:
         x = torch.randn(2, 1, 8, 8)
         assert_log_prob_finite(model, x)
 
-    def test_equivariance_probe(self):
-        # f(rho_g x) == rho_g f(x): a group-axis shift on the lifted input
-        # must equal the same shift on the output features. The lift tiles
-        # the image identically across the group axis, so we perturb the
-        # post-lift features directly to exercise the group equivariance.
-        n = 4
+    @pytest.mark.parametrize("n", [4, 8])
+    def test_density_is_invariant_to_image_rotation(self, n):
+        # log_det and |z| carry the density; the weights are perturbed because the
+        # zero-initialised couplings make any flow invariant at construction.
         model = EquivariantFlow(group_order=n, num_steps=2, base_channels=4)
-        model.eval()
         x = torch.randn(1, 1, 8, 8)
-        feat, _ = model.forward_features(x)
-        # Shift the latent and verify it matches running the flow on a
-        # shifted lift. Because every block is equivariant, the two agree.
-        lifted = model._lift(x)
-        for s in range(n):
-            shifted_lift = _roll_group_axis(lifted, n, s)
-            h = shifted_lift
-            for step in model.steps:
-                h, _ = step(h, reverse=False)
-            expected = _roll_group_axis(feat, n, s)
-            max_err = (h - expected).abs().max().item()
-            assert max_err < 1e-4, f"equivariance broken at shift {s}: {max_err}"
+        model.log_prob(x)  # data-dependent actnorm init, on a noise-filled lift
+        with torch.no_grad():
+            for p in model.parameters():
+                p.add_(0.05 * torch.randn_like(p))
+        feat, log_det = model.forward_features(x)
+        for s in range(1, 4):
+            rotated, log_det_rot = model.forward_features(torch.rot90(x, s, dims=(-2, -1)))
+            assert torch.allclose(rotated, _rotate_field(feat, n, s), atol=1e-4)
+            assert torch.allclose(log_det_rot, log_det, atol=1e-2)
+
+    def test_every_step_maps_onto_its_inverse(self):
+        model = EquivariantFlow(group_order=4, num_steps=2, base_channels=4)
+        with torch.no_grad():
+            for p in model.parameters():
+                p.add_(0.05 * torch.randn_like(p))
+        h = torch.randn(2, 16, 8, 8)
+        for step in model.steps:
+            z, ld = step(h)
+            back, ld_inv = step(z, reverse=True)
+            assert torch.allclose(back, h, atol=1e-4)
+            assert torch.allclose(ld, -ld_inv, atol=1e-3)
+
+    def test_log_prob_is_the_gaussian_density_for_an_identity_flow(self):
+        """With no transform the bound is tight: log_prob is log N(x), not a rescalable score."""
+        model = EquivariantFlow(group_order=4, num_steps=2, base_channels=4)
+        for step in model.steps:
+            step.actnorm.initialized.fill_(True)  # ty: ignore[missing-union-attribute, not-callable]
+        x = torch.randn(3, 1, 8, 8)
+        expected = torch.distributions.Normal(0.0, 1.0).log_prob(x).flatten(1).sum(dim=1)
+        assert torch.allclose(model.log_prob(x), expected, atol=1e-2)
+
+    def test_no_parameter_lies_outside_the_counted_volume_change(self):
+        """A trainable map before the first step would scale the likelihood for free."""
+        model = EquivariantFlow(group_order=4, num_steps=2, base_channels=4)
+        assert all(name.startswith("steps.") for name, _ in model.named_parameters())
+        x = torch.randn(2, 1, 8, 8)
+        assert torch.allclose(model._lift(x).square().sum(), x.square().sum())
+
+    def test_both_orbit_halves_are_transformed(self):
+        model = EquivariantFlow(group_order=4, num_steps=2, base_channels=4)
+        conditioned = [step.coupling.net[-1].weight for step in model.steps]  # ty: ignore[missing-union-attribute, not-subscriptable]
+        with torch.no_grad():
+            for w in conditioned:
+                w.normal_(std=0.1)
+        h = torch.randn(1, 16, 8, 8, requires_grad=True)
+        z, _ = model._flow(h)
+        for half in z.chunk(2, dim=1):
+            grad = torch.autograd.grad(half.sum(), h, retain_graph=True)[0]
+            assert all(g.abs().sum() > 0 for g in grad.chunk(2, dim=1))

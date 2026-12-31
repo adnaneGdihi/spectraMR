@@ -14,11 +14,15 @@ import functools
 import itertools
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
 
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.training.strategies.mixins.model_validation import (
+    ModelValidationMixin,
+)
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
@@ -36,10 +40,13 @@ GATE = {
     "validation_batch_context": "ReconstructionStepMixin",
     "validation_step": "ReconstructionTrainingStrategy",
     "_owns_dc_layer": "ReconstructionStepMixin",
+    "_forward_reads_batch_context": "ReconstructionStepMixin",
+    "_solves_from_acquisition": "ReconstructionStepMixin",
+    "_forward_names_acquisition": "ReconstructionStepMixin",
 }
 #: Classes inventoried as unverified (their own DC path or validation context). A ratchet:
 #: it may only fall as classes move onto the proven gate (constitution Article 18).
-UNVERIFIED_CEILING = 127
+UNVERIFIED_CEILING = 126
 
 Facts = tuple[bool, bool, str, bool, bool, bool, bool]  # d, layer, phase, m, k, kin, mk
 Case = tuple[str, bool, bool, str, bool, bool, bool, str, bool]
@@ -59,12 +66,18 @@ def owner(cls: type, name: str) -> str | None:
     return next((k.__name__ for k in cls.__mro__ if name in k.__dict__), None)
 
 
-# Overrides that call the gate's own method first and only ADD non-DC keys to its context.
-# They stay in the differential, which drives their real MRO, so the claim is checked, not assumed.
+#: Overrides that hand the scorer the gate's own context and add only non-DC keys or metrics. They stay
+#: in the differential, which drives their real ``validation_step``, so the claim is checked.
 DELEGATING_OVERRIDES: dict[str, str] = {
-    "XFieldFMStrategy": (
-        "adds field_strength to super().validation_batch_context; DC keys untouched"
-    ),
+    "XFieldFMStrategy": "adds field_strength to super().validation_batch_context",
+    "AdversarialRobustnessStrategy": "adds attack-time metrics after super().validation_step",
+    "CertifiedRobustnessStrategy": "adds spectral-norm bounds after super().validation_step",
+    "EquivariantImagingStrategy": "passes validation_batch_context on; adds zero-filled metrics",
+    "FederatedDPConformalULFStrategy": "adds per-site copies of super()'s metrics",
+    "FederatedReconstructionStrategy": "adds per-site copies of super()'s metrics",
+    "QualityMatchingStrategy": "hands its policy the target, then super().validation_step",
+    "SSDUReconstructionStrategy": "adds earlier_image to the context, and zero-filled metrics",
+    "UniversalReconstructionStrategy": "adds contrast_id and the acquisition metadata",
 }
 
 
@@ -122,6 +135,22 @@ def _batch(m: bool, k: bool, mk: bool) -> dict[str, torch.Tensor]:
     return {n: torch.full((1, 2, 4, 4), v) for n, v in FILL.items() if n in keep}
 
 
+class _ReachedScorerError(Exception):
+    """Carries the context a class's real ``validation_step`` handed the scorer."""
+
+
+def _scored_context(stub: object, inp: torch.Tensor, tgt: torch.Tensor, batch: dict) -> dict | None:
+    def scorer(self, input_batch, target_batch, **kw):
+        raise _ReachedScorerError(kw.get("batch_context"))
+
+    with patch.object(ModelValidationMixin, "validation_step", scorer):
+        try:
+            stub.validation_step(inp, tgt, batch_data=batch)
+        except _ReachedScorerError as reached:
+            return reached.args[0]
+    raise AssertionError(f"{type(stub).__name__}.validation_step never reached the scorer")
+
+
 def observe(case: Case) -> Outcome:
     name, d, layer, phase, m, k, mk, input_type, converted = case
     stub = _stub(classes()[name], layer, input_type, converted)
@@ -134,6 +163,8 @@ def observe(case: Case) -> Outcome:
     try:
         if phase == "Train":
             ctx = stub._prepare_batch_context(inp, tgt, batch=batch)
+        elif name in DELEGATING_OVERRIDES:
+            ctx = _scored_context(stub, inp, tgt, batch)
         else:
             ctx = stub.validation_batch_context(inp, tgt, batch)
     except ConfigurationError:

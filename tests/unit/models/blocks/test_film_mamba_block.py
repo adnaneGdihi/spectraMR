@@ -83,3 +83,20 @@ def test_rejects_batch_mismatch() -> None:
     bad_c = torch.randn(3, 4)  # batch size mismatch
     with pytest.raises(ValueError, match="contrast_emb batch 3"):
         block(x, bad_c)
+
+
+def test_the_mixers_see_tokens_of_one_scale_whatever_the_brightness() -> None:
+    """Without the norm a bright patch overflowed after four stacked blocks (NaN in training)."""
+    seen: list[torch.Tensor] = []
+
+    class _Spy(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            seen.append(x)
+            return x
+
+    block = FiLMMambaBlock(d_model=8, contrast_dim=4)
+    block.mamba_fwd = block.mamba_bwd = _Spy()
+    tokens, contrast = torch.randn(1, 5, 8), torch.randn(1, 4)
+    block(tokens, contrast)
+    block(tokens * 1000, contrast)
+    assert torch.allclose(seen[0], seen[2], atol=1e-3)

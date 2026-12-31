@@ -82,6 +82,9 @@ class EvidentialUNet(nn.Module):
 
         self.spatial_dims = spatial_dims
 
+        # ``features`` alone sets the depth; the builder also sends the schema's default ``depth``.
+        kwargs["depth"] = len(features) - 1
+
         # Base feature extraction
         self.unet = StandardUNet(
             in_channels=in_channels,

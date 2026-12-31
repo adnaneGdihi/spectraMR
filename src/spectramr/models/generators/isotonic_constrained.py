@@ -47,6 +47,8 @@ class _IsotonicLayer(nn.Module):
     def __init__(self, ch: int) -> None:
         super().__init__()
         self.gate = _NonNegConv2d(ch, ch, 1)
+        # Start nearly closed: an open gate squares the features at every layer.
+        nn.init.constant_(self.gate.bias, -4.0)
         self.transform = _NonNegConv2d(ch, ch, 3)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

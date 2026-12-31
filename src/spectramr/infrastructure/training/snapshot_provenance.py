@@ -260,18 +260,20 @@ def _scoring(config: Any) -> dict[str, Any] | None:
     projection = getattr(scoring, "coil_manifold_projection", None)
     if isinstance(projection, bool):
         out["coil_manifold_projection"] = projection
+    support = getattr(scoring, "coil_support_metrics", None)
+    if isinstance(support, bool):
+        out["coil_support_metrics"] = support
     measurement_maps = getattr(scoring, "measurement_maps", None)
     if isinstance(measurement_maps, str):
         out["measurement_maps"] = measurement_maps
-    recorrupted = getattr(scoring, "recorrupted_inference", None)
-    dump = getattr(recorrupted, "model_dump", None)
-    out["recorrupted_inference"] = _scalarize(dump()) if callable(dump) else None
-    tto = getattr(scoring, "test_time_optimization", None)
-    dump = getattr(tto, "model_dump", None)
-    out["test_time_optimization"] = _scalarize(dump()) if callable(dump) else None
-    projection = getattr(scoring, "divergence_projection", None)
-    dump = getattr(projection, "model_dump", None)
-    out["divergence_projection"] = _scalarize(dump()) if callable(dump) else None
+    for block in (
+        "recorrupted_inference",
+        "change_probe",
+        "test_time_optimization",
+        "divergence_projection",
+    ):
+        dump = getattr(getattr(scoring, block, None), "model_dump", None)
+        out[block] = _scalarize(dump()) if callable(dump) else None
     return out
 
 

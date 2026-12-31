@@ -18,13 +18,17 @@ import torch
 from spectramr.core.metrics.data_range_contract import (
     SLICE_DATA_RANGE_KWARG,
     QuantileScaleContract,
+    declared_data_range,
 )
+from spectramr.core.metrics.registry import shared_metric
 
 __all__ = [
     "SLICE_DATA_RANGE_KWARG",
+    "image_range_for_run",
     "physical_unit_data_range",
     "physical_unit_slice_data_range",
     "physical_unit_slice_range_kwargs",
+    "registered_psnr",
     "scale_contract_from_config",
 ]
 
@@ -74,6 +78,18 @@ def scale_contract_from_config(config: Any) -> QuantileScaleContract | None:
     )
 
 
+def image_range_for_run(
+    config: Any, block: Any = None
+) -> tuple[float | None, QuantileScaleContract | None]:
+    """The declared image ``data_range`` and, for when there is none, the scale contract.
+
+    Args:
+        config: The run's ``TrainingSettings``.
+        block: The metrics or validation block that may declare a range.
+    """
+    return declared_data_range(config, block or None), scale_contract_from_config(config)
+
+
 def physical_unit_data_range(target_transformed: torch.Tensor) -> torch.Tensor:
     """The per-batch peak ``max |target|``, or 1.0 below 1e-6, as a 0-d tensor on its device.
 
@@ -115,3 +131,32 @@ def physical_unit_slice_data_range(target_transformed: torch.Tensor) -> torch.Te
 def physical_unit_slice_range_kwargs(target_transformed: torch.Tensor) -> dict[str, torch.Tensor]:
     """``{SLICE_DATA_RANGE_KWARG: physical_unit_slice_data_range(target)}`` for a computer call."""
     return {SLICE_DATA_RANGE_KWARG: physical_unit_slice_data_range(target_transformed)}
+
+
+def registered_psnr(
+    config: Any,
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    default_range: float | torch.Tensor,
+) -> torch.Tensor:
+    """The registered ``psnr``, with the range the run's validation computer would use.
+
+    Args:
+        config: The run's ``TrainingSettings``; read for a declared range or scale.
+        pred: ``[B, H, W]`` or ``[B, C, ...]`` prediction.
+        target: Reference of the same shape.
+        default_range: The range used when the run declares neither a range nor a
+            scale, so an unnormalised pair never fails to resolve.
+    """
+    data_range, contract = image_range_for_run(config, getattr(config, "validation", None))
+    if data_range is not None:
+        contract = None
+    elif contract is not None and target.min() < 0:
+        contract = None  # the contract describes magnitude images only
+    if data_range is None and contract is None:
+        data_range = default_range
+    if pred.ndim == 3:  # a 3-D tensor would score as one pooled sample
+        pred, target = pred.unsqueeze(1), target.unsqueeze(1)
+    psnr: Any = shared_metric("psnr", pred.device)
+    return psnr(pred, target, data_range=data_range, scale_contract=contract)

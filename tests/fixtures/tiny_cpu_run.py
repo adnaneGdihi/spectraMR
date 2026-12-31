@@ -52,4 +52,4 @@ def run_tiny(out: Path, *, iterations: int, seed: int = 0, resume: bool = False)
 
 def step_losses(out: Path) -> dict[int, float]:
     with (out / "logs" / "training_metrics.csv").open() as handle:
-        return {int(r["iteration"]): float(r["loss"]) for r in csv.DictReader(handle)}
+        return {int(r["iteration"]): float(r["g_total_loss"]) for r in csv.DictReader(handle)}

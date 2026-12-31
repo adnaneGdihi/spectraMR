@@ -129,7 +129,7 @@ def test_krylov_dim_above_n_errors():
         "experiments/inprogress/operator_id/bch_m4raw.yaml",
     ],
 )
-def test_yaml_audits_clean(yaml_path):
+def test_yaml_audits_clean(yaml_path, monkeypatch, tmp_path):
     import os
 
     if not os.path.exists(yaml_path):
@@ -140,6 +140,8 @@ def test_yaml_audits_clean(yaml_path):
         validate_config_health,
     )
 
+    # The arm is under test, not the manifests this machine happens to hold.
+    monkeypatch.setenv("SPECTRAMR_DATA_ROOT", str(tmp_path))
     settings = TrainingSettings.from_yaml(yaml_path)
     report = validate_config_health(settings)
     assert report.passed, [str(e) for e in report.errors]

@@ -161,3 +161,28 @@ def test_complex_activation_positive_bias_adds_no_kspace_floor() -> None:
     act = ComplexActivation(channels=1, bias_init=0.5)
     x = torch.full((1, 2, 8, 8), 1e-3)
     assert torch.allclose(act(x), ComplexActivation(channels=1)(x))
+
+
+def test_complex_activation_bias_trains_from_its_zero_initial_value() -> None:
+    """``clamp(max=0)`` gave ``b = 0`` a zero gradient, so ModReLU stayed the identity for the run."""
+    torch.manual_seed(0)
+    act = ComplexActivation(channels=2)
+    x = torch.randn(4, 4, 8, 8)
+    optimizer = torch.optim.Adam(act.parameters(), lr=1e-2)
+    for _ in range(20):
+        optimizer.zero_grad()
+        act(x).square().mean().backward()
+        optimizer.step()
+    assert (act.bias < -0.1).all()
+    assert not torch.allclose(act(x), x)
+
+
+def test_complex_activation_bias_does_not_wind_up_above_the_bound() -> None:
+    """Above zero, only a gradient that pulls the bias back down reaches it."""
+    act = ComplexActivation(channels=2, bias_init=0.5)
+    x = torch.randn(1, 4, 8, 8)
+    act(x).square().mean().neg().backward()
+    assert torch.equal(act.bias.grad, torch.zeros_like(act.bias))  # ty: ignore[invalid-argument-type]
+    act.bias.grad = None
+    act(x).square().mean().backward()
+    assert (act.bias.grad > 0).all()  # ty: ignore[unsupported-operator]

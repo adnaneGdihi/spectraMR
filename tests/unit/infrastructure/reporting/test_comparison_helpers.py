@@ -6,7 +6,7 @@ Pin three contracts:
    simple cases.
 2. ``add_residual_panel`` returns a non-zero ``abs_max`` for a
    non-degenerate residual and writes a colorbar to the figure.
-3. ``add_residual_histogram`` annotation includes L1 / bias / σ.
+3. The per-case numbers go to a scores file, never onto the panels.
 """
 from __future__ import annotations
 
@@ -17,13 +17,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from spectramr.infrastructure.reporting.plotters._comparison_helpers import (
-    add_image_panel,
     add_residual_histogram,
     add_residual_panel,
-    _format_metric_str,
+    case_scores,
     l1,
     psnr,
     ssim_simple,
+    write_scores,
 )
 
 
@@ -48,27 +48,18 @@ class TestNumericHelpers:
         assert abs(ssim_simple(x, x) - 1.0) < 1e-6
 
 
-class TestMetricFormatter:
-    def test_multiline_default(self) -> None:
+class TestScores:
+    def test_scores_hold_what_the_panels_used_to_print(self) -> None:
         x = np.random.RandomState(0).rand(8, 8)
-        s = _format_metric_str(x + 0.1, x)
-        assert "\n" in s
-        assert "PSNR" in s and "SSIM" in s and "L1" in s
+        scores = case_scores(x + 0.1, x)
+        assert set(scores) == {"psnr", "ssim_global", "l1", "bias", "residual_std"}
+        assert abs(scores["bias"] - 0.1) < 1e-9 and scores["residual_std"] < 1e-9
 
-    def test_singleline(self) -> None:
-        x = np.random.RandomState(0).rand(8, 8)
-        s = _format_metric_str(x + 0.1, x, multiline=False)
-        assert "\n" not in s
-        assert "PSNR" in s and "SSIM" in s and "L1" in s
-
-    def test_handles_none(self) -> None:
-        assert _format_metric_str(None, None) == ""
-
-    def test_only_l1(self) -> None:
-        x = np.random.RandomState(0).rand(8, 8)
-        s = _format_metric_str(x + 0.1, x, show=("l1",))
-        assert s.startswith("L1")
-        assert "PSNR" not in s and "SSIM" not in s
+    def test_scores_are_written_beside_the_figure(self, tmp_path) -> None:
+        write_scores(tmp_path / "sub" / "fig.pdf", [{"case": "s0", "psnr": 30.0}])
+        assert (tmp_path / "sub" / "fig.scores.csv").read_text().splitlines()[1] == "s0,30.0"
+        write_scores(tmp_path / "none.pdf", [])
+        assert not (tmp_path / "none.scores.csv").exists()
 
 
 class TestPanelBuilders:
@@ -99,20 +90,7 @@ class TestPanelBuilders:
         residual = rng.randn(32, 32) * 0.1
         fig, ax = plt.subplots(figsize=(2, 2))
         add_residual_histogram(ax, residual, title="hist")
-        # The annotation should be present in the axes children
-        text_objs = [t for t in ax.texts]
-        assert len(text_objs) == 1
-        annotation = text_objs[0].get_text()
-        assert "L1" in annotation and "bias" in annotation and "σ" in annotation
-        plt.close(fig)
-
-    def test_image_panel_with_metric(self) -> None:
-        rng = np.random.RandomState(0)
-        x = rng.rand(8, 8)
-        fig, ax = plt.subplots(figsize=(2, 2))
-        add_image_panel(ax, x, title="img", metric_str="PSNR 30")
-        text_objs = [t for t in ax.texts]
-        assert any("PSNR 30" in t.get_text() for t in text_objs)
+        assert not ax.texts and ax.patches
         plt.close(fig)
 
 
@@ -123,12 +101,15 @@ class TestPlottersImportable:
             make as ksp,
         )
         from spectramr.infrastructure.reporting.plotters.mri_specific.sr_triptych import make as sr
-        from spectramr.infrastructure.reporting.plotters.mri_specific.synthesis_c2c import make as c2c
+        from spectramr.infrastructure.reporting.plotters.mri_specific.synthesis_c2c import (
+            make as c2c,
+        )
         for fn in (sr, c2c, ksp, fg):
             assert callable(fn)
 
     def test_sr_renders_on_synthetic(self, tmp_path) -> None:
         import pandas as pd
+
         from spectramr.infrastructure.reporting.plotters.mri_specific.sr_triptych import make
         rng = np.random.RandomState(0)
         cases = []

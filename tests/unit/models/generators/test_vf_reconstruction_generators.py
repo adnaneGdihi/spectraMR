@@ -11,6 +11,7 @@ from typing import ClassVar
 import pytest
 import torch
 
+from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.models.init_registry import populate_model_registry
 
 populate_model_registry()
@@ -26,6 +27,10 @@ from spectramr.models.generators.vf_reconstruction_generators import (
     PDHGReconGenerator,
     VCCVarNetGenerator,
     WienerUNetGenerator,
+    _HardDCLayer,
+    _VarianceEstimatorCNN,
+    _VCCBlock,
+    _WienerFilterLayer,
 )
 
 TASK1_MODELS = [
@@ -380,3 +385,78 @@ def test_dirichlet_espirit_output_follows_the_marker_only_when_use_marker() -> N
     assert off.marker_embed is None
     with pytest.raises(TypeError, match="use_marker"):
         DirichletESPIRiTGenerator(use_marker="no")
+
+
+def _block_stack(z: torch.Tensor) -> torch.Tensor:
+    return torch.cat([z.real, z.imag], dim=1)
+
+
+def test_wiener_with_an_unblurred_marker_returns_every_coil_unchanged() -> None:
+    """Marker in = marker prior, so the transfer function is 1 and a high SNR inverts nothing."""
+    marker = torch.zeros(1, 1, 32, 32, dtype=torch.complex64)
+    marker[..., 16, 16] = 1.0
+    layer = _WienerFilterLayer(snr_init=1e6)
+    out = layer(_block_stack(marker.expand(1, 4, 32, 32)), marker_prior=marker)
+    assert torch.allclose(out, _block_stack(marker.expand(1, 4, 32, 32)), atol=1e-3)
+    coils = torch.randn(1, 4, 32, 32, dtype=torch.complex64)
+    flat = torch.ones(1, 1, 32, 32, dtype=torch.complex64)
+    assert torch.allclose(layer(_block_stack(coils), psf_fft=flat), _block_stack(coils), atol=1e-3)
+
+
+def test_hard_dc_keeps_the_measured_lines_of_every_coil() -> None:
+    cnn, measured = torch.randn(2, 1, 4, 32, 32, dtype=torch.complex64)
+    mask = torch.zeros(1, 1, 32, 1)
+    mask[:, :, ::4] = 1.0
+    out = _HardDCLayer()(_block_stack(cnn), fft2c(measured), mask)
+    k = fft2c(torch.complex(out[:, :4], out[:, 4:]))
+    assert torch.allclose(k * mask, fft2c(measured) * mask, atol=1e-4)
+
+
+def test_hard_dc_generator_does_not_write_the_marker_over_the_anatomy() -> None:
+    model = HardDCForcingGenerator(num_cascades=1, chans=8).eval()
+    torch.nn.init.dirac_(model.output_proj.weight)
+    x = torch.randn(1, 2, 32, 32)
+    marker = torch.zeros(1, 1, 32, 32, dtype=torch.complex64)
+    marker[..., 4, 4] = 1.0
+    with torch.no_grad():
+        out = model(x, mask=torch.ones(1, 1, 32, 32), marker_prior=marker)
+    assert torch.allclose(out, x, atol=1e-4)
+
+
+def test_blind_vcc_channel_is_the_phase_rotated_conjugate() -> None:
+    """It was built from a left-right mirrored image instead of the imaginary channel."""
+    block = _VCCBlock(2)
+    torch.nn.init.zeros_(block.phase_net[0].weight)  # ty: ignore[invalid-argument-type]
+    torch.nn.init.zeros_(block.phase_net[0].bias)  # ty: ignore[invalid-argument-type]
+    x = torch.randn(1, 2, 16, 16)
+    out = block(x)
+    assert torch.allclose(out[:, 2:], torch.cat([x[:, :1], -x[:, 1:]], dim=1), atol=1e-6)
+
+
+def test_marker_noise_variance_ignores_the_anatomy() -> None:
+    marker = torch.zeros(1, 1, 64, 64, dtype=torch.complex64)
+    marker[..., 2:18, 2:18] = 1.0
+    noise = 0.1 * torch.randn(1, 2, 64, 64)
+    anatomy = torch.zeros(1, 2, 64, 64)
+    anatomy[..., 28:, 28:] = 5.0
+    var = _VarianceEstimatorCNN(2)(_block_stack(marker) + anatomy + noise, marker)
+    assert var.item() == pytest.approx(0.01, rel=0.3)
+
+
+def test_hard_dc_forcing_output_keeps_the_measured_lines() -> None:
+    """The learned output projection must not move the sampled k-space of the output."""
+    torch.manual_seed(0)
+    model = HardDCForcingGenerator(num_cascades=1, chans=4).eval()
+    with torch.no_grad():
+        for p in model.parameters():  # leave the zero-init, where the network is the identity
+            p.normal_(std=0.1)
+    image = torch.randn(1, 1, 16, 16, dtype=torch.complex64)
+    mask = torch.zeros(1, 1, 16, 1)
+    mask[..., [0, 3, 4, 7, 8, 9, 13], :] = 1.0
+    measured = mask * fft2c(image)
+    x = ifft2c(measured)
+    with torch.no_grad():
+        out = model(torch.cat([x.real, x.imag], dim=1), mask=mask)
+    k_out = fft2c(torch.complex(out[:, :1], out[:, 1:]))
+    assert torch.allclose(mask * k_out, measured, atol=1e-5)
+    assert ((1 - mask) * k_out).abs().max() > 1e-3  # the unmeasured lines are the network's

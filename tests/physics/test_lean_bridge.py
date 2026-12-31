@@ -172,25 +172,6 @@ def test_roundtrip_bridge():
     assert torch.allclose(ifft2c(fft2c(x)), x, atol=1e-5)
 
 
-def test_b0_phase_roundtrip():
-    """Flag F-B: B0 off-resonance phase is invertible by its conjugate.
-
-    Acquisition applies ``e^{-i Δω TE}`` (``forward_operator``,
-    ``complex_forward_operator``); CPR demodulation (``conjugate_phase``) applies
-    the conjugate ``e^{+i Δω TE}``. Composing ``apply_b0_phase`` with the negated
-    field reproduces the +sign correction and recovers the image exactly --
-    confirming the opposite-sign conventions are consistent (no bug).
-    """
-    from spectramr.infrastructure.physics.complex_forward_operator import apply_b0_phase
-
-    torch.manual_seed(0)
-    x = torch.randn(1, 1, 16, 16, dtype=torch.complex64)
-    b0 = torch.randn(1, 1, 16, 16) * 50.0  # rad/s
-    te = 0.02
-    distorted = apply_b0_phase(x, b0, te)  # x * e^{-i b0 te}
-    recovered = apply_b0_phase(distorted, -b0, te)  # * e^{+i b0 te} -> cancels
-    assert torch.allclose(recovered, x, atol=1e-5)
-    assert not torch.allclose(distorted, x, atol=1e-3)  # distortion is non-trivial
 
 
 def test_logsumexp_bridge():

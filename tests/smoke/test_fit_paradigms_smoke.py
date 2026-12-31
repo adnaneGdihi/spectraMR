@@ -36,7 +36,10 @@ pytestmark = [pytest.mark.smoke, pytest.mark.slow]
 class _SynthPairs(Dataset):
     """Tiny synthetic dataset yielding the canonical ``(input, target)`` mapping."""
 
-    def __init__(self, n: int = 4, c: int = 1, h: int = 16, w: int = 16) -> None:
+    def __init__(
+        self, n: int = 4, c: int = 1, h: int = 16, w: int = 16, *, identities: bool = False
+    ) -> None:
+        self.identities = identities
         self.x = torch.randn(n, c, h, w)
         self.y = torch.randn(n, c, h, w)
 
@@ -44,11 +47,18 @@ class _SynthPairs(Dataset):
         return len(self.x)
 
     def __getitem__(self, i: int) -> dict:
-        return {"input": self.x[i], "target": self.y[i]}
+        item = {"input": self.x[i], "target": self.y[i]}
+        if self.identities:
+            item |= {"file_id": f"synth-{i:02d}", "slice_index": 0}
+        return item
 
 
-def _loader(batch_size: int = 2, size: int = 16) -> DataLoader:
-    return DataLoader(_SynthPairs(h=size, w=size), batch_size=batch_size)
+def _loader(batch_size: int = 2, size: int = 16, *, identities: bool = False) -> DataLoader:
+    return DataLoader(_SynthPairs(h=size, w=size, identities=identities), batch_size=batch_size)
+
+
+#: Validation draws a mask per sample from its file and slice, and refuses a batch without them.
+_MASKED_PARADIGMS = frozenset({"mae", "masked"})
 
 
 def _run_fit_smoke(
@@ -59,7 +69,7 @@ def _run_fit_smoke(
 
     result = fit(
         model,
-        _loader(size=input_size),
+        _loader(size=input_size, identities=paradigm in _MASKED_PARADIGMS),
         paradigm=paradigm,
         device="cpu",
         max_iterations=2,

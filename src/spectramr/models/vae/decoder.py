@@ -123,26 +123,3 @@ class VAEDecoder(nn.Module, IModel):
     def name(self) -> str:
         """Returns the model name."""
         return "VAEDecoder"
-
-
-def create_vae_decoder(
-    out_channels: int = 1,
-    latent_dim: int = 128,
-    hidden_dims: tuple[int, ...] = (512, 256, 128, 64),
-) -> VAEDecoder:
-    """Factory function for creating VAE decoders.
-
-    Args:
-        out_channels: Number of output channels
-        latent_dim: Dimension of latent space
-        hidden_dims: Hidden dimensions for decoder layers
-
-    Returns:
-        Configured VAE decoder
-
-    """
-    return VAEDecoder(
-        out_channels=out_channels,
-        latent_dim=latent_dim,
-        hidden_dims=hidden_dims,
-    )

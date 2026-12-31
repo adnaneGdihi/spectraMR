@@ -182,33 +182,6 @@ class TestMetricsService:
         assert result["ssim"] == 0.9
 
 
-# === Iteration Counter Service Tests ===
-class TestIterationCounterService:
-    """Test iteration counter service."""
-
-    # @# pytest.mark.timeout(30)
-    def test_iteration_counter_import(self):
-        try:
-            from spectramr.infrastructure.services.iteration_counter_service import (
-                IterationCounterService,
-            )
-
-            assert IterationCounterService is not None
-        except ImportError:
-            pytest.skip("IterationCounterService not available")
-
-    # @# pytest.mark.timeout(30)
-    def test_simple_counter(self):
-        """Simple counter increments correctly."""
-        counter = {"step": 0, "max": 100}
-
-        for i in range(10):
-            counter["step"] += 1
-
-        assert counter["step"] == 10
-        assert counter["step"] < counter["max"]
-
-
 # === Memory Service Tests ===
 class TestMemoryService:
     """Test memory management service."""

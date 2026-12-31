@@ -5,7 +5,6 @@ from spectramr.models.equilibrium.eq_deq import (
     DEQBlock,
     EqDEQ,
     GroupConv2d,
-    create_eq_deq,
 )
 
 __all__ = [
@@ -13,5 +12,4 @@ __all__ = [
     "DEQBlock",
     "EqDEQ",
     "GroupConv2d",
-    "create_eq_deq",
 ]

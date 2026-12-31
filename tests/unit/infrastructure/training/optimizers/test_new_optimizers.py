@@ -250,14 +250,6 @@ class TestLookahead:
         opt2.load_state_dict(state)
         assert opt2.state_dict()["counters"] == state["counters"]
 
-    def test_is_still_importable_from_its_historical_module(self) -> None:
-        """``gradient_stability`` keeps a re-export, not a second copy."""
-        from spectramr.infrastructure.training.gradient_stability import (
-            Lookahead as Shim,
-        )
-
-        assert Shim is Lookahead
-
     def test_reached_through_the_config_sub_block_not_optimizer_type(self) -> None:
         from spectramr.config.schemas.optimization import OptimizationConfigSchema
         from spectramr.infrastructure.training.optimizer_resolution import (

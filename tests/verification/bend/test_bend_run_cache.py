@@ -22,7 +22,8 @@ _LANES = (
     "scripts/ci/run_all_tests.sbatch",
     "scripts/ci/run_integration_tests.sbatch",
 )
-_PYTEST_RUN = re.compile(r"^\s*(python -m )?pytest\s+(?!--version)")
+#: ``"${WALL_CMD[@]}"`` may wrap the run (the shard's wall limit).
+_PYTEST_RUN = re.compile(r'^\s*("\$\{\w+\[@\]\}"\s+)?(python -m )?pytest\s+(?!--version)')
 _STUB = """#!/bin/sh
 echo run >> "$STUB_COUNTER"
 {body}

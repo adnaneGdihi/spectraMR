@@ -26,6 +26,7 @@ __all__ = [
     "load_file",
     "reject_degradation_range_bounds",
     "reject_severity_overlap",
+    "require_chain_ranges",
 ]
 
 #: Axes the digital twin's OWN forward pass applies, each modulated by its effective corruption
@@ -80,6 +81,14 @@ def reject_severity_overlap(
                 f"{both} appear in both severity_axes and {field}: one owner per axis. "
                 f"severity_axes carries the range and schedule, so drop them from {field}."
             )
+
+
+def require_chain_ranges(field: str, ranges: Mapping[str, SeverityAxis], axes: Sequence[str]) -> None:
+    """Raise for a range of an axis outside ``axes``, and for ``n_steps``, which a chain never reads."""
+    if unknown := sorted(set(ranges) - set(axes)):
+        raise ValueError(f"{field} names {unknown}, which are not in axes: {list(axes)}")
+    if stepped := sorted(k for k, r in ranges.items() if r.n_steps is not None):
+        raise ValueError(f"{field} {stepped}: n_steps is a sweep's grid size; a chain has no grid")
 
 
 def reject_degradation_range_bounds(degradation_ranges: Mapping[str, object]) -> None:

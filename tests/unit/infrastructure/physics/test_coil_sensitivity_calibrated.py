@@ -19,7 +19,11 @@ import pytest
 import torch
 
 from spectramr.data.normalization.kspace_log import compress_kspace_log
-from spectramr.infrastructure.physics.coil_sensitivity import estimate_smaps_calibrated
+from spectramr.infrastructure.physics.coil_sensitivity import (
+    espirit_acs_window,
+    estimate_csm_rss,
+    estimate_smaps_calibrated,
+)
 from spectramr.infrastructure.physics.fft_ops import fft2c
 
 ACS = 24
@@ -73,7 +77,7 @@ def _normalise_then_upsample(maps: torch.Tensor, size: int) -> torch.Tensor:
 
 @pytest.mark.parametrize(
     ("method", "kwargs"),
-    [("power_iter", {"kernel_size": 6}), ("espirit", {"kernel_size": 6})],
+    [("power_iter", {"kernel_size": 6}), ("espirit", {"kernel_size": 6}), ("rss", {})],
 )
 def test_calibrated_maps_carry_unit_coil_rss(method: str, kwargs: dict) -> None:
     """RSS is 1 wherever the estimator claims support, with no lattice."""
@@ -90,7 +94,7 @@ def test_calibrated_maps_carry_unit_coil_rss(method: str, kwargs: dict) -> None:
     assert maps.shape == truth.shape
 
 
-@pytest.mark.parametrize("method", ["power_iter", "espirit"])
+@pytest.mark.parametrize("method", ["power_iter", "espirit", "rss"])
 def test_calibrated_maps_are_full_resolution(method: str) -> None:
     """No caller has to interpolate, because nothing comes back cropped."""
     kspace, _, _ = _phantom()
@@ -182,6 +186,20 @@ def _angle_error_deg(est: torch.Tensor, true: torch.Tensor, support: torch.Tenso
     inner = (est.conj() * true).sum(dim=1).abs()
     norms = torch.sqrt((est.abs() ** 2).sum(dim=1) * (true.abs() ** 2).sum(dim=1)) + 1e-8
     return float(torch.rad2deg(torch.acos((inner / norms).clamp(max=1.0)))[0][support].mean())
+
+
+@pytest.mark.parametrize("acs_size", [ACS, ACS + 1])
+@pytest.mark.parametrize("skip", [1, 4])
+def test_rss_maps_have_the_geometry_of_the_coils(skip: int, acs_size: int) -> None:
+    """The centre of the image, stretched over the field of view, was served as the maps."""
+    kspace, truth, support = _phantom()
+    keep = torch.arange(SIZE) % skip == 0
+    keep[espirit_acs_window(SIZE, SIZE, acs_size)[0]] = True
+    kspace = kspace * keep[:, None]
+    calibrated = estimate_smaps_calibrated(kspace, log_scaled=False, method="rss", acs_size=acs_size)
+    direct = estimate_csm_rss(kspace, kspace.shape[1], acs_size=acs_size)
+    assert _angle_error_deg(calibrated, truth, support) < 2.0
+    assert _angle_error_deg(direct, truth, support) < 2.0
 
 
 def _bright_phantom() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

@@ -128,7 +128,6 @@ def create_base_config(test_dir, training_mode="diffusion", strategy_class=None,
         },
         "training": {
             "max_iterations": 2,
-            "batch_size": 2,
             "output_dir": test_dir,
             "strategy_class": strategy_class
             or "spectramr.infrastructure.training.strategies.DiffusionTrainingStrategy",
@@ -141,21 +140,20 @@ def create_base_config(test_dir, training_mode="diffusion", strategy_class=None,
             "schedule": {"interval_steps": 1},
             "visualization": {"enabled": False},
         },
-        "acceleration": {
+        "undersampling": {
             # The diffusion strategy reads max_acceleration / base_acceleration
             # for its curriculum schedule; provide concrete values so the
-            # `float(config.acceleration.max_acceleration)` call doesn't crash
+            # `float(config.undersampling.max_acceleration)` call doesn't crash
             # when the test config omits this block.
             "base_acceleration": 2.0,
             "max_acceleration": 8.0,
-            "acceleration_factor": 4.0,
         },
         "optimization": {"optimizer": {"learning_rate": 1e-4}},
         # The lambda surface weights terms but builds none; a list declares what trains.
         "losses": {
             "policy": {"output_domain": "image"},
             "image_losses": [{"name": "l1", "weight": 1.0}],
-            "diffusion": {"lambda_mse": 1.0, "enable_diffusion_loss": True},
+            "diffusion": {"lambda_mse": 1.0},
         },
         "logging": {
             "intervals": {"log": 1},

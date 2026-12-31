@@ -76,6 +76,8 @@ def test_riemannian_mrf_diffusion_raises_naming_the_fingerprint() -> None:
 
     s = object.__new__(RiemannianMRFDiffusionStrategy)
     s.loop_state = LoopState()
+    s._loss_weight_table = weight_table({"l2": 1.0})
+    s.env = types.SimpleNamespace(generator=None)
     s.sigma_min, s.sigma_max = 0.01, 1.0
     theta = torch.rand(2, 5) * 0.2 + 0.4
     with pytest.raises(ValueError, match="fingerprint"):
@@ -103,3 +105,23 @@ def test_riemannian_sigma_bounds_are_made_on_the_device(monkeypatch) -> None:
     monkeypatch.setattr(torch, "tensor", None)
     out = strategy._compute_losses_impl(theta, theta, epoch=0, fingerprint=fingerprint)
     assert torch.isfinite(out["g_total_loss"])
+
+
+def test_riemannian_dsm_weighs_every_noise_level_alike() -> None:
+    """A zero score costs ``E|noise|^2 = 1`` at every sigma, not ``1 / sigma^2``."""
+    from spectramr.infrastructure.physics.manifolds.bloch_mrf_manifold import BlochMRFManifold
+    from spectramr.infrastructure.training.strategies.mrf_kspace_strategies import (
+        RiemannianMRFDiffusionStrategy,
+    )
+
+    strategy: Any = object.__new__(RiemannianMRFDiffusionStrategy)
+    strategy.env = types.SimpleNamespace(generator=lambda theta, *_a: torch.zeros_like(theta))
+    strategy._loss_weight_table = weight_table({"l2": 1.0})
+    strategy.loop_state = LoopState()
+    strategy.manifold = BlochMRFManifold()
+    theta = torch.tensor([[1.0, 0.1, 1.0, 0.0, 1.0]]).expand(512, 5)
+    for sigma in (0.01, 1.0):
+        strategy.sigma_min = strategy.sigma_max = sigma
+        torch.manual_seed(0)
+        out = strategy._compute_losses_impl(theta, theta, epoch=0, fingerprint=torch.ones(512, 8))
+        assert abs(float(out["riemannian_mrf_dsm"]) - 1.0) < 0.1

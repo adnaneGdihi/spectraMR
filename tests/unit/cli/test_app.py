@@ -101,7 +101,6 @@ from pathlib import Path as _Path  # noqa: E402
 def test_predict_without_config_fails_loud(monkeypatch, caplog):
     """Config-less predict must return a non-zero code and NOT touch the
     deprecated InferencePipeline (no silent fallback)."""
-    import spectramr.cli.app as app
 
     # If predict ever imports the deprecated pipeline again, blow up the test.
     def _boom(*a, **k):  # pragma: no cover - only fires on regression
@@ -477,7 +476,7 @@ logging: {}
         out = tmp_path / "out"
         result, _ = self._run(
             tmp_path,
-            extra_yaml="undersampling:\n  center_fraction: 0.08\n  min_centre_fraction: 0.02\n",
+            extra_yaml="undersampling:\n  center_fraction: 0.08\n  profile_memory: true\n",
             args=("--write-resolved-config", str(out)),
         )
         path = out / "resolved_config.json"
@@ -488,7 +487,7 @@ logging: {}
             for s in json.loads(path.read_text())["_ledger"]["substitutions"]
             if s["class_id"] == "extra_ignore_dropped"
         ]
-        assert [s["path"] for s in dropped] == ["undersampling.min_centre_fraction"]
+        assert [s["path"] for s in dropped] == ["undersampling.profile_memory"]
         assert dropped[0]["severity"] == "error"
 
     def test_clean_config_records_no_drop(self, tmp_path):
@@ -1250,6 +1249,13 @@ def test_infer_test_split_of_a_deepspeed_run_needs_torchrun(monkeypatch, tmp_pat
 def test_infer_test_split_refuses_without_a_config():
     args = build_parser().parse_args(["infer", "--checkpoint", "c.safetensors", "--test-split"])
     with pytest.raises(SystemExit, match="needs --config"):
+        args.func(args)
+
+
+def test_infer_test_split_refuses_an_output_it_would_not_write_to():
+    argv = ["infer", "--checkpoint", "/r/checkpoints/a.safetensors", "-c", "a.yaml", "--test-split"]
+    args = build_parser().parse_args([*argv, "--output", "elsewhere"])
+    with pytest.raises(SystemExit, match="takes no --output"):
         args.func(args)
 
 

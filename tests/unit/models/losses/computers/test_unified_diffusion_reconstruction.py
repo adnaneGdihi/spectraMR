@@ -969,3 +969,31 @@ def test_an_inline_term_that_collides_with_a_computed_component_raises() -> None
     pred = torch.zeros(1, 2, 4, 4)
     with pytest.raises(ValueError, match="collides"):
         computer.compute(pred, pred, extra_components={"diffusion": torch.tensor(1.0)})
+
+
+def test_a_loss_is_left_out_of_a_batch_marked_as_lacking_its_answer(caplog):
+    """A real scan of a mixed run has no lesion mask: the step trains on the other terms alone."""
+    from spectramr.models.losses.lesion_weighted_loss import LesionWeightedLoss
+
+    declared = [{"name": "l1", "weight": 1.0}, {"name": "lesion_weighted", "weight": 1.0}]
+    comp = UnifiedReconstructionLossComputer(
+        config=SimpleNamespace(losses=LossConfigSchema(image_losses=declared, policy={"output_domain": "image"})),
+        device=torch.device("cpu"),
+    )
+    pred, target = torch.rand(2, 1, 4, 4), torch.zeros(2, 1, 4, 4)
+    terms = {"l1": torch.nn.L1Loss(), "lesion_weighted": LesionWeightedLoss()}
+
+    def names(**context):
+        out = comp.compute(pred, target, iteration=5000, losses_dict=terms, **context)
+        assert torch.isfinite(out.total)
+        assert out.components.keys() >= terms.keys()  # a term left out is logged as nan, not as 0
+        return {k for k in terms if torch.isfinite(out.components[k])}
+
+    with caplog.at_level("INFO"):
+        for _ in range(2):
+            assert names(available={"lesion_mask": False}) == {"l1"}
+    assert caplog.text.count("[Loss lesion_weighted] left out of batches without") == 1
+    mask = torch.ones(2, 1, 4, 4)
+    assert names(available={"lesion_mask": True}, lesion_mask=mask) == set(terms)
+    with pytest.raises(ValueError, match="requires `lesion_mask`"):  # said to be there, and is not
+        names(available={"lesion_mask": True})

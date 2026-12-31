@@ -169,7 +169,7 @@ def prepare_validation(
 
     val_cfg = getattr(pipeline.config, "validation", None)
     _max_val_batches: int | None = None
-    if val_cfg is not None and split == "val":
+    if val_cfg is not None and split.startswith("val"):
         _max_val_batches = val_cfg.loader.num_batches if val_cfg else None
         if _max_val_batches is None:
             # ``num_samples`` (legacy) → convert to a batch budget.

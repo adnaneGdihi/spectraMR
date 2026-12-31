@@ -143,6 +143,12 @@ def run_backbone(self, timesteps, D, geometry, input_is_5d, kspace_complex, kwar
     if isinstance(image_output, tuple):
         image_output = image_output[0]
 
+    if self.network_log_scale == "matched":
+        start = self.reference_channels
+        image_output = self._restore_input_scale(
+            image_output, image_input[:, start : start + image_output.shape[1]]
+        )
+
     if self.output_residual == "input":
         # The target's measured coils, after any prepended reference and ahead of the
         # S-map spectra and geometry planes, in the domain the backbone ran in.

@@ -107,3 +107,22 @@ def test_registered() -> None:
 
     populate_model_registry()
     assert "field_physics_score_unet" in MODEL_REGISTRY
+
+
+def test_null_field_score_keeps_the_timestep_and_ignores_the_field() -> None:
+    # Classifier-free guidance drops the field, not the noise level: a timestep-blind null
+    # score would make eps_field - eps_null amplify the timestep conditioning too.
+    torch.manual_seed(0)
+    net = _net().eval()
+    with torch.no_grad():
+        net.film.mlp[-1].weight.normal_(std=0.5)  # ty: ignore[not-callable]
+    x = torch.rand(1, 1, 16, 16)
+
+    def null(t: int, field: float) -> torch.Tensor:
+        return net(
+            x, timesteps=torch.tensor([t]), field_strength=torch.tensor([field]), cond_image=x,
+            field_cond=torch.zeros(1),
+        )
+
+    assert not torch.allclose(null(5, 3.0), null(800, 3.0))
+    assert torch.allclose(null(5, 0.1), null(5, 7.0))

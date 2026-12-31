@@ -32,6 +32,7 @@ from spectramr.infrastructure.builders.directors.domain_overrides import (  # no
     _DOMAIN_OVERRIDE_DESTINATIONS,
     _apply_domain_overrides,
 )
+from spectramr.infrastructure.builders.directors.mixed import build_mixed_dataloaders
 from spectramr.infrastructure.builders.directors.multi_domain import (
     build_multi_domain_dataloaders,
     build_multi_domain_val_loader,
@@ -92,6 +93,7 @@ class DataPipelineDirector:
         self.sampler_overrides: dict[str, Any] = {}
         #: The train/val records the last build guarded; the union of domain trains, once built.
         self.served_records: dict = {}
+        self.real_val_loader: Any = None  # data.mixed.validate_real
         self._domain_train: list | None = None
         #: The run-level ``GroupVocabulary`` under ``data.groups``, else ``None``.
         self.group_vocabulary: Any = None
@@ -180,6 +182,10 @@ class DataPipelineDirector:
             seed_plan=SeedPlan.for_data(config),
             sides=build.sides,
         )
+        for dataset in (train_ds, val_ds):
+            # A dataset that computes its items does so on the run's device, or refuses it.
+            if (bind := getattr(dataset, "bind_device", None)) is not None:
+                bind(self.device)
         train_ds, val_ds = self._guard_and_stamp(build, train_ds, val_ds, split_role, plane=True)
         train_ds, val_ds = wrap_lazy_encode(train_ds, val_ds, build.data_config, plan=build.plan)
         sfc_flags = resolve_sfc_expose_flags(build.data_config)
@@ -213,5 +219,6 @@ class DataPipelineDirector:
     _guard_and_stamp = guard_and_stamp
     _shape_validation = shape_validation
     _train_route_and_request = train_route_and_request
+    build_mixed_dataloaders = build_mixed_dataloaders
     build_multi_domain_dataloaders = build_multi_domain_dataloaders
     build_multi_domain_val_loader = build_multi_domain_val_loader

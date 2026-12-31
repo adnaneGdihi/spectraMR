@@ -100,6 +100,15 @@ def test_the_recorded_data_position_is_returned_and_absent_is_none(tmp_path: Pat
     assert _resume(path).data_position == position
 
 
+def test_the_recorded_controller_state_is_returned_and_absent_is_none(tmp_path: Path) -> None:
+    path = _save(tmp_path)
+    assert _resume(path).condition_controller is None
+    state = codecs.read(path)
+    state["condition_controller"] = {"round": 3}
+    codecs.write(path, state)
+    assert _resume(path).condition_controller == {"round": 3}
+
+
 def test_epoch_zero_step_zero_is_a_legitimate_position(tmp_path: Path) -> None:
     result = _resume(_save(tmp_path, epoch=0, step=0, es=False))
     assert (result.epoch, result.step) == (0, 0)

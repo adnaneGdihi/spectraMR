@@ -1,5 +1,6 @@
 """The CPU meter charges each thread's time to its task and to the phase it ran in."""
 
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +43,11 @@ def test_a_thread_that_ended_between_samples_is_still_counted():
     t = threading.Thread(target=_burn, args=(0.3,))
     t.start()
     t.join()
+    # join() can return before the OS thread is gone; until then it is a live "pools" thread.
+    deadline = time.monotonic() + 10
+    while str(t.native_id) in os.listdir(cpu_meter.TASK_DIR):
+        assert time.monotonic() < deadline, "the thread never left /proc"
+        time.sleep(0.001)
     meter.sample("train")
     assert meter.record()["phases"]["train"]["cores"]["ended_threads"] > 0
 

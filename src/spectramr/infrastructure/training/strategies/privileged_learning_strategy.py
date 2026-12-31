@@ -57,9 +57,26 @@ from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
 from spectramr.infrastructure.physics.marker_estimators import (
     privileged_learning_loss,
 )
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+    ObjectiveComputer,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term, graded_loss
+from spectramr.infrastructure.training.strategies.marker_curriculum import marker_keep_mask
+from spectramr.infrastructure.training.strategies.rng_streams import strategy_generator
 from spectramr.models.blocks.domain_adaptation import grad_reverse
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.computers.base import LossOutput
+from spectramr.models.losses.elementary import shared_loss
 
 logger = logging.getLogger(__name__)
 
@@ -107,16 +124,16 @@ class DomainDiscriminator(nn.Module):
 # ──────────────────────────────────────────────────────────────────────
 
 
-class PrivilegedLearningStrategy(BaseTrainingStrategy):
+class PrivilegedLearningStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     r"""Privileged-marker training strategy (Method III).
 
     Per-step pipeline:
 
     1. Pull the (input, target, marker) triple from the batch. The marker
        channel is **required** — a markerless run is misconfigured and raises.
-    2. Apply the **marker-count curriculum** — drop a fraction of the
-       marker's discrete entries based on epoch (decay schedule), so the
-       *count* of visible markers decays, not the marker amplitude.
+    2. Apply the **marker-count curriculum** — drop a random fraction of the
+       markers based on epoch (decay schedule, none in the final 20% of
+       epochs), so the *count* of visible markers decays, not their amplitude.
     3. Teacher forward: ``f_T(input + curriculum-masked marker)``.
     4. Student forward: ``f_S(input)``.
     5. Compute :func:`privileged_learning_loss` (recon + distill). The
@@ -177,6 +194,11 @@ class PrivilegedLearningStrategy(BaseTrainingStrategy):
     # through call_owned. The teacher is a frozen copy taken after the env broadcast, never trained.
     parallel_compat = frozenset({"replicated"})
 
+    #: The draw of which markers stay visible, carried through the checkpoint.
+    checkpointed_streams: ClassVar[tuple[str, ...]] = ("_marker_rng",)
+
+    _total_epochs: int | None = None
+
     # Strategy-owned modules (env is frozen, so they live on self).
     _teacher: nn.Module | None = None
     _domain_discriminator: DomainDiscriminator | None = None
@@ -202,6 +224,8 @@ class PrivilegedLearningStrategy(BaseTrainingStrategy):
         self._teacher_checkpoint = getattr(cfg, "teacher_checkpoint", None) if cfg else None
         self._declared_knobs = frozenset(getattr(cfg, "model_fields_set", ()) or ())
         super().__init__(env=env, **kwargs)
+        self._total_epochs = self.config.training.epochs  # ty: ignore[missing-union-attribute]
+        self._marker_rng = strategy_generator("strategy_rng", "privileged_marker")
 
     def _validate_stage_knobs(self) -> None:
         """Raise on a stage/knob combination that would make a declared knob inert."""
@@ -318,37 +342,14 @@ class PrivilegedLearningStrategy(BaseTrainingStrategy):
         r"""Fraction of marker entries kept at epoch ``τ``.
 
         ``keep_frac(τ) = max(N_min, N_max · exp(-τ / τ_0))`` clamped to
-        ``[0, 1]``. Interpreted as the *fraction of discrete marker
-        components to retain* (Spec §4.3 ``N_m(τ)``), not an amplitude scale.
+        ``[0, 1]``, and 0 in the final 20% of ``training.epochs``. Interpreted as the
+        *fraction of discrete marker components to retain* (Spec §4.3 ``N_m(τ)``),
+        not an amplitude scale.
         """
+        if self._total_epochs is not None and epoch >= 0.8 * self._total_epochs:
+            return 0.0
         decayed = self._n_max * math.exp(-float(epoch) / self._tau0)
         return float(min(1.0, max(self._n_min, decayed)))
-
-    def _marker_keep_mask(self, marker: torch.Tensor, keep_frac: float) -> torch.Tensor:
-        r"""Per-entry keep-mask dropping ``1 - keep_frac`` of marker entries.
-
-        Spec §4.3 defines the curriculum on the *count* of visible markers
-        :math:`N_m(\tau)` (``x_m(r) = \sum_{j=1}^{N_m} \rho_j \Phi_j``), so the
-        curriculum must drop a fraction of the marker's discrete components,
-        not uniformly attenuate the whole tensor's amplitude. We build a
-        deterministic broadcastable mask over the flattened spatial/channel
-        entries of the (per-sample) marker: the first ``round(keep_frac · N)``
-        entries by flat index are kept, the rest zeroed. Determinism (no ad-hoc
-        seeding) keeps the curriculum reproducible across runs.
-
-        Returns a mask of the same shape as ``marker`` (1.0 = keep, 0.0 = drop).
-        """
-        # Flatten everything except the batch dim → one "entry budget" per
-        # sample. Markers are sparse discrete components, so masking flat
-        # entries reduces the visible marker *count*.
-        flat = marker.reshape(marker.shape[0], -1)
-        n_entries = flat.shape[1]
-        keep_count = int(round(float(keep_frac) * n_entries))
-        keep_count = max(0, min(n_entries, keep_count))
-        mask_flat = torch.zeros_like(flat)
-        if keep_count > 0:
-            mask_flat[:, :keep_count] = 1.0
-        return mask_flat.reshape(marker.shape)
 
     @staticmethod
     def _resolve_domain_label(raw_label: Any, input_batch: torch.Tensor) -> torch.Tensor | None:
@@ -368,16 +369,9 @@ class PrivilegedLearningStrategy(BaseTrainingStrategy):
             )
         return label
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor | None = None,
-        target_batch: torch.Tensor | None = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        student = getattr(self.env, "generator", None)
-        teacher = self._teacher
-        if teacher is None and self._stage == "student" and self._beta > 0:
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        input_batch = step.input_batch
+        if self._teacher is None and self._stage == "student" and self._beta > 0:
             raise ValueError(
                 "PrivilegedLearningStrategy.teacher was not loaded; "
                 "_setup_strategy_specific_components must run before the "
@@ -385,7 +379,7 @@ class PrivilegedLearningStrategy(BaseTrainingStrategy):
             )
 
         # A dict or a TrainingBatch; read_batch_field reaches TrainingBatch metadata too.
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
+        batch = self._resolve_legacy_batch(input_batch, step.extras)
 
         # Marker channel — the dataset MUST attach the synthetic privileged
         # markers under batch['marker'] (shape matching input). A run with no
@@ -401,43 +395,62 @@ class PrivilegedLearningStrategy(BaseTrainingStrategy):
                 "privileged information and collapse to the student."
             )
         marker = marker.to(input_batch.device)
+        # Curriculum: the *count* of markers the teacher sees decays with epoch (Spec §4.3
+        # N_m(τ)), their amplitude does not; stage 1 keeps every marker.
+        keep = 1.0 if self._stage == "teacher" else self._curriculum_marker_fraction(step.epoch)
+        context = {"batch": batch, "marker": marker, "target": step.target_batch, "keep": keep}
+        return PreparedInputs(input_batch, batch_context=context)
 
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """The student's output, beside the curriculum-masked teacher's in the student stage."""
+        student = getattr(self.env, "generator", None)
+        input_batch, marker = prepared.model_input, prepared.batch_context["marker"]
         if self._stage == "teacher":
             # Stage 1: the teacher sees every marker, constant, and fits the target.
-            pred = student(input_batch + marker)
-            recon = (pred - target_batch).pow(2).mean()
-            return {
-                "g_total_loss": self._alpha * recon,
-                "g_priv_recon": recon.detach(),
-                "g_priv_marker_frac": torch.ones((), device=input_batch.device),
-            }
-
-        # Curriculum: drop a fraction of the marker's discrete entries at the
-        # teacher's input. ``keep_mask`` zeroes ``1 - keep_frac`` of the marker
-        # components so the *count* of visible markers decays with epoch
-        # (Spec §4.3 N_m(τ)), rather than uniformly attenuating amplitude.
-        keep_frac = self._curriculum_marker_fraction(epoch)
-        keep_mask = self._marker_keep_mask(marker, keep_frac)
-        teacher_input = input_batch + marker * keep_mask
+            return Prediction(student(input_batch + marker))
 
         # Student (markerless deployment)
         student_pred = student(input_batch)
 
         # Teacher (no grad, frozen). With beta 0 there is none and the distill term is zero.
+        teacher = self._teacher
         if teacher is None:
             teacher_pred = student_pred.detach()
         else:
+            keep_mask = marker_keep_mask(marker, prepared.batch_context["keep"], self._marker_rng)
             with torch.no_grad():
-                teacher_pred = teacher(teacher_input)
+                teacher_pred = teacher(input_batch + marker * keep_mask)
+        return Prediction(student_pred, intermediates=[teacher_pred])
 
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        target = prepared.batch_context["target"]
+        if self._stage == "teacher":
+            return LossInputs(pred=prediction.output, target=target)
         # Per-sample domain label: 1.0 = synthetic (source, supervised), 0.0 = real
         # (target, unlabelled). ``DomainLabelledBalancer`` (data.multi_domain with
         # balancing: domain_labelled) emits it. A missing label is never fabricated:
         # a constant one trains the discriminator to separate one class from itself.
         domain_label = self._resolve_domain_label(
-            read_batch_field(batch, "domain_label"), input_batch
+            read_batch_field(prepared.batch_context["batch"], "domain_label"), prepared.model_input
         )
+        kwargs = {"teacher_pred": prediction.intermediates[0], "domain_label": domain_label}
+        return LossInputs(pred=prediction.output, target=target, kwargs=kwargs)
 
+    def _step_computer(self, terms: tuple[LossTerm, ...]) -> tuple[Any, dict[str, Any]]:
+        if self._stage == "teacher":
+            return super()._step_computer(terms)
+        return ObjectiveComputer(self, self._student_objective), {}
+
+    def _student_objective(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        teacher_pred: torch.Tensor,
+        domain_label: torch.Tensor | None,
+        **_: Any,
+    ) -> LossOutput:
         # Privileged-learning loss. The FitNet-style hint term
         # (``gamma`` / ``student_features`` / ``teacher_features``) is NOT
         # wired here: no generator in ``models/`` exposes intermediate
@@ -448,46 +461,54 @@ class PrivilegedLearningStrategy(BaseTrainingStrategy):
         # labels, recon and distill are restricted to the synthetic samples
         # (spec §4.3 defines L_S on the twin's x_a only).
         out = privileged_learning_loss(
-            student_pred=student_pred,
+            student_pred=pred,
             teacher_pred=teacher_pred,
-            target=target_batch,
+            target=target,
             alpha=self._alpha,
             beta=self._beta,
             sample_weight=domain_label,
         )
+        total = out.pop("g_total_loss")
+        return LossOutput(total=total, components=out)
 
-        # Domain-adversarial loss (gradient-reversal vs. the strategy-owned
-        # discriminator).
-        disc = self._domain_discriminator
-        if disc is not None and self._delta > 0:
-            if domain_label is None:
-                raise ValueError(
-                    "PrivilegedLearningStrategy: training.privileged.delta="
-                    f"{self._delta} enables the domain-adversarial term, but "
-                    "batch['domain_label'] is absent. Declare a two-domain "
-                    "data.multi_domain block with balancing: domain_labelled "
-                    "(DomainLabelledBalancer stamps the label per sample), or set "
-                    "training.privileged.delta: 0.0 to drop the term explicitly. "
-                    "A constant label trains the gradient-reversal discriminator "
-                    "to separate one class from itself."
-                )
-            # Discriminate on the student's prediction. (A hidden-feature seam
-            # would need a ``forward(..., return_features=True)`` contract that
-            # no model in ``models/`` implements; the prior ``getattr(...,
-            # "_features", ...)`` always fell through to the prediction anyway,
-            # so we discriminate on it explicitly rather than mask the dead
-            # branch behind an attribute that never exists.)
-            # delta is the loss weight only; the reversal is unit-scaled (it was delta^2 on the student).
-            disc_logits = self.call_owned("_domain_discriminator", student_pred, lambda_=1.0)
-            disc_loss = nn.functional.binary_cross_entropy_with_logits(
-                disc_logits,
-                domain_label,
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """The stage's own terms; the student's recon and distill come from its computer."""
+        marker_frac = Term(
+            "g_priv_marker_frac",
+            lambda ctx: torch.tensor(
+                ctx.prepared.batch_context["keep"], device=ctx.graded.pred.device
+            ),
+            None,
+        )
+        if self._stage == "teacher":
+            return (Term("g_priv_recon", graded_loss("l2"), self._alpha), marker_frac)
+        if self._domain_discriminator is None or self._delta <= 0:
+            return (marker_frac,)
+        return (Term("g_priv_domain", self._domain_loss, self._delta), marker_frac)
+
+    def _domain_loss(self, ctx: StepContext) -> torch.Tensor:
+        """Gradient-reversal loss of the strategy-owned discriminator."""
+        domain_label = ctx.graded.kwargs["domain_label"]
+        if domain_label is None:
+            raise ValueError(
+                "PrivilegedLearningStrategy: training.privileged.delta="
+                f"{self._delta} enables the domain-adversarial term, but "
+                "batch['domain_label'] is absent. Declare a two-domain "
+                "data.multi_domain block with balancing: domain_labelled "
+                "(DomainLabelledBalancer stamps the label per sample), or set "
+                "training.privileged.delta: 0.0 to drop the term explicitly. "
+                "A constant label trains the gradient-reversal discriminator "
+                "to separate one class from itself."
             )
-            out["g_priv_domain"] = disc_loss.detach()
-            out["g_total_loss"] = out["g_total_loss"] + self._delta * disc_loss
-
-        out["g_priv_marker_frac"] = torch.tensor(keep_frac, device=input_batch.device)
-        return out
+        # Discriminate on the student's prediction. (A hidden-feature seam
+        # would need a ``forward(..., return_features=True)`` contract that
+        # no model in ``models/`` implements; the prior ``getattr(...,
+        # "_features", ...)`` always fell through to the prediction anyway,
+        # so we discriminate on it explicitly rather than mask the dead
+        # branch behind an attribute that never exists.)
+        # delta is the loss weight only; the reversal is unit-scaled (it was delta^2 on the student).
+        disc_logits = self.call_owned("_domain_discriminator", ctx.graded.pred, lambda_=1.0)
+        return shared_loss("bce_with_logits")(disc_logits, domain_label)
 
 
 __all__ = [

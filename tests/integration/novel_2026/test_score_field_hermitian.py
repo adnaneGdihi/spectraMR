@@ -74,6 +74,7 @@ def test_score_field_strategy_logs_hermitian_residual() -> None:
 
     import torch.nn as nn
 
+    from spectramr.infrastructure.training.loop_state import LoopState
     from spectramr.infrastructure.training.strategies.score_field_tomography_strategy import (
         ScoreFieldTomographyStrategy,
     )
@@ -96,6 +97,7 @@ def test_score_field_strategy_logs_hermitian_residual() -> None:
         device=torch.device("cpu"),
         config=strat.config,
     )
+    strat.loop_state = LoopState()
     strat.sigma_min = 0.01
     strat.sigma_max = 0.5
     strat.cond_dim = 5

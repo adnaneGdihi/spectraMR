@@ -17,17 +17,18 @@ import torch
 from torch import nn
 
 from spectramr.config.schemas.training.generative_refiner import GenerativeRefinerConfig
-from spectramr.infrastructure.training.strategies.field_guided_diffusion_strategy import (
+from spectramr.infrastructure.training.strategies.eps_matching import (
     make_alphas_cumprod,
 )
+from spectramr.infrastructure.training.strategies.generative_refiner_sampler import refiner_sample
 from spectramr.infrastructure.training.strategies.generative_refiner_strategy import (
     _FORWARD_OPERATORS,
+    GenerativeRefinerStrategy,
     _wiener_band_op,
     _wiener_recoverable_noise,
-    compute_ulf_dps_loss,
     resolve_forward_operator,
 )
-from spectramr.infrastructure.training.strategies.generative_refiner_sampler import refiner_sample
+from tests.unit.infrastructure.training.strategies._inline_step import inline_step, inline_strategy
 
 pytestmark = pytest.mark.unit
 
@@ -52,6 +53,17 @@ class _StubEps(nn.Module):
 
 def _acp(timesteps: int = 20) -> torch.Tensor:
     return make_alphas_cumprod(timesteps, "cosine", device="cpu", dtype=torch.float32)
+
+
+def _train_strat(model) -> GenerativeRefinerStrategy:
+    return inline_strategy(
+        GenerativeRefinerStrategy,
+        model,
+        {"eps_matching": 1.0},
+        _gr_timesteps=20,
+        _gr_schedule="cosine",
+        _acp_cache={},
+    )
 
 
 # ── forward-operator dispatch (no if/elif; unknown raises, pitfall #9) ────────
@@ -150,11 +162,12 @@ def test_compute_refiner_loss_is_finite_and_trainable() -> None:
     torch.manual_seed(0)
     model = _StubEps()
     batch = {
+        "input": torch.rand(2, 1, 16, 16),
         "target": torch.rand(2, 1, 16, 16),
         "field_strength_target": torch.tensor([3.0, 7.0]),
     }
-    out = compute_ulf_dps_loss(model, batch, alphas_cumprod=_acp())
-    loss = out["loss_total"]
+    out = inline_step(_train_strat(model), batch)
+    loss = out["g_total_loss"]
     assert loss.requires_grad, "eps-matching loss must carry a gradient to the prior."
     assert math.isfinite(float(loss.detach()))
 
@@ -238,7 +251,7 @@ def test_strategy_registered_in_factory() -> None:
 
 def test_contrast_id_threaded_train_and_sampling() -> None:
     # b27_wiener enables use_contrast_conditioning on the widened FieldGuidedScoreUNet.
-    # Training reuses compute_ulf_dps_loss (shared with b22), so threading that helper
+    # Training reuses EpsMatchingObjectiveMixin (shared with b22), so threading it there
     # fixes both; the refiner's own sampler must forward it too or the widened net
     # raises at step 0 (the cluster failure).
     seen: dict = {}
@@ -249,11 +262,12 @@ def test_contrast_id_threaded_train_and_sampling() -> None:
 
     cid = torch.tensor([0, 2])
     batch = {
+        "input": torch.rand(2, 1, 16, 16),
         "target": torch.rand(2, 1, 16, 16),
         "field_strength_target": torch.tensor([3.0, 7.0]),
         "contrast_id": cid,
     }
-    compute_ulf_dps_loss(spy, batch, alphas_cumprod=_acp())
+    inline_step(_train_strat(spy), batch)
     assert seen["cid"] is cid  # shared eps-matching threads it
     seen.clear()
     refiner_sample(
@@ -287,10 +301,6 @@ def test_field_lowpass_threads_contrast_id_to_the_shared_operator() -> None:
 
 def _refiner_setup(gr_cfg: GenerativeRefinerConfig, ulf_lowpass):
     import types
-
-    from spectramr.infrastructure.training.strategies.generative_refiner_strategy import (
-        GenerativeRefinerStrategy,
-    )
 
     strat = object.__new__(GenerativeRefinerStrategy)
     strat._verify_strategy_config = lambda **_: None

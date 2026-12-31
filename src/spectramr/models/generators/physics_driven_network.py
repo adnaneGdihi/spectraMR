@@ -12,6 +12,7 @@ from spectramr.infrastructure.physics.integration import (
     OperatorProjectionDataConsistency,
     create_physics_operator,
 )
+from spectramr.infrastructure.physics.solver_slot import slot_inputs, slot_step
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.reconstruction.unet import StandardUNetGenerator as StandardUNet
 from spectramr.models.registry import register_model
@@ -64,7 +65,15 @@ class UnrolledPhysicsNetwork(nn.Module, IGenerator):
 
     Unrolls the optimization algorithm for Inverse Problems:
     x_{k+1} = argmin_x ||Ax - y||^2 + lambda ||x - D(x_k)||^2
+
+    With ``data_consistency``, a solver layer, every stage solves this problem. Without it the
+    stage replaces the measured samples (``OperatorProjectionDataConsistency`` at weight 1).
     """
+
+    solver_data_consistency_slot = True
+
+    #: Read by ``_is_implicit_model``: the class name alone would swap the image for a grid.
+    takes_image_input = True
 
     def __init__(
         self,
@@ -73,6 +82,7 @@ class UnrolledPhysicsNetwork(nn.Module, IGenerator):
         operator_type: str = "fft2d",
         num_cascades: int = 5,
         hidden_channels: int = 64,
+        data_consistency: nn.Module | None = None,
     ):
         super().__init__()
         self.num_iterations = num_cascades
@@ -90,13 +100,9 @@ class UnrolledPhysicsNetwork(nn.Module, IGenerator):
         # 2. Physics Operator & Data Consistency
         self.operator = create_physics_operator(operator_type)
 
-        # Soft DC with learnable or fixed parameter?
-        # Standard MoDL uses conjugate gradient for DC step,
-        # but here we use the OperatorProjectionDataConsistency (POCS/Soft Projection)
-        # as a proximal operator approximation.
-        self.dc_layer = OperatorProjectionDataConsistency(
-            self.operator, lambda_dc=1.0
-        )  # Soft DC usually has lambda < 1.0 or handled inside
+        self.data_consistency = data_consistency
+        if data_consistency is None:
+            self.dc_layer = OperatorProjectionDataConsistency(self.operator, lambda_dc=1.0)
 
     @property
     def name(self) -> str:
@@ -119,9 +125,15 @@ class UnrolledPhysicsNetwork(nn.Module, IGenerator):
         Args:
             x: Initial estimate (Zero-filled) [B, 2, H, W]
             ref_kspace: Measured k-space [B, C, H, W, 2] (or [B, H, W, 2] single coil)
-            mask: Sampling mask [B, H, W]"""
+            mask: Sampling mask [B, H, W]
+            kwargs: with a solver layer, ``sensitivity_maps`` and, for ``ref_kspace``,
+                ``kspace_measured``"""
         # Ensure input is in correct format for denoiser
         current_x = x
+        solver = self.data_consistency
+        if solver is not None:
+            measured = kwargs.get("kspace_measured") if ref_kspace is None else ref_kspace
+            inputs = slot_inputs(measured, mask, kwargs.get("sensitivity_maps"))
 
         for i in range(self.num_iterations):
             # 1. Regularization Step (z_k)
@@ -140,7 +152,9 @@ class UnrolledPhysicsNetwork(nn.Module, IGenerator):
 
             # 2. Data Consistency Step (x_{k+1})
             # Project x_reg onto measurement manifold
-            if ref_kspace is not None and mask is not None:
+            if solver is not None:
+                current_x = slot_step(solver, x_reg, inputs)
+            elif ref_kspace is not None and mask is not None:
                 # DC Layer expects [B, 2, H, W] or complex?
                 # OperatorProjectionDataConsistency forward: pred_image, ref_kspace, mask
                 # Check OperatorProjectionDataConsistency implementation integration.py lines 62:

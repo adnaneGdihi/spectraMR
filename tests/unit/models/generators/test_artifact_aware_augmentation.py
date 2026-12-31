@@ -17,8 +17,8 @@ import yaml
 
 from spectramr.core.metrics.coil_manifold import as_complex_coils
 from spectramr.infrastructure.physics.fft_ops import fft2c
+from spectramr.models.construction.construct import construct_generator
 from spectramr.models.errors import ModelCreationError
-from spectramr.models.factories.model_factory import ModelFactory
 from spectramr.models.generators import artifact_corruption
 from spectramr.models.generators.artifact_aware_augmentation import DETECTOR_LOSS_KEY
 
@@ -40,7 +40,7 @@ def _build(**overrides):
         "artifact_augmentation": _arm_block(),
         **overrides,
     }
-    return ModelFactory().create_generator("artifact_robust_generator", **kwargs)
+    return construct_generator("artifact_robust_generator", **kwargs)
 
 
 def _input() -> torch.Tensor:

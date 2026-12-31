@@ -54,8 +54,8 @@ def make(
     for ax, band in zip(axes, BANDS, strict=True):
         _series.lines(ax, frames[band], colours, marker="o", ms=2)
         ax.set_yscale("log")
-        ax.set_title(f"{band} band", fontsize=8)
+        ax.set_title(f"{band} band")
         ax.set_xlabel("training step")
-        sparse_ticks(ax, axes="x")
+        sparse_ticks(ax)
     axes[0].set_ylabel(f"validation {label}")
     return _series.finish(fig, out_path, formats, dpi, metadata, names)

@@ -14,6 +14,7 @@ from spectramr.models.blocks.attention_plan import (
     attention_seam,
 )
 from spectramr.models.generators.kspace_cold_diffusion.constants import (
+    NETWORK_LOG_SCALE_MATCHED_KEY,
     NETWORK_UNITS_MARKER_PREFIX,
 )
 from spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.refusals import (
@@ -109,6 +110,10 @@ def build_plan(
     # Changes no parameter shape, so the value travels as a marker, "none" included.
     self.register_buffer(NETWORK_UNITS_MARKER_PREFIX + self.network_kspace_units, torch.ones(1))
     self.register_load_state_dict_pre_hook(self._refuse_other_network_units)
+    self.network_log_scale = str(kwargs.pop("network_log_scale", "unmatched"))
+    if self.network_log_scale == "matched":
+        self.register_buffer(NETWORK_LOG_SCALE_MATCHED_KEY, torch.ones(1))
+    self.register_load_state_dict_pre_hook(self._refuse_other_network_log_scale)
     return (
         attention_type,
         attn_enum,

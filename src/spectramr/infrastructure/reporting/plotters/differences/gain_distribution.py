@@ -58,9 +58,9 @@ def make(
         ax.scatter(
             v,
             y + rng.uniform(-0.22, 0.22, v.size),
-            s=3,
+            s=5,
             color=colours[arm],
-            alpha=0.35,
+            alpha=0.5,
             linewidths=0,
             rasterized=True,
         )
@@ -72,11 +72,11 @@ def make(
             f"{(v < 0).mean():.0%} worse",
             transform=ax.get_yaxis_transform(),
             va="center",
-            fontsize=6,
+            fontsize="small",
             color=ink["ink_2"],
         )
-    ax.set_yticks(range(len(arms)), arms, fontsize=7)
+    ax.set_yticks(range(len(arms)), arms)
     ax.invert_yaxis()
     ax.set_xlabel(f"Δ {label}, output - input")
-    ax.set_title(f"Per-slice gain over the input ({_slices.PHASE_NOTE})", fontsize=8)
+    ax.set_title(f"Per-slice gain over the input ({_slices.PHASE_NOTE})")
     return _frame.finish(fig, out_path, formats, dpi, metadata)

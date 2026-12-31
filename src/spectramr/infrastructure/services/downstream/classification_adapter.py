@@ -88,20 +88,14 @@ class BrainClassificationAdapter(nn.Module):
         # (one-vs-rest). Recall = sensitivity in the binary case.
         if logits.dim() == 2 and logits.shape[1] == self._num_classes:
             pred = logits.argmax(dim=1)
-            sens_acc = 0.0
-            spec_acc = 0.0
-            for c in range(self._num_classes):
-                pred_c = (pred == c).float()
-                gt_c = (gt == c).float()
-                s = self._sens.compute_metric(pred_c, gt_c)
-                sp = self._spec.compute_metric(pred_c, gt_c)
-                # Skip classes with no positive / negative samples (NaN).
-                if not torch.isnan(s):
-                    sens_acc += float(s.item())
-                if not torch.isnan(sp):
-                    spec_acc += float(sp.item())
-            sens_macro = sens_acc / self._num_classes
-            spec_macro = spec_acc / self._num_classes
+            one_vs_rest = [
+                ((pred == c).float(), (gt == c).float()) for c in range(self._num_classes)
+            ]
+            # A class with no positive (negative) sample has no sensitivity (specificity): NaN.
+            sens_macro, spec_macro = (
+                torch.stack([metric.compute_metric(p, t) for p, t in one_vs_rest]).nanmean().item()
+                for metric in (self._sens, self._spec)
+            )
             results["sensitivity"] = sens_macro
             results["specificity"] = spec_macro
             results["balanced_accuracy"] = 0.5 * (sens_macro + spec_macro)

@@ -13,8 +13,6 @@ import torch
 from spectramr.core.types import (
     CoilSens,
     Device,
-    IForwardModel,
-    IMetrics,
     Image,
     KSpace,
     Mask,
@@ -52,30 +50,6 @@ def test_device_alias_admits_str_and_torch_device() -> None:
     d_obj: Device = torch.device("cpu")
     assert isinstance(d_str, str)
     assert isinstance(d_obj, torch.device)
-
-
-def test_imetrics_protocol_admits_callable_with_pred_target() -> None:
-    """An object with ``__call__(pred, target)`` satisfies ``IMetrics``."""
-
-    class _MyMetric:
-        def __call__(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-            return (pred - target).abs().mean()
-
-    metric: IMetrics = _MyMetric()
-    out = metric(torch.zeros(4), torch.ones(4))
-    assert torch.allclose(out, torch.tensor(1.0))
-
-
-def test_iforwardmodel_protocol_admits_callable_with_forward() -> None:
-    """An object with ``forward(x, **kwargs)`` satisfies ``IForwardModel``."""
-
-    class _MyForward:
-        def forward(self, x: torch.Tensor, **kwargs):
-            return x * 2
-
-    fwd: IForwardModel = _MyForward()
-    out = fwd.forward(torch.ones(4))
-    assert torch.allclose(out, torch.full((4,), 2.0))
 
 
 def test_typevar_is_generic() -> None:

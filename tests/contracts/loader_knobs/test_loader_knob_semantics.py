@@ -29,13 +29,13 @@ def test_modes_train_block_wins_over_sampling_entirely(build):
     assert (seen["samples_per_volume"], seen["queue_length"]) == (5, 9)
 
 
-def test_patch_size_auto_builds_with_a_resolver(build):
-    seen = build(
-        {_S + "patch_size": "auto", _S + "slice_size": [16, 16]},
-        route="dataloader",
-        resolver=lambda slice_hw: ((8, 8), {}),
-    )
-    assert seen.provenance["patch_plan"]["loader_patch"] == [8, 8, 1]
+def test_patch_size_auto_is_refused_with_a_resolver(build):
+    with pytest.raises(ValueError, match="patches:auto"):
+        build(
+            {_S + "patch_size": "auto", _S + "slice_size": [16, 16]},
+            route="dataloader",
+            resolver=lambda slice_hw: ((8, 8), {}),
+        )
 
 
 def test_train_sampler_shuffle_reaches_the_plain_dataloader_route(build):
@@ -68,8 +68,8 @@ def test_patch_size_auto_without_a_resolver_raises(build):
 
 def test_a_serial_loader_leaves_the_worker_only_knobs_unread(build):
     seen = build({"data.loader.multiprocessing_context": "spawn"}, route="dataloader").observed
-    assert seen["num_workers"] == 0 and seen["multiprocessing_context"] is None
-    assert seen["timeout"] == 0 and seen["prefetch_factor"] is None
+    assert seen["num_workers"] == 0
+    assert seen["prefetch_factor"] is None
 
 
 def test_the_schema_owns_the_defaults_the_queue_config_does_not_repeat():

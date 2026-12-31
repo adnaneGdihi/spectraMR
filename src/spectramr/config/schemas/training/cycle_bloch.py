@@ -132,6 +132,18 @@ class CycleBlochConfig(StrictSchema):
         description="Reduction of the cycle criterion; it is the strategy's own module, "
         "not the losses.image_losses entry of the same name.",
     )
+    image_cycle_weight: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="Weight of the re-simulated image cycle; cycle_bloch_digital_twin only, "
+        "which requires it.",
+    )
+    param_cycle_weight: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="Weight of the range-normalized PD/T1/T2 re-estimation cycle; "
+        "cycle_bloch_digital_twin only, which requires it.",
+    )
     segmenter_backend: Literal["none", "label_dice"] = Field(
         default="none",
         description="Frozen segmenter fed to a declared segmentation_equivariance loss. "

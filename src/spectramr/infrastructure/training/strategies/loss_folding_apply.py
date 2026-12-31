@@ -13,6 +13,7 @@ import torch
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.loss_folding import (
     _INLINE_MANAGED,
+    declared_inline_losses,
     fold_weights,
     scheduled_overrides,
 )
@@ -151,6 +152,9 @@ def unpaired_source_terms(
     """
     env_losses = getattr(getattr(owner, "env", None), "losses", None) or {}
     roles = declared_loss_roles(owner.config)
+    # A term the strategy computes inline (CUT's PatchNCE) has its own operands, not a target.
+    inline = declared_inline_losses(type(owner)) or frozenset()
+    env_losses = {n: m for n, m in env_losses.items() if canonical_loss_name(n) not in inline}
     targets = sorted(n for n in env_losses if roles.get(canonical_loss_name(n)) == TARGET_ROLE)
     if targets:
         raise ValueError(

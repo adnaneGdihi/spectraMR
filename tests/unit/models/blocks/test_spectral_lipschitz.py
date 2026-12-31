@@ -2,13 +2,8 @@ r"""Unit tests for the spectral-norm Lipschitz certificate utilities (LCAH core)
 
 Targets ``spectramr.models.blocks.spectral_lipschitz``.
 
-LCAH attaches a *finite, computable extrapolation certificate* to acquisition-
-parameter conditioning: with the hypernetwork and target both spectral-normalised,
-the worst-case prediction drift at an unseen acquisition :math:`\boldsymbol\varphi`
-is bounded by :math:`L_w L_h\lVert\boldsymbol\varphi-\boldsymbol\varphi^\ast\rVert`,
-where :math:`\boldsymbol\varphi^\ast` is the nearest training acquisition and the
-Lipschitz constants are products of per-layer spectral norms. The certificate is
-zero at a training point (consistency) and grows linearly with distance.
+The composed bound is a product of per-layer operator norms; the extrapolation radius
+is zero at a training point (consistency) and grows linearly with distance.
 """
 
 from __future__ import annotations
@@ -28,6 +23,24 @@ def test_layer_spectral_norm_matches_matrix_2norm() -> None:
     sigma = layer_spectral_norm(layer)
     expected = torch.linalg.matrix_norm(layer.weight.detach(), ord=2).item()
     assert sigma == pytest.approx(expected, rel=1e-4)
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+def test_conv_norm_bounds_the_operator_not_the_reshaped_kernel(groups: int) -> None:
+    from spectramr.models.blocks.spectral_lipschitz import layer_spectral_norm
+
+    torch.manual_seed(0)
+    layer = nn.Conv2d(2, 4, 3, padding=1, groups=groups, bias=False)
+    with torch.no_grad():
+        layer.weight.copy_(1.0 + 0.1 * layer.weight)
+        x = torch.randn(1, 2, 24, 24)
+        for _ in range(60):  # power iteration on the operator itself
+            x = nn.functional.conv_transpose2d(layer(x), layer.weight, padding=1, groups=groups)
+            x = x / x.norm()
+        observed = float(layer(x).norm())
+    sigma = layer_spectral_norm(layer)
+    assert float(torch.linalg.matrix_norm(layer.weight.detach().flatten(1), ord=2)) < observed
+    assert observed <= sigma <= 1.3 * observed
 
 
 def test_spectral_norm_product_bounds_empirical_lipschitz() -> None:

@@ -28,12 +28,10 @@ unreduced ``(B, C, H, W)`` map is supported. A base that aggregates
 internally (e.g. SSIM with reduction='mean') is rejected with a
 ``ValueError``: there is no per-voxel map to weight.
 
-The lesion mask is supplied via the loss ``context`` dict under the key
-``lesion_mask`` — same convention as
-:class:`~spectramr.models.losses.bloch_consistency_loss.BlochConsistencyLoss`.
-The strategy is responsible for populating it; the dataset attaches the
-mask to the TorchIO Subject under the same key (per
-``BrainExtractionService`` convention).
+The lesion mask arrives as the ``lesion_mask`` argument, or in the loss
+``context`` dict under the same key (not both). The reconstruction strategy
+lifts the batch key ``lesion_mask`` into the loss arguments for training and
+validation.
 
 References
 ----------
@@ -86,8 +84,7 @@ class LesionWeightedLoss(nn.Module):
             (:math:`\beta` in the formula). Default 4.0 (5× weighting).
         soft_mask: If True, treat the lesion mask as a soft probability in
             ``[0, 1]``. If False, threshold at 0.5 to obtain a binary mask.
-        require_mask: If True (default), raise when ``context["lesion_mask"]``
-            is missing. If False, fall back to uniform weighting (i.e. the
+        require_mask: If True (default), raise when the lesion mask is missing. If False, fall back to uniform weighting (i.e. the
             base loss is reproduced). Useful when training on a mixed cohort
             where only some samples carry annotations.
     """
@@ -105,6 +102,8 @@ class LesionWeightedLoss(nn.Module):
         self.boost = boost
         self.soft_mask = soft_mask
         self.require_mask = require_mask
+        #: Batch answers this term cannot do without: left out of a batch marked as lacking one.
+        self.needs_answers: tuple[str, ...] = ("lesion_mask",) if require_mask else ()
         self._base_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None
         self.base_module: nn.Module | None
         if isinstance(base, str):
@@ -126,6 +125,7 @@ class LesionWeightedLoss(nn.Module):
         prediction: torch.Tensor,
         target: torch.Tensor,
         context: dict[str, Any] | None = None,
+        lesion_mask: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
         per_voxel: torch.Tensor
@@ -142,10 +142,17 @@ class LesionWeightedLoss(nn.Module):
             )
 
         mask: torch.Tensor | None = None if context is None else context.get("lesion_mask")
+        if lesion_mask is not None:
+            if mask is not None:
+                raise ValueError(
+                    "LesionWeightedLoss got `lesion_mask` both as an argument and in "
+                    "`context`; pass one."
+                )
+            mask = lesion_mask
         if mask is None:
             if self.require_mask:
                 raise ValueError(
-                    "LesionWeightedLoss requires `context['lesion_mask']`. "
+                    "LesionWeightedLoss requires `lesion_mask`, and the batch carries none. "
                     "Set require_mask=False to fall back to uniform weighting."
                 )
             return per_voxel.mean()

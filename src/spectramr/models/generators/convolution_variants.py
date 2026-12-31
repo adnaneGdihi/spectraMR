@@ -163,13 +163,7 @@ class _SEBlock(nn.Module):
 
 # Registered as ``se_residual_unet``, NOT ``enhanced_unet`` (#977).
 #
-# ``enhanced_unet`` is taken. ``ModelFactory`` binds that string to the 657-line
-# configurable ``UNet`` via the import-compatibility alias
-# ``EnhancedUNetGenerator = UNet`` (``reconstruction/unet.py:1177``), and the
-# factory is the only build path -- ``create_generator`` raises for a name it
-# does not hold rather than consulting ``MODEL_REGISTRY``. So while this class
-# claimed ``enhanced_unet`` in ``MODEL_REGISTRY``, 11 arms declaring that name
-# built the configurable UNet and this class was reachable from nothing.
+# ``enhanced_unet`` names the configurable ``UNet`` (``models/stubs.py``).
 #
 # The name is not being taken back: those 11 arms include a `validated/` one,
 # and none of their descriptions asks for squeeze-excitation (six explicitly set

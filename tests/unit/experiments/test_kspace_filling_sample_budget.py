@@ -50,7 +50,7 @@ def _arms(tree: str) -> dict[Path, dict]:
 def _global_batch(cfg: dict) -> int:
     # Per-rank batch x ranks; the launcher refuses a run whose ranks contradict these.
     ranks = int(_get(cfg, "parallel.num_devices") or 1) * int(_get(cfg, "parallel.num_nodes") or 1)
-    return int(_get(cfg, "training.batch_size")) * ranks
+    return int(_get(cfg, "data.loader.batch_size")) * ranks
 
 
 def _sample_counts(cfg: dict) -> dict[str, int]:
@@ -104,7 +104,8 @@ def test_validation_batches_are_fixed(tree: str) -> None:
 
 def _arm(batch: int, iterations: int, interval: int, num_devices: int | None = None) -> dict:
     arm: dict = {
-        "training": {"batch_size": batch, "max_iterations": iterations},
+        "data": {"loader": {"batch_size": batch}},
+        "training": {"max_iterations": iterations},
         "validation": {"schedule": {"interval_steps": interval}},
     }
     if num_devices is not None:

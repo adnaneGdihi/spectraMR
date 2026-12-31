@@ -208,7 +208,3 @@ class LieDiffusion(nn.Module):
 
         R_0 = torch.bmm(R_T, noise_rot_inv)
         return R_0
-
-
-def create_lie_diffusion() -> LieDiffusion:
-    return LieDiffusion()

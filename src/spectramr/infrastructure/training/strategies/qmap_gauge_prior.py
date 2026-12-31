@@ -23,6 +23,7 @@ from typing import NamedTuple
 import torch
 
 from spectramr.config.schemas.training.calibrated_qmap import GainRatioPriorSchema
+from spectramr.models.losses.elementary import shared_loss
 
 _RATIO_SERIES = ("T2", "FLAIR")  # each relative to T1, series 0
 
@@ -87,7 +88,4 @@ def gain_ratio_penalty(
 
 def gain_ratio_penalty_from_gains(gains: torch.Tensor, prior: GainRatioPrior) -> torch.Tensor:
     """The penalty on ``(B, 3)`` gains fitted elsewhere (the repetition split's input fit)."""
-    g = gains.clamp_min(1e-12)
-    log_ratio = torch.log(g[:, 1:]) - torch.log(g[:, :1])
-    z = (log_ratio - prior.log_median.to(g)) / prior.std_log.to(g)
-    return prior.weight * z.pow(2).sum(1).mean()
+    return shared_loss("gain_ratio_prior")(gains, prior.log_median, prior.std_log, prior.weight)

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from spectramr.data.plane.loader_kwargs import NOT_APPLICABLE
+
 DL, Q = "dataloader", "queue"
 _SAME = object()
 
@@ -89,6 +91,8 @@ KNOBS: tuple[Knob, ...] = (
         DL,
         False,
         "persistent_workers",
+        expect=NOT_APPLICABLE,
+        stamped=False,
         extra=_ONE,
         invalid=("maybe",),
         stamp=_w("train", "persistent"),
@@ -107,6 +111,8 @@ KNOBS: tuple[Knob, ...] = (
         DL,
         "spawn",
         "multiprocessing_context",
+        expect=NOT_APPLICABLE,
+        stamped="spawn",
         extra=_ONE,
         invalid=("bogus", ""),
         stamp=_w("train", "multiprocessing_context"),
@@ -116,6 +122,8 @@ KNOBS: tuple[Knob, ...] = (
         DL,
         77.0,
         "timeout",
+        expect=NOT_APPLICABLE,
+        stamped=77.0,
         extra=_ONE,
         invalid=(-1.0,),
         stamp=_w("train", "worker_timeout_s"),
@@ -140,17 +148,33 @@ KNOBS: tuple[Knob, ...] = (
         stamp=("data", "val", "batch_size"),
     ),
     _val("prefetch_factor", "val_prefetch_factor", 5, stamp=("data", "val", "prefetch_factor")),
-    _val("persistent_workers", "val_persistent_workers", False, stamp=_w("val", "persistent")),
+    _val(
+        "persistent_workers",
+        "persistent_workers",
+        False,
+        expect=NOT_APPLICABLE,
+        stamp=_w("val", "persistent"),
+        stamped=False,
+    ),
     _val(
         "pin_memory", "val_pin_memory", False, build_kw=_CUDA, stamp=("data", "val", "pin_memory")
     ),
     _val(
         "multiprocessing_context",
-        "val_multiprocessing_context",
+        "multiprocessing_context",
         "spawn",
+        expect=NOT_APPLICABLE,
+        stamped="spawn",
         stamp=_w("val", "multiprocessing_context"),
     ),
-    _val("worker_timeout_s", "val_timeout", 77.0, stamp=_w("val", "worker_timeout_s")),
+    _val(
+        "worker_timeout_s",
+        "timeout",
+        77.0,
+        expect=NOT_APPLICABLE,
+        stamp=_w("val", "worker_timeout_s"),
+        stamped=77.0,
+    ),
     # --- patch queue route (the default) ---
     Knob(_L + "batch_size", Q, 3, "batch_size", invalid=(0,), stamp=_t("batch_size")),
     Knob(_L + "num_workers", Q, 1, "num_workers", invalid=(-1,), stamp=_w("train", "workers")),
@@ -180,6 +204,8 @@ KNOBS: tuple[Knob, ...] = (
         Q,
         True,
         "persistent_workers",
+        expect=NOT_APPLICABLE,
+        stamped=True,
         extra=_ONE,
         invalid=("maybe",),
         stamp=_w("train", "persistent"),
@@ -198,6 +224,8 @@ KNOBS: tuple[Knob, ...] = (
         Q,
         "spawn",
         "multiprocessing_context",
+        expect=NOT_APPLICABLE,
+        stamped="spawn",
         invalid=("bogus", ""),
         stamp=_w("train", "multiprocessing_context"),
     ),
@@ -206,6 +234,8 @@ KNOBS: tuple[Knob, ...] = (
         Q,
         77.0,
         "timeout",
+        expect=NOT_APPLICABLE,
+        stamped=77.0,
         invalid=(-1.0,),
         stamp=_w("train", "worker_timeout_s"),
     ),
@@ -296,6 +326,6 @@ KNOBS: tuple[Knob, ...] = (
         "shuffle_subjects",
         invalid=("maybe",),
         stamp=_t("epoch_sampler"),
-        stamped="SequentialSampler",
+        stamped="ResumableSequentialSampler",
     ),
 )

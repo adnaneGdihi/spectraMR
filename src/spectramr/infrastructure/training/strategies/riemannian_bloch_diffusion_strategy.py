@@ -11,15 +11,28 @@ heat-kernel approximation for the conditional score:
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import torch
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.metrics.registry import MetricsRegistry
+from spectramr.core.metrics.scalar_transfer import fuse_to_host
 from spectramr.infrastructure.physics.manifolds import BlochRelaxationManifold
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.infrastructure.training.strategies.riemannian_bloch_heldout import (
     HeldoutProtocol,
     forward_draw,
@@ -27,6 +40,7 @@ from spectramr.infrastructure.training.strategies.riemannian_bloch_heldout impor
 )
 from spectramr.infrastructure.training.strategies.rng_streams import validation_generator
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +48,7 @@ logger = logging.getLogger(__name__)
 _UNCACHED_POINT_LIMIT = 4096
 
 
-class RiemannianBlochDiffusionStrategy(BaseTrainingStrategy):
+class RiemannianBlochDiffusionStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Diffusion on the Bloch relaxation manifold.
 
     Debug-snapshot contract (CLAUDE.md non-negotiable 14): the model is fed
@@ -59,8 +73,11 @@ class RiemannianBlochDiffusionStrategy(BaseTrainingStrategy):
         lifecycle_stage=LifecycleStage.OBJECTIVE,
     )
 
-    #: The objective is the Fisher-metric tangent-score residual, which no registered loss
-    #: computes; no declared loss is inline and none is folded.
+    #: The objective is the Fisher-metric tangent-score residual
+    #: (``fisher_quadratic_foreground``); no other declared loss is read.
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "fisher_quadratic_foreground": "image_losses",
+    }
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
 
@@ -163,48 +180,64 @@ class RiemannianBlochDiffusionStrategy(BaseTrainingStrategy):
         decide from here whether a given corpus is mis-scaled or merely
         wide-ranging, so the measured fact is logged rather than guessed at.
 
-        The ``.median()``/``.item()`` calls here are GPU syncs, so this runs
-        once per distinct target shape (guarded by ``_logged_point_count``),
-        not per step -- it is startup reporting, not steady-state work.
+        The transfer is a GPU sync, so this runs once per distinct target shape
+        (guarded by ``_logged_point_count``), not per step.
         """
         names = ("M0", "T1", "T2")
-        for d, (lo, hi) in enumerate(self.manifold.cache_bounds):
+        bounds = list(self.manifold.cache_bounds)
+        stats: list[torch.Tensor] = []
+        for d, (lo, hi) in enumerate(bounds):
             axis = points[:, d]
-            outside = ((axis < lo) | (axis > hi)).float().mean().item()
+            outside = ((axis < lo) | (axis > hi)).float().mean()
+            stats += [axis.median(), axis.min(), axis.max(), outside]
+        host = fuse_to_host(stats)
+        for d, (lo, hi) in enumerate(bounds):
+            median, low, high, share = host[4 * d : 4 * d + 4]
             logger.info(
                 "[RIEMANNIAN-BLOCH]   %s: median=%.4g range=[%.4g, %.4g] "
                 "declared bounds=[%.4g, %.4g] outside=%.1f%%",
                 names[d],
-                axis.median().item(),
-                axis.min().item(),
-                axis.max().item(),
+                median,
+                low,
+                high,
                 lo,
                 hi,
-                100.0 * outside,
+                100.0 * share,
             )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        def residual(ctx: StepContext) -> torch.Tensor:
+            # Inner product is in the Fisher metric; we use a per-point linearisation.
+            G = self.manifold.metric_tensor(ctx.prepared.model_input)  # [B, 3, 3]
+            # Masked maps carry (0, 0, 0) background, which is off the manifold and which the
+            # held-out pass never grades; it must not train the field either.
+            return shared_loss("fisher_quadratic_foreground")(
+                ctx.graded.pred,
+                ctx.target,
+                metric=G,
+                foreground=(ctx.prepared.batch_context["theta0"] > 0).all(dim=-1),
+            )
+
+        return (
+            Term("rdsm_quadratic_residual", residual, "fisher_quadratic_foreground"),
+            Term("rdsm_mean_t", lambda ctx: ctx.prepared.batch_context["t"].mean(), None),
+        )
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
         # Refresh the metric cache at the configured interval. The first
         # call always rebuilds so the cache is consistent with any
         # pulse-sequence parameters that may have changed since the
         # constructor.
         if self.metric_refresh_interval > 0 and (
             self._last_refresh_epoch < 0
-            or epoch - self._last_refresh_epoch >= self.metric_refresh_interval
+            or step.epoch - self._last_refresh_epoch >= self.metric_refresh_interval
         ):
             self.manifold.refresh_metric_cache()
-            self._last_refresh_epoch = epoch
+            self._last_refresh_epoch = step.epoch
         # The target carries the clean manifold points. ``input`` is unused:
         # this is unconditional score matching on p(M0, T1, T2), so the arm
         # legitimately declares ``quantitative.input_source: maps``.
-        del input_batch
-        theta0 = self._to_manifold_points(target_batch)
+        theta0 = self._to_manifold_points(step.target_batch)
         b = theta0.shape[0]
         device = theta0.device
         t = torch.rand(b, device=device) * (self.t_max - self.t_min) + self.t_min
@@ -212,17 +245,14 @@ class RiemannianBlochDiffusionStrategy(BaseTrainingStrategy):
         # Heat-kernel approximation: ∇_θ_t log p_{t|0} ≈ -log_map(θ_t, θ_0) / t.
         target_tangent = -self.manifold.log_map(theta_t, theta0) / t.unsqueeze(-1)
         self._declare_model_input({"theta_t": theta_t, "t": t}, extra={"model_input_key": "theta_t"})
-        predicted_tangent = self.generator_model(theta_t, t, None)
-        # Inner product is in the Fisher metric; we use a per-point linearisation.
-        G = self.manifold.metric_tensor(theta_t)  # [B, 3, 3]
-        diff = (predicted_tangent - target_tangent).unsqueeze(-1)  # [B, 3, 1]
-        quad = (diff.transpose(-1, -2) @ G @ diff).squeeze(-1).squeeze(-1)
-        loss = quad.mean()
-        return {
-            "g_total_loss": loss,
-            "rdsm_quadratic_residual": loss.detach(),
-            "rdsm_mean_t": t.mean().detach(),
-        }
+        return PreparedInputs(
+            theta_t, batch_context={"t": t, "theta0": theta0, "target": target_tangent}
+        )
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        return Prediction(
+            self.generator_model(prepared.model_input, prepared.batch_context["t"], None)
+        )
 
     @torch.no_grad()
     def validation_step(

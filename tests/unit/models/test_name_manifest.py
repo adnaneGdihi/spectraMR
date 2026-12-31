@@ -7,6 +7,7 @@ comparison each shape of staleness and watch it turn red.
 
 from __future__ import annotations
 
+import functools
 import json
 
 import pytest
@@ -15,6 +16,14 @@ from spectramr.models import name_manifest
 from spectramr.models.name_manifest import manifest_names, manifest_problems
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _without_plugins():
+    """An installed plugin package must not decide whether the in-tree list is checked."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("spectramr.plugins._installed_entry_point_groups", functools.cache(frozenset))
+        yield
 
 
 @pytest.fixture(scope="module")

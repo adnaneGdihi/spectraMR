@@ -147,17 +147,6 @@ def test_small_shear_displacement_gives_small_mu() -> None:
     assert BeltramiDiagnosticLoss(reduction="penalty")(field, displacement=field).item() == 0.0
 
 
-def test_matches_the_physics_beltrami_on_the_interior() -> None:
-    from spectramr.infrastructure.physics.beltrami_faithfulness import (
-        beltrami_from_displacement,
-    )
-
-    torch.manual_seed(0)
-    field = 0.3 * torch.randn(2, 2, 12, 12, dtype=torch.float64)
-    ours = BeltramiDiagnosticLoss(reduction="mean", eps=0.0)._beltrami_2d(field)
-    reference = beltrami_from_displacement(field).abs()
-    # The two differ only in how the border derivative is padded.
-    torch.testing.assert_close(ours[:, 1:-1, 1:-1], reference[:, 1:-1, 1:-1])
 
 
 @pytest.mark.parametrize(
@@ -178,3 +167,19 @@ def test_equal_prediction_and_target_have_a_finite_gradient() -> None:
     BeltramiDiagnosticLoss(reduction="mean")(pred, pred.detach().clone()).backward()
     assert pred.grad is not None
     assert torch.isfinite(pred.grad).all()
+
+
+@pytest.mark.parametrize("axes", [(0, 1), (1,)], ids=["to_a_point", "to_a_line"])
+def test_penalty_is_positive_for_a_collapsed_map(axes: tuple[int, ...]) -> None:
+    """``|mu| <= 1`` on a collapse, so the determinant term has to score it."""
+    y, x = torch.meshgrid(torch.arange(16.0), torch.arange(16.0), indexing="ij")
+    field = torch.zeros(1, 2, 16, 16)
+    for axis in axes:
+        field[0, axis] = -(x, y)[axis]
+    field.requires_grad_(True)
+
+    loss = BeltramiDiagnosticLoss(reduction="penalty")(field, displacement=field)
+    loss.backward()
+
+    assert loss.item() > 0.5
+    assert torch.isfinite(field.grad).all() and field.grad.abs().sum() > 0

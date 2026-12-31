@@ -5,6 +5,11 @@ import inspect
 import torch
 
 from spectramr.core.module_utils import unwrap_model
+from spectramr.infrastructure.training.schedulers.pixel_reverse_chain import sample_pixel_chain
+from spectramr.infrastructure.training.strategies.diffusion.losses_own_objective import (
+    input_condition,
+    owns_objective,
+)
 from spectramr.infrastructure.training.strategies.diffusion.validation_keys import (
     _POSTERIOR_RECON_SAMPLERS,
     _SAMPLER_STEP_PARAM_NAMES,
@@ -16,11 +21,8 @@ def latent_arm(self, ctx):
     gen = ctx.gen
     gen_kwargs = ctx.gen_kwargs
     hr_fakes = ctx.hr_fakes
-    model_input = ctx.model_input
-    noisy_input = ctx.noisy_input
     steps = ctx.steps
     target_batch = ctx.target_batch
-    timestep = ctx.timestep
     gen = unwrap_model(self.generator_model)
     if hasattr(gen, "sample"):
         # Use target shape so output matches [B, C, H, W] of target.
@@ -62,12 +64,19 @@ def latent_arm(self, ctx):
             **sample_kwargs,
         )
     else:
-        # Fallback: single-step forward (may produce latent-space output)
-        noisy_input = self.q_sample(model_input, timestep, torch.randn_like(model_input))
-        hr_fakes = _forward_chunked(noisy_input, timestep, True, gen_kwargs)
+        # The network predicts noise, so one forward is not an image: run the training
+        # scheduler's reverse chain in the latent space, then decode.
+        z0 = sample_pixel_chain(
+            self.scheduler,
+            horizon=int(self.num_timesteps),
+            steps=self._resolve_validation_sampling_steps(),
+            shape=gen.encode_to_latent(target_batch).shape,
+            predict=lambda z, t: _forward_chunked(z, t, True, gen_kwargs),
+            x0_prediction=False,
+        )
+        hr_fakes = gen.decode_from_latent(z0)
     ctx.gen = gen
     ctx.hr_fakes = hr_fakes
-    ctx.noisy_input = noisy_input
 
 
 def pixel_arm(self, ctx):
@@ -109,22 +118,31 @@ def generic_arm(self, ctx):
                 "validation built neither: the input is not k-space (declare "
                 "model.input_type: kspace) or undersampling is not declared."
             )
+        if hasattr(gen, "network_predicts_x0"):
+            gen.network_predicts_x0 = self._pixel_epsilon is not True
         hr_fakes = gen.sample(
             measurement=gen_kwargs["kspace_measured"],
             mask=gen_kwargs["mask"],
         )
     elif hasattr(gen, "multistep_inference"):
         # Consistency model: the declared step count, else the paper's 2.
+        # It starts from noise; the input enters only as the declared condition.
         hr_fakes = gen.multistep_inference(
-            model_input,
+            torch.randn_like(ctx.target_batch),
             steps=self._consistency_validation_steps(),
-            measurement=gen_kwargs.get("kspace_measured"),
-            mask=gen_kwargs.get("mask"),
+            condition=input_condition(self, gen, model_input),
         )
     elif hasattr(gen, "generate"):
         # Score-based diffusion: ``generate`` runs the full
         # reverse SDE (p_sample_loop) and returns a clean image.
-        hr_fakes = gen.generate(model_input)
+        if owns_objective(gen):
+            hr_fakes = gen.generate(
+                model_input,
+                steps=self._resolve_validation_sampling_steps(),
+                condition=input_condition(self, gen, model_input),
+            )
+        else:
+            hr_fakes = gen.generate(model_input)
     else:
         # Legacy single-step forward path (kept for backward
         # compatibility with non-diffusion generators that route

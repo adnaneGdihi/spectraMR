@@ -21,7 +21,7 @@ from .ood_gate import OODGatePredictConfig
 class ConformalCertificateConfig(BaseModel):
     """R1 — Conformal Diagnostic Feature Coverage (CDFC)."""
 
-    model_config = {"extra": "ignore", "frozen": True}
+    model_config = {"extra": "forbid", "frozen": True}
 
     enabled: bool = Field(default=False)
     alpha: float = Field(
@@ -105,7 +105,7 @@ class ConformalCertificateConfig(BaseModel):
 class CHDCertificateConfig(BaseModel):
     """R2 — Calibrated Hallucination Detection (CHD)."""
 
-    model_config = {"extra": "ignore", "frozen": True}
+    model_config = {"extra": "forbid", "frozen": True}
 
     enabled: bool = Field(default=False)
     beta: float = Field(default=0.05, gt=0.0, lt=1.0)
@@ -127,7 +127,7 @@ class CHDCertificateConfig(BaseModel):
 class PathologyRecallCertificateConfig(BaseModel):
     """R4 — Pathology Recall Certificate (PRC)."""
 
-    model_config = {"extra": "ignore", "frozen": True}
+    model_config = {"extra": "forbid", "frozen": True}
 
     enabled: bool = Field(default=False)
     classes: list[str] = Field(
@@ -141,7 +141,7 @@ class PathologyRecallCertificateConfig(BaseModel):
 class DiceRiskCertificateConfig(BaseModel):
     """B-1.7 — SynthSeg-Dice RCPS risk-control certificate (MRIxFields2026)."""
 
-    model_config = {"extra": "ignore", "frozen": True}
+    model_config = {"extra": "forbid", "frozen": True}
 
     enabled: bool = Field(default=False)
     alpha: float = Field(
@@ -192,7 +192,7 @@ class DiceRiskCertificateConfig(BaseModel):
 class ValidationBadgeConfig(BaseModel):
     """V.3 — Validation badge bundling all upstream certificate artefacts."""
 
-    model_config = {"extra": "ignore", "frozen": True}
+    model_config = {"extra": "forbid", "frozen": True}
 
     enabled: bool = Field(default=False)
     gates: list[str] = Field(
@@ -216,7 +216,7 @@ class ValidationBadgeConfig(BaseModel):
 class CertificationConfigSchema(BaseModel):
     """Top-level certification block (top-level under TrainingSettings)."""
 
-    model_config = {"extra": "ignore", "frozen": True}
+    model_config = {"extra": "forbid", "frozen": True}
 
     conformal: ConformalCertificateConfig = Field(
         default_factory=ConformalCertificateConfig,

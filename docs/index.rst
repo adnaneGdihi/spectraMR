@@ -48,6 +48,17 @@ what it produced.
    distributed_training
    training_throughput
    classical_recon
+   analyse
+   scanner_twin
+   stress_test
+   serve
+   session_file
+   scanner_fit
+   scanner_files
+   solver_layer
+   solver_seats
+   model_bundle
+   segmentation
 
 .. toctree::
    :maxdepth: 2
@@ -76,7 +87,7 @@ what it produced.
    modules/bloch
 
 Indices
-=======
+========
 
 * :ref:`genindex`
 * :ref:`modindex`

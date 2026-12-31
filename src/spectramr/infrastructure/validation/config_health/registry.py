@@ -57,7 +57,7 @@ class RegistryHealthChecks:
                 message=(
                     f"model registry unavailable — cannot validate "
                     f"model_type='{model_type}'. This is an import regression in "
-                    "ModelFactory, not a property of the config; see the "
+                    "the model packages, not a property of the config; see the "
                     "'Model registry unavailable' warning logged above."
                 ),
                 severity="error",
@@ -79,10 +79,8 @@ class RegistryHealthChecks:
         (TODO/deleted_model_types_reimplementation_plan.md Phase 0): an
         advertised name that maps to an abstract base class, ``None``, or a
         class without a ``forward`` would pass Tier-0 yet ``KeyError`` / raise
-        ``TypeError`` at ``model_factory.build()``. We inspect the decorator
-        registry (``MODEL_REGISTRY``) because it carries the class objects;
-        names that exist only in the wider ModelFactory set are skipped here
-        (they are covered by ``check_model_registry``).
+        ``TypeError`` when it is built. A name absent from ``MODEL_REGISTRY`` is
+        left to ``check_model_registry``.
         """
         import inspect
 
@@ -113,12 +111,11 @@ class RegistryHealthChecks:
 
         entry = MODEL_REGISTRY.get(model_type)
         if entry is None:
-            # Not in the decorator registry; membership is enforced by
-            # check_model_registry against the wider factory set.
+            # check_model_registry reports an unknown name.
             return HealthCheckResult(
                 passed=True,
                 check_name="registered_model_resolves",
-                message=f"model_type='{model_type}' not in decorator registry (deferred to model_registry check)",
+                message=f"model_type='{model_type}' not in the model registry (deferred to model_registry check)",
                 severity="info",
             )
 

@@ -67,7 +67,10 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 try:
     from tests.utils.registry_iterators import all_losses as _all_losses  # noqa: PLC0415
-    _LOSS_NAMES: list[str] = _all_losses()
+    from spectramr.models.losses.registry import LossRegistry
+
+    # A composition is what a config can declare, and strategy_only names cannot be.
+    _LOSS_NAMES: list[str] = [n for n in _all_losses() if not LossRegistry.is_strategy_only(n)]
 except Exception as _exc:
     logger.warning("Could not enumerate registered losses: %s", _exc)
     _LOSS_NAMES = []
@@ -133,7 +136,7 @@ def test_loss_composition_finite_gradient(spec: Any) -> None:
 
     try:
         import torch  # noqa: PLC0415
-        from spectramr.models.losses.registry import LossRegistry  # noqa: PLC0415
+        from spectramr.models.losses.registry import LossRegistry
     except ImportError as exc:
         pytest.skip(f"torch or LossRegistry unavailable: {exc}")
 
@@ -187,6 +190,10 @@ def test_loss_composition_finite_gradient(spec: Any) -> None:
             f"Loss composition {loss_names!r} with weights {weights!r} "
             f"produced a non-finite total loss={total_loss.item()!r}."
         )
+
+    # Only constant losses are left (the adversarial ones, given images): nothing to differentiate.
+    if not total_loss.requires_grad:
+        return
 
     # Backward pass.
     try:

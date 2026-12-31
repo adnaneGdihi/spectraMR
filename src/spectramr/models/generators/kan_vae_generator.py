@@ -513,29 +513,3 @@ class KANVAEGenerator(nn.Module, IGenerator):
     def get_latent_dim(self) -> int:
         """Get latent dimension."""
         return self.latent_dim
-
-
-def create_kan_vae_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    latent_dim: int = 128,
-    kl_weight: float = 0.001,
-) -> KANVAEGenerator:
-    """Factory function for creating KAN VAE generator.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output channels
-        latent_dim: Dimension of latent space
-        kl_weight: Weight for KL divergence loss
-
-    Returns:
-        KANVAEGenerator instance
-
-    """
-    return KANVAEGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        latent_dim=latent_dim,
-        kl_weight=kl_weight,
-    )

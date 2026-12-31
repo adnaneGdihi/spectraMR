@@ -20,21 +20,26 @@ import logging
 from typing import Any, ClassVar
 
 import torch
-from torch.nn.functional import mse_loss
 
 from spectramr.config.schemas.enums import HeldOutLevelKind, LifecycleStage
 from spectramr.core.metrics.k_space_trajectory_rmse import KSpaceTrajectoryRMSE
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.models.capabilities import StrategyCapabilities
+
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term, graded_loss
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["TrajectoryReconstructionStrategy"]
 
 
-class TrajectoryReconstructionStrategy(BaseTrainingStrategy):
+class TrajectoryReconstructionStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Supervise a spiral ``Δk̂`` against the measured trajectory deviation."""
 
     validation_skips_input_preparation = (
@@ -102,18 +107,6 @@ class TrajectoryReconstructionStrategy(BaseTrainingStrategy):
             self._self_supervised_sharpness,
         )
 
-    def _deviation(self, batch: Any) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """(Δk̂, Δk_true) from the batch's nominal + measured trajectories, or None."""
-        k_nom = read_batch_field(batch, "trajectory_nominal")
-        k_meas = read_batch_field(batch, "trajectory_measured")
-        if k_nom is None or k_meas is None:
-            return None
-        k_nom = self._norm_traj(k_nom)
-        k_meas = self._norm_traj(k_meas)
-        dk_true = k_meas - k_nom
-        dk_hat = self.generator_model(k_nom)
-        return dk_hat, dk_true
-
     def _norm_traj(self, t: torch.Tensor) -> torch.Tensor:
         """Coerce a collated trajectory to ``[B, N, 2]`` (drop leading singleton dims)."""
         t = t.float()
@@ -123,25 +116,28 @@ class TrajectoryReconstructionStrategy(BaseTrainingStrategy):
             t = t.flatten(0, t.dim() - 3)
         return t
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(kwargs.get("batch"), kwargs)
-        dev = self._deviation(batch)
-        if dev is None:
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """Nominal trajectory in; the graded target is the measured deviation from it."""
+        batch = self._resolve_legacy_batch(step.batch, step.extras)
+        k_nom = read_batch_field(batch, "trajectory_nominal")
+        k_meas = read_batch_field(batch, "trajectory_measured")
+        if k_nom is None or k_meas is None:
             raise ValueError(
                 "trajectory_recon requires trajectory_nominal + trajectory_measured "
                 "in the batch (ismrmrd_kspace.emit_paired_trajectory=true)."
             )
-        dk_hat, dk_true = dev
-        loss = mse_loss(dk_hat, dk_true)
-        self._last_visual_pred = dk_hat.detach()
-        self._last_visual_target = dk_true.detach()
-        return {"g_total_loss": self._live_loss_weight("l2") * loss, "traj_mse": loss.detach()}
+        k_nom = self._norm_traj(k_nom)
+        return PreparedInputs(k_nom, batch_context={"target": self._norm_traj(k_meas) - k_nom})
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        dk_hat, dk_true = prediction.output, prepared.batch_context["target"]
+        self._last_visual_pred, self._last_visual_target = dk_hat.detach(), dk_true.detach()
+        return LossInputs(pred=dk_hat, target=dk_true)
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (Term("traj_mse", graded_loss("l2"), "l2"),)
 
     def validation_step(
         self,
@@ -175,7 +171,8 @@ class TrajectoryReconstructionStrategy(BaseTrainingStrategy):
         rmse = self._traj_metric(estimate, reference)
         if rmse != rmse:
             raise ValueError("TrajectoryRecon: estimate and reference trajectories are not comparable.")
-        endpoint = float((estimate[..., -1, :] - reference[..., -1, :]).norm(dim=-1).mean())
+        distance = shared_metric("trajectory_endpoint_distance", estimate.device)
+        endpoint = float(distance(estimate, reference))
         return {
             "val_traj_rmse": float(rmse),
             "val_traj_endpoint_err": endpoint,

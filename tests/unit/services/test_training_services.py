@@ -1,18 +1,6 @@
 """Unit tests for training orchestration services."""
 
 
-class TestModelManagementService:
-    """Test model management service."""
-
-    def test_service_exists(self):
-        """Test model management service exists."""
-        from spectramr.infrastructure.services.model_management_service import (
-            ModelManagementService,
-        )
-
-        assert hasattr(ModelManagementService, "__init__")
-
-
 class TestPipelineExecutionService:
     """Test pipeline execution service."""
 
@@ -23,16 +11,6 @@ class TestPipelineExecutionService:
         )
 
         assert hasattr(PipelineExecutionService, "__init__")
-
-
-class TestProfilingServices:
-    """Test profiling services."""
-
-    def test_profiling_service_exists(self):
-        """Test profiling service exists."""
-        from spectramr.infrastructure.services.profiling_service import ProfilingService
-
-        assert hasattr(ProfilingService, "__init__")
 
 
 # TestValidationService removed with the module (#710). Its single assertion was

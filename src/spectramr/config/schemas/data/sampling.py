@@ -93,6 +93,14 @@ class DataSamplingConfigSchema(BaseModel):
             "already-2D data."
         ),
     )
+    val_whole_volume: bool = Field(
+        default=False,
+        description=(
+            "With enable_slice_2d, training samples stay depth windows and validation and "
+            "test items are whole volumes of any depth. Raises without enable_slice_2d or "
+            "outside the nifti, nifti_paired and dicom dataset types."
+        ),
+    )
 
     group_balanced: bool = Field(
         default=False,

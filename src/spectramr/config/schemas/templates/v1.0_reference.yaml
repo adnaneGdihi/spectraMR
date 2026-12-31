@@ -95,6 +95,7 @@ data:
     persistent_workers: true
     prefetch_factor: 'auto'      # options: 'auto' (an explicit int >= 1 is also accepted; batches per worker on the plain route, subjects per worker on the queue route)
     pin_memory: true
+#     worker_affinity: 'none'                  # options: 'none', 'gpu_local'
 #     multiprocessing_context: 'forkserver'    # options: 'fork', 'forkserver', 'spawn'
 #     reserved_cores: 2                        # cores per rank withheld from the worker clamp for the main process and its threads; never raises num_workers
 
@@ -285,7 +286,7 @@ data:
     enable_log_scaling: false
     log_scaling_center_fraction: 0.25
     # image-domain normalisation
-    normalization_type: 'none'                   # options: 'none', 'standard', 'minmax', 'percentile', 'robust_percentile'
+    normalization_type: 'none'                   # options: 'none', 'as_stored', 'standard', 'minmax', 'percentile', 'robust_percentile'
     normalization_kwargs: {}
     enable_image_normalization: false
     enable_image_rescale: false
@@ -295,6 +296,18 @@ data:
     # downstream
     data_range: null                # explicit range for PSNR/SSIM; null = dynamic
     transforms: []
+    # Steps on whole volumes, in order (docs/transform_registry.rst):
+#     transforms:
+#     - {name: canonical_orientation}                               # RAS+, first of all: DICOM and NIfTI then agree
+#     - {name: gibbs_unringing, kwargs: {images: [input], axes: [0, 1]}}
+#     - {name: n4_bias_correction, kwargs: {images: [input]}}       # naming target changes the ground truth
+#     - {name: deface, kwargs: {apply_to: [input, target]}}
+#     - {name: slice_timing_correction, kwargs: {times: sidecar, target: follow}}   # fMRI
+#     - {name: susceptibility_unwarp}                               # input and target of opposite phase encoding
+#     - {name: series_motion_correction, kwargs: {target: follow}}  # fMRI
+#     - {name: diffusion_motion_correction, kwargs: {target: follow}}   # needs acquisition_metadata b_value, bvec
+#     - {name: spatial_smoothing, kwargs: {fwhm_mm: 5.0}}
+#     - {name: normalise_to_template, kwargs: {template: /path/to/template.nii.gz}}
 
   # I/O shape control
   # NOT part of `domain:` on purpose -- nothing in src/spectramr reads
@@ -354,6 +367,7 @@ data:
     strategy: 'none'               # options: 'none', 'ram', 'disk'
     staging_behavior: 'full'       # options: 'full', 'progressive'
     cleanup_trigger: 'session_end' # options: 'session_end', 'epoch_end', 'never'
+#     item_policy: 'belady'                    # options: 'belady', 'lru'
 
   # Collation policy (Phase-4 universal collator).
   collation:
@@ -403,6 +417,7 @@ data:
   # tests/unit/config/test_reference_template_options.py, which fails if any
   # list here stops matching its Enum/Literal.
   #   input_source: null                           # options: null, 'contrasts', 'maps'
+  #   input_holds: 'magnitude'                     # options: 'magnitude', 'signed', 'complex'
 
   # Temporal / cine (Phase 4c).
   temporal:
@@ -494,7 +509,8 @@ data:
 #             - dtype: 'float32'                 # options: 'float32', 'float16', 'int16', 'uint16'
 #         temporal:
 #           frame_axis_out: 3                    # options: 0, 1, 2, 3
-#         format: 'nifti'                        # options: 'nifti', 'h5', 'npy'
+#         format: 'nifti'                        # options: 'nifti', 'h5', 'npy', 'dicom'
+#         dicom_identity: 'none'                 # options: 'none', 'source'
 #       sampler:
 #         aggregator: null                       # options: null, 'average', 'hann', 'crop'
 #         type: 'uniform'                        # options: 'uniform', 'full', 'grid', 'label', 'weighted', 'temporal_uniform', 'temporal_grid'
@@ -507,7 +523,8 @@ data:
 #             - dtype: 'float32'                 # options: 'float32', 'float16', 'int16', 'uint16'
 #         temporal:
 #           frame_axis_out: 3                    # options: 0, 1, 2, 3
-#         format: 'nifti'                        # options: 'nifti', 'h5', 'npy'
+#         format: 'nifti'                        # options: 'nifti', 'h5', 'npy', 'dicom'
+#         dicom_identity: 'none'                 # options: 'none', 'source'
 #       sampler:
 #         aggregator: null                       # options: null, 'average', 'hann', 'crop'
 #         type: 'uniform'                        # options: 'uniform', 'full', 'grid', 'label', 'weighted', 'temporal_uniform', 'temporal_grid'
@@ -520,7 +537,8 @@ data:
 #             - dtype: 'float32'                 # options: 'float32', 'float16', 'int16', 'uint16'
 #         temporal:
 #           frame_axis_out: 3                    # options: 0, 1, 2, 3
-#         format: 'nifti'                        # options: 'nifti', 'h5', 'npy'
+#         format: 'nifti'                        # options: 'nifti', 'h5', 'npy', 'dicom'
+#         dicom_identity: 'none'                 # options: 'none', 'source'
 #       sampler:
 #         aggregator: null                       # options: null, 'average', 'hann', 'crop'
 #         type: 'uniform'                        # options: 'uniform', 'full', 'grid', 'label', 'weighted', 'temporal_uniform', 'temporal_grid'
@@ -533,7 +551,8 @@ data:
 #             - dtype: 'float32'                 # options: 'float32', 'float16', 'int16', 'uint16'
 #         temporal:
 #           frame_axis_out: 3                    # options: 0, 1, 2, 3
-#         format: 'nifti'                        # options: 'nifti', 'h5', 'npy'
+#         format: 'nifti'                        # options: 'nifti', 'h5', 'npy', 'dicom'
+#         dicom_identity: 'none'                 # options: 'none', 'source'
 #       sampler:
 #         aggregator: null                       # options: null, 'average', 'hann', 'crop'
 #         type: 'uniform'                        # options: 'uniform', 'full', 'grid', 'label', 'weighted', 'temporal_uniform', 'temporal_grid'
@@ -554,19 +573,636 @@ data:
 #     aif_source: 'population'                   # options: 'population', 'measured'
 #     kinetic_model: 'extended_tofts'            # options: 'extended_tofts'
 #   phase_contrast:
-#     encoding_scheme: 'four_point_reference'    # options: 'four_point_reference'
+#     encoding_scheme: 'four_point_reference'    # options: 'four_point_reference', 'two_point'
 #     through_plane_axis: 'z'                    # options: 'x', 'y', 'z'
 #   spectroscopy:
 #     signal_model: 'mrs_lorentzian'             # options: 'mrs_lorentzian'
 #   target_contrast:
 #     normalization: 'percentile'                # options: 'percentile', 'zscore', 'minmax', 'none'
 #   target_mode: 'complex_mean'                  # options: 'complex_mean', 'phase_aligned_mean', 'rep_pair', 'r2r', 'nullspace_r2r', 'same_repetition'
+#   scan_import:                                # scanner files, in infer (docs/scanner_files.rst)
+#     # volumes also takes a list of names or shell patterns
+#     volumes: 'single'                         # options: 'single', 'all'
+#     contrast: 'T1'                            # optional, raw files: one of data.pairing.contrasts
+#     readout_axis: null                        # options: null, 'first', 'last'
+#     readout_oversampling: null                # options: null, 'remove', 'keep'
+#     line_order: 'declared'                    # options: 'declared', 'acquisition'
+#   mixed:                                      # dataset_type: scanner_twin, item: scan: real scans beside the simulated ones
+#     real_share: 0.5                           # share of an epoch's training batches, in (0, 1)
+#     validate_real: false                      # second pass on held-out real records, metrics val_real_*
+#     allow_different_line_axes: false          # true: mix scans that alias in different directions
+#     real: {dataset_type: 'm4raw'}             # a complete data block; options: 'm4raw'
+#     real_sessions:                            # instead of real, with item: session (measured people)
+#       manifest: 'data/manifests/v1/m4raw_multicoil_train_slicechunked.json'
+#       contrasts:                              # in the order of scanner_twin.protocol_of; header values win
+#         - {contrast: T1, protocol: t1w, flip_deg: 90}
+#         - {contrast: T2, protocol: t2w, flip_deg: 90, ti_ms: 0}   # flip_deg: excitation, never the header's; tr_ms te_ms ti_ms flip_deg field_t echo_train slice_mm
+#           family: 'spin_echo'                 # options: 'spin_echo', 'inversion_recovery'
+#       coil_maps_root: 'databases/m4raw/coil_maps_input_rep_acs24'
+#       coil_maps_contrast: 'T1'                # the session takes this contrast's maps
+#       # 'all_reps_mean' is refused here: those maps hold the target
+#       coil_maps_recipe: 'input_repetition'    # options: 'all_reps_mean', 'input_repetition'
+#       coil_maps_acs_size: 24
+#       coil_maps_missing: 'raise'              # options: 'raise', 'estimate'
+#       acceleration: 2.0
+#       center_fraction: 0.094
+#       line_pattern: 'equispaced'              # options: 'equispaced', 'random' (lines are columns)
+#       registration: 'translation'             # options: 'none', 'translation' (repetitions only)
+#       num_workers: 0
+#       test_sessions: []                       # session files the held-out pass reads (docs/scanner_twin.rst)
+#       validation_manifest: data/manifests/v1/m4raw_multicoil_val_slicechunked.json   # with validate_real alone
+#     session_files:                            # instead of real_sessions: HDF5 files (docs/session_file.rst)
+#       folder: 'databases/incoming'            # for example that of serve --save-sessions
+#       contrasts:                              # optional: names in the files, and values they do not state
+#         - {contrast: T2, protocol: t2w, flip_deg: 90, echo_train: 8}
+#           family: 'spin_echo'                 # options: 'spin_echo', 'inversion_recovery'
+#       num_workers: 0
+#   scanner_twin:                               # dataset_type: scanner_twin (SIMULATED patients)
+#     item: 'scan'                              # options: 'scan', 'session', 'course', 'stack', 'volume', 'phase_contrast', 'series', 'saturation', 'cine', 'tracer', 'quantity'
+#     target_protocol: 't1w_5min'               # item: session only: this scan is the target, the others the input
+#     target_scan: {field_t: 3.0, protocol_for: {t1w_64mt: 't1w_3t'}, intensity_quantile: 0.99}   # item: scan only: the target is a scan at another field
+#     item_mix: {session: 0.5}                  # item: stack: share of an epoch's batches of another kind
+#     contrast_sets: {required: ['t1w'], count: [2, 4]}   # item: session: which protocols a patient gets; unset: all
+#     tracer:                                   # item: tracer only: images while blood carries something through a brain
+#       agent:                                  # a bolus reads images, dose, start_s, leakage, residue
+#         kind: 'bolus'                         # options: 'bolus', 'labelled_blood'
+#         images: 40
+#         dose: 0.1
+#         start_s: 10.0
+#         leakage: false                        # true also reads permeability: {tumour_rim: [0.25, 0.3, 0.05]}
+#         residue: 'exponential'                # options: 'exponential', 'box', 'triangle'
+#         labelling: 'pseudo_continuous'        # options: 'pseudo_continuous', 'pulsed'
+#         delays_s: [0.5, 1.0, 1.5]             # labelled_blood; with label_s: 1.8
+#       target: 'series'                        # options: 'series', 'cbf', 'cbv', 'mtt_s', 'arrival_s'
+#       line_sampling: 'same'                   # options: 'same', 'per_image'
+#     volume:                                   # item: volume only: 3-D encoded slab, ky-kz undersampled
+#       partitions: 32
+#       slice_mm: 3.0
+#       imaging: 'closed_form'                  # options: 'closed_form', 'engine'
+#     course:                                   # item: course only
+#       now_days: [30, 120]
+#       interval_days: [30, 180]
+#       seed_start_day: 300
+#       treatments: ['none', 'radiotherapy', 'chemotherapy', 'surgery']   # options: 'none', 'radiotherapy', 'chemotherapy', 'surgery', 'chemoradiotherapy'
+#       treatment_start_days: 1.0               # after the current scan
+#       treatment_values:                       # optional; the others keep those of spectramr_io
+#         radiotherapy: {fractions: 30, dose_gy: 2.0, per_week: 5, alpha_per_gy: 0.03, alpha_beta_gy: 10.0, clearance_days: 60}
+#         chemotherapy: {kill_per_day: 0.02, cycles: 6, on_days: 5, cycle_days: 28}
+#         surgery: {margin_mm: 0.0}
+#       diseases:                               # optional; one block per disease of the patients
+#         tumour: {bleeding: {day: [0, 20], radius_mm: [3, 6], count: [1, 1], share: 0.2}}   # days from the earliest scan
+#         stroke: {reopened_day: [0.1, 1.0], within_territory: true, ventricle: [0, 1], bleeding: null}
+#         white_matter_disease: {ml_per_year: [0.06, 1.06]}
+#         dementia:                             # per_year may also be a range of the share
+#           per_year: 'alzheimer'             # options: 'alzheimer', 'ageing'
+#           start: [0.1, 0.3]
+#     functional:                               # item: series only: a BOLD run; every size may be [low, high]
+#       volumes: 100
+#       slices: 1                               # more: items [volumes, x, y, slices]
+#       slice_mm: 5.0
+#       slice_order: 'interleaved'              # options: 'interleaved', 'sequential'
+#       paradigm:
+#         kind: 'blocks'                        # options: 'blocks', 'events', 'rest', 'schedule'
+#         on_s: 20.0                            # blocks; events: conditions, duration_s, gap_s
+#         off_s: [15.0, 20.0]                   # rest: networks, regions_per_network, correlation, between, band_hz
+#         start_s: null                         # of the first block; unset: after off_s
+#         # schedule: {kind: 'schedule', conditions: [{onsets_s: [10, 40], durations_s: 2.0, weights: [1.0, 0.5]}]}
+#       regions: 3                              # not with rest or networks
+#       networks: ['motor', 'visual']           # options: 'default_mode', 'motor', 'visual'; in place of regions
+#       reach_mm: 20.0                          # of a region of a network along the cortex
+#       outside: 'refuse'                       # options: 'refuse', 'drop', 'move' (a node the slices do not hold)
+#       radius_mm: 10.0                         # of a disc; not with networks
+#       # the fall of R2* in 1/s at 3 T, or 'published' (a task, 0.5 to 7 T)
+#       amplitude_per_s: 0.8                    # options: 'published'
+#       relative_amplitudes: [1.0, -0.45, 0.5]  # one per region
+#       amplitude_spread: [0.2, 0.0]            # between patients, between regions
+#       # hrf is 'published' or a block, each optional, not with rest:
+#       #   {response_delay_s: 6.0, undershoot_delay_s: 16.0, response_dispersion_s: 1.0, undershoot_dispersion_s: 1.0, undershoot_fraction: 0.167, spread: 0.1, length_s: 32.0, onset_s: 0.0, patient_spread: 0.1, dispersion_spread: 0.1, undershoot_spread: 0.3}
+#       hrf: 'published'                        # options: null, 'published'
+#       veins: {delay_s: 1.3, share: 0.1}       # ratio: unset takes the published one
+#       #   with spin_echo_planar also spin_echo: 1.0; or, in place of share, vessels: ['sagittal_sinus'] and reach_mm: 15.0
+#       balloon: {flow_change: 0.5, transit_s: 2.0, alpha: 0.38, extraction: 0.4, flow_t1: true}
+#       echo_times_ms: [16, 42, 68]             # the first is te_ms of every protocol; echo_planar only
+#       # EEG recorded with the run; what is unset has the size of spectramr_io.eeg_fmri
+#       eeg: {rr_ms: [800.0, 1100.0], condition: 0, channels: 8, rate_hz: 5000.0, alpha_hz: 10.0, alpha_uv: [10.0, 30.0], alpha_spread: 0.1, alpha_width_hz: 0.5, suppression: 0.6, loop_cm2: 50.0, offset_mm: 100.0, pulse_uv: 80.0, pulse_spread: 0.1, noise_uv: 2.0, clock_ppm: 0.0}
+#       # nuisance is a name or a block of sizes, each [low, high] or a number
+#       nuisance:                               # options: null, 'typical', 'published'
+#         drift_percent: 1.0
+#         drift_hz: 2.0
+#         respiration_r2_per_s: 0.15
+#         respiration_b0_hz: 1.0
+#         cardiac_r2_per_s: 0.1
+#         cardiac_b0_hz: 0.2
+#         motion:                               # walk also: walk_mm, walk_deg, jerk_rate, jerk_mm, jerk_deg
+#           kind: 'adults'                      # options: 'walk', 'adults', 'children'
+#           step_mm: 0.1
+#           step_deg: 0.1
+#         noise:                                # options: null, 'published'
+#           ratio: 'kruger_2001'                # options: null, 'kruger_2001', 'gonzalez_castillo_2011'
+#           patient_spread: 0.1
+#           cycle_length_mm: 5.0                # of the patterns of breath and heartbeat
+#     saturation:                               # item: saturation only: a magnetisation transfer pair or a CEST series
+#       scan:
+#         kind: 'cest'                          # options: 'magnetisation_transfer', 'cest'
+#         offsets_ppm: [300.0, -3.5, 3.5]       # magnetisation_transfer: offset_hz
+#       train:
+#         b1_ut: 1.5
+#         pulse_ms: 100.0
+#         pulses: 20
+#         gap_ms: 0.0
+#         shape: 'block'                        # options: 'block', 'gaussian'
+#         delay_ms: 0.0
+#       solutes: ['amide']                      # names of spectramr_io.tissue_pools.SOLUTES; [] for the bound pool alone
+#       values: {white_matter: {bound_ratio: 0.12}}   # in place of the library's
+#       table: 'standard'                       # names of spectramr_io.pool_values.TABLES
+#       measured: ['bound_ratio']               # refuse a tissue where one is an assumption
+#       pool_cv: 'table'                        # options: null, 'table'
+#       pool_spatial_cv: 'table'                # options: null, 'table'
+#       pool_length_mm: null                    # length pool_spatial_cv varies over; unset: the library's
+#       motion: {walk_mm: 0.05, walk_deg: 0.05, jerk_rate: 0.02, jerk_mm: 1.0, jerk_deg: 1.0, step_mm: 0.1, step_deg: 0.1}   # of the head between the images; unset: still
+#       lineshape: 'super_lorentzian'           # options: 'super_lorentzian', 'gaussian', 'lorentzian'
+#       extrapolate: false                      # true: also at fields without pool values
+#       target: 'asymmetry'                     # options: 'series', 'mt_ratio', 'asymmetry', 'bound_fraction'
+#       asymmetry_ppm: 3.5                      # target: asymmetry
+#       reference_ppm: 300.0
+#       line_sampling: 'same'                   # options: 'same', 'per_image'
+#     corrects: ['noise', 'drift', 'physiology', 'motion']   # what the target lacks; required by item: series, saturation and quantity
+#     spin_physics:                             # unset: off; what is set is played by the sequence engine, input and target alike
+#       pools:                                  # exchange also solutes, table, values, measured, as in saturation
+#         kind: 'fibres'                        # options: 'exchange', 'fibres', 'perfused', 'tensor'
+#         residence_ms: 300                     # fibres; with dispersion: 0.1
+#         layout: 'anatomical'                  # options: 'anatomical', 'synthetic'
+#         lineshape: 'super_lorentzian'         # options: 'super_lorentzian', 'gaussian', 'lorentzian'
+#         pool_cv: 'table'                      # options: null, 'table'
+#         pool_spatial_cv: 'table'              # options: null, 'table'
+#       labelled_blood:                         # blood of the asl protocols that arrives during the scan
+#         kind: 'pseudo_continuous'             # options: 'pseudo_continuous', 'pulsed'
+#         cbf: null
+#         transit_s: null
+#       blood_history: {bins: 15, velocities: 32, reach_ms: null}     # the blood of blood_flow followed through every pulse
+#       follow_motion: true                     # errors.motion goes on during pulses and readouts
+#     quantity:                                 # item: quantity only: another nucleus, a property of tissue, or spectra
+#       scan:                                   # numbers of the patient may be [low, high], drawn per patient
+#         kind: 'sodium'                        # options: 'sodium', 't1rho', 'elastography', 'thermometry', 'carbon', 'xenon', 'ventilation', 'fluorine', 'spectra'
+#         readout:
+#           kind: 'press'                       # options: 'press', 'mega_press', 'phosphorus', 'deuterium' (spectra)
+#         lock: 'simple'                        # options: 'simple', 'rotary_echo' (t1rho)
+#         driver: 'all'                         # options: 'all', 'back', 'front', 'right' (elastography)
+#         source:
+#           kind: 'focus'                       # options: 'focus', 'needle' (thermometry)
+#         concentrations: {white_matter: [35.0, 45.0]}   # mmol/l, in place of the library's
+#       # scan: {kind: 't1rho', lock_ms: [0, 20, 40, 60], lock_hz: 500.0, lock: 'simple', t1rho_ms: {white_matter: 80.0}}
+#       # scan: {kind: 'elastography', frequency_hz: 60.0, amplitude_um: 20.0, driver: 'all', density: 1000.0, offsets: 4, encoding_mt_m: 30.0, encoding_cycles: 1, encoding_hz: null, stiffness: {white_matter: {storage_pa: 2500.0, loss_pa: 1200.0}}}
+#       # scan: {kind: 'thermometry', image_times_s: [0, 10, 20], core_c: 37.0, drift_hz: 0.0, thermal: {white_matter: {density: 1040.0, capacity: 3600.0, conductivity: 0.48, perfusion: 0.004}}, source: {kind: 'focus', tissues: ['white_matter'], sigma_mm: 4.0, length_mm: 8.0, peak_w_ml: 4.0, on_s: [0, 20]}}
+#       #   source: {kind: 'needle', tissues: ['white_matter'], watts: 5.0, on_s: [0, 20], length_mm: 100.0, active_mm: 20.0, radius_mm: 0.8, reach_mm: 3.0, metal: 'titanium'}
+#       # scan: {kind: 'carbon', frames: 12, start_s: 5.0, flips_deg: [15.0, 30.0, 30.0], t1_s: [30.0, 25.0, 15.0], t2_ms: [300.0, 300.0, 300.0], peak_mm_s: 0.1, arrival_s: 4.0, peak_s: 6.0, shape: 2.0, polarisation: 0.2, rates: {white_matter: {kpl: 0.015, kpb: 0.0, delivery: 1.0}}}
+#       # scan: {kind: 'xenon', dissolved_flip_deg: 20.0, dose_ml: 300.0, polarisation: 0.3, lung_ml: 3500.0, dissolved: 0.015, blood_over_barrier: 0.43, refill_ms: 20.0, t2_star_ms: null, defects: {count: [0, 3], radius_mm: [15.0, 40.0], ventilation: [0.0, 0.7], membrane: 1.0, blood: 1.0}}
+#       # scan: {kind: 'ventilation', frames: 12, interval_s: 0.4, period_s: 4.8, rest_ml: 2800.0, tidal_ml: 500.0, defects: null}
+#       # scan: {kind: 'fluorine', depots: {tissues: ['white_matter'], count: [1, 1], radius_mm: 10.0, cells_per_ml: 1.0e+7, spins_per_cell: 5.0e+12, hours: 0.0}, tube_mm: null, tube_radius_mm: 8.0, tube_fluorine_mm: 50.0, t1_ms: 400.0, t2_ms: 100.0}
+#       # scan: {kind: 'spectra', metabolites: ['NAA', 'Cr', 'Cho'], samples: 512, ppm: [0.5, 4.2], linewidth_hz: 0.0, concentrations: {white_matter: {NAA: 9.0}}, voxel: {tissues: ['white_matter'], size_mm: [20.0, 20.0]}, readout: {kind: 'press', te1_ms: 15.0, water_residual: 0.0, macromolecules: false}}
+#       #   mega_press reads edit_ppm, other_ppm and edit_width_hz, deuterium minutes
+#       target: 'sodium_mm'                     # 'series' or a map of the scan; 'concentrations' for spectra
+#       line_sampling: 'same'                   # options: 'same', 'per_image'
+#     ivim: {d_star: 0.01, fraction: 0.05}                      # perfusing blood pool in diffusion-weighted scans
+#     diffusion_tensor: true                    # anisotropy per patient, read along b_axis
+#     fibres:                                   # optional, in place of diffusion_tensor: crossing fibres and kurtosis; item: scan, session or stack
+#       layout: 'anatomical'                    # options: 'anatomical' (brain), 'synthetic'
+#       populations: 3                          # options: 1, 2, 3
+#       axon_share: {white_matter: 0.6}         # tissue to its water in axons; the others keep those of spectramr_io
+#       kurtosis: {cortical_grey: 0.6}
+#       axon_radius_um: 3.0                     # with pulses_ms
+#       cells: {tumour_rim: [0.3, 8.0]}         # tissue: [share of the water, radius in um]; with pulses_ms
+#       pulses_ms: [20.0, 40.0]                 # duration and separation of the diffusion gradients
+#     phase_contrast:                           # item: phase_contrast only; venc and scheme: data.phase_contrast
+#       axis: 'z'                               # options: 'x', 'y', 'z'
+#       reference: 'compensated'                # options: 'compensated', 'opposite'
+#       heart_phases: 8                         # 1: one scan at the mean velocity of the beat
+#       profile: 'laminar'                      # options: 'laminar', 'plug'
+#       inflow: true
+#       speed_scale: [0.8, 1.2]                 # factor on every speed, drawn per patient
+#       speeds:                                 # per vessel; the others keep those of spectramr_io
+#         aorta: {systolic_cm_s: [80.0, 140.0], diastolic_cm_s: [10.0, 20.0]}
+#       jet: {vessel: 'aorta', narrowing: [0.3, 0.6], peak_cm_s: [200.0, 350.0], share: 1.0}   # a stenosis, in share of the patients
+#       # in a slab, without peak_cm_s: jet: {vessel: 'aorta', centre_mm: 0.0, length_mm: 30.0}
+#       line_sampling: 'same'                   # options: 'same', 'per_phase'
+#       cerebral_vessels: 'disc'                # options: 'disc', 'path'
+#       volume:                                 # a 3-D encoded slab instead of one slice
+#         partitions: 32
+#         slice_mm: 3.0
+#         imaging: 'closed_form'                # options: 'closed_form', 'engine'
+#         readout_stride: 1                     # a training step reconstructs every k-th readout position
+#         layers_per_partition: 1               # 1 to 8: thinner layers of the simulation, for thin arteries
+#       views: null                             # lines between two R waves; null: an ideally gated cine
+#       vessel_physics:                         # needs volume
+#         branching: false                      # the arteries of each patient that branch and join
+#         sex: null                             # options: null, 'male', 'female', 'drawn'
+#         turbulence: false                     # needs jet
+#         walls: false                          # true, or a strain per artery: {aorta: 0.08}
+#         fork_mm: [0.0, 0.0]                   # height of the forks in a neck with branching
+#         aneurysm: {part: 'basilar', share: 0.5, dome_mm: [5, 9], neck_mm: [3, 4], vortex: 0.3, neck_jet: null}   # also at_mm with direction; null sizes: published
+#         plaque: {outward: 0.15, cap_mm: 0.6, lipid: 0.4, calcium: 0.2}   # needs a jet on a part of the net
+#         separation: {part: 'carotid_left.internal', parent: 'carotid_left.common', strength: 1.3, length_radii: 6.0}
+#         swirl: {vessel: 'aorta', share: 0.3}  # a vessel that is not a net
+#         great_vessels:                        # a thorax with branching; the diseases of the aorta
+#           tree: 'thoracic_aorta'              # options: 'thoracic_aorta', 'pulmonary_arteries', 'both'
+#           age_years: [45.0, 45.0]
+#           output_l_min: [5.6, 5.6]
+#           pulse_wave: false                   # needs heart_phases above 1
+#           helix: null                         # -1 to 1: turn of the blood in the arch
+#           disease:                            # of the aorta; abdominal_aneurysm in an abdomen
+#             name: 'dissection_b'              # options: 'ascending_aneurysm', 'abdominal_aneurysm', 'dissection_a', 'dissection_b', 'coarctation', 'valve_stenosis', 'bicuspid_valve'
+#             severity: [0.2, 1.0]
+#             share: 0.5
+#       flow_field:                             # blood read from a file instead of the vessels
+#         file: 'flow.npz'                      # .npz or HDF5: velocity_cm_s (T, 3, nz, ny, nx), spacing_mm, first_mm, optional lumen
+#         shift_mm: [0.0, 0.0, 0.0]
+#         rotation: null                        # 3 x 3
+#         rr_ms: 900.0
+#       csf:                                    # a brain with heart_phases above 1: CSF that moves with the heartbeat
+#         aqueduct_ul: [20.0, 60.0]             # stroke volumes, mm^3; null: published means
+#         subarachnoid_ul: null
+#         net_ml_min: [0.0, 0.0]
+#         aqueduct_lag_deg: null
+#         lags_deg: null
+#         rr_ms: 870.0
+#         aqueduct_mm: [1.6, 2.2]               # draws the aqueduct, from -32 to -12 mm; null: none
+#         fourth_ventricle: false               # draws it, from -58 to -32 mm
+#         slice_z_mm: -20.0                     # one slice only: its height from the reference
+#         breath: {phase: [0.0, 1.0], ventricles: null, neck: null}   # null: no breathing
+#     cine:                                     # item: cine only: the frames of a beating heart
+#       mode: 'real_time'                       # options: 'real_time', 'prospective', 'retrospective'
+#       frames: 16
+#       views: 8                                # gated modes: lines per frame and beat
+#       target: 'frames'                        # options: 'frames', 'labels' (class maps of the ventricle)
+#       serve: 'all'                            # options: 'all', 'ed_es' (gated modes)
+#       slices: 1                               # more: serve 'ed_es' and target 'labels'
+#       slice_gap_mm: 0.0
+#       start_up: false                         # real_time: begin before the steady state
+#       method: 'steady'                        # options: 'steady', 'stepped' (balanced_ssfp, about 5 times slower)
+#       inflow: false                           # needs heart_function
+#       wall_history: false                     # muscle moving through the slice; needs heart_function, overshoots
+#     growth_grid_mm: 1.0                       # cell a disease is grown on, at most 2; null: the scan's own grid
+#     neighbor_slices: 1                        # item: stack only, 1 to 4
+#     generators:                               # lesion shape per class or prefix; docs/scanner_twin.rst
+#       brain/tumour:                           # one mapping, or a list drawn from by weight
+#         - name: 'fisher_kpp'                  # options: 'analytic', 'fisher_kpp', 'heterogeneous', 'kan', 'learned'
+#           weight: 1.0
+#           days: [180, 480]                    # unset: the analytic lesion's size
+#           rho_per_day: [0.012, 0.012]
+#           d_grey_mm2_per_day: 0.048
+#           white_over_grey: 5.0
+#           visible_density: 0.16
+#           # heterogeneous only, optional: how D, the rate and the further seeds are drawn, lengths in mm
+#           # fields: {sigma_d: 0.663, sigma_r: 0.828, length_d: 6.99, length_r: 5.84, sigma_fine: 0.0, length_fine: 4.0,
+#           #          rim: 0.474, core: 0.906, satellites: 2.2, satellite_mm: 24.8, satellite_amplitude: 0.31}
+#       brain/stroke:
+#         name: 'kan'                         # options: 'analytic', 'fisher_kpp', 'heterogeneous', 'kan', 'learned'
+#         checkpoint: 'runs/law/law.pt'        # or reaction_coefficients, diffusion_coefficients (10 each), coefficient_std
+#         training_people: 'record'             # options: 'record', 'unknown'
+#         sha256: null
+#       brain/multiple_sclerosis:
+#         name: 'learned'                      # options: 'analytic', 'fisher_kpp', 'heterogeneous', 'kan', 'learned'
+#         checkpoint: 'runs/lesion_growth/prior.pt'   # dimensions 2: brain slices, with growth_grid_mm 2.0; 3: any lesion as a body
+#         training_people: 'unknown'           # options: 'record', 'unknown'
+#         dimensions: 2                         # options: 2, 3
+#     scan_sum: 'auto'                          # options: 'auto', 'separable'
+#     phase_encode_axis: -2                     # options: -2, -1 (-1: x is encoded and y is read; item: scan)
+#     play_sum: null                            # options: null, 'cells', 'tissues', 'shared' (item: series)
+#     hidden_lesions: 'refuse'                  # options: 'refuse', 'report' (several scans, none shows the pathology)
+#     matrix: 128                               # even; both anatomies
+#     fov_mm: {brain: 224.0, knee: 84.0}
+#     slice_mm: {brain: 0.8}                    # optional; unset: 5 brain, 3 knee. Below 1.2 mm a protocol needs pulse_ms: 4 to 6
+#     field_t: 3.0
+#     n_coils: 4
+#     patients: ['brain/healthy', 'brain/stroke/acute', 'knee/cartilage_damage', 'brain/tumour+multiple_sclerosis']   # +: both in one patient
+#     rodent: {size_cv: 0.05, z_mm: [-1.0, 1.0]}   # needed by patients mouse_brain, mouse_trunk, rat_brain, rat_trunk (/healthy) at 7 to 11.75 T: spread of the length, place of the slice
+#     tissue_cv: 0.04                           # optional, [0, 0.5): spread between patients, or [T1, T2, PD, ADC]
+#     head_height_cv: 0.05                      # optional, (0, 0.1]: spread of the height of a brain, measured in men of 20 to 30 only; item: stack or volume, or with slice_z_mm
+#     patient_options:                          # optional: finer structures, age and sex of simulated patients
+#       details: ['gyri']                       # also 'sinuses', 'hippocampus' (brain, below the reference slice), 'ligaments', 'patellar_cartilage' (knee), 'pancreas' (abdomen), 'true_shape' (abdomen, prostate, brain, lumbar_spine, neck: parts that lie and are shaped as in a body), 'atria', 'valves' (heart, above it), 'coronary_arteries' (heart), 'fetal_organs' (fetus, above it)
+#       age_years: [21, 85]                     # drawn once per patient: brain 0 to 85, heart 20 to 70, prostate 18 to 85
+#       sex: 'female'                           # options: null, 'male', 'female' (null: drawn)
+#       ageing_per_decade: 0.0                  # [0, 0.2]: rise of T1 and T2 of a brain per ten years after 60, an assumption
+#       organ_perfusion: false                  # abdomen, prostate, female_pelvis: organs that take up blood and agent; with contrast_minutes, asl or ivim
+#       rest_unperfused: false                  # true: a tissue for which the library has no blood flow or uptake has none; unset: refused
+#       lungs: {rest_ml: 2800.0, tidal_ml: 500.0}   # heart, thorax: lungs that lose density as they fill; needs physiology.breathing
+#       tissue_scale: {white_matter: [1.0, 1.0, 1.0, 1.0]}   # factors on T1, T2, PD and ADC of a tissue
+#       contrast_agent: false                   # brain tumour, meningioma, abscess, metastases: drawn after agent; not with contrast_minutes
+#       interaction: 'combined'                 # options: null, 'combined' (several diseases of a patient; null: the later hides the earlier)
+#     connected_body:                           # with patients: ['connected_body/healthy'] or ['connected_body/diseased']; item: scan, session, stack or volume
+#       plane: 'coronal'                        # options: 'coronal', 'sagittal', 'axial'
+#       centre_mm: [0.0, 0.0, 0.0]              # left, back and head of the abdomen; prostate at z -220, thorax 190, neck 380, brain 560
+#       parts: ['thorax/pneumonia']             # the diseases of connected_body/diseased, one class per anatomy; a heart takes the place of the thorax, a female_pelvis that of the prostate
+#     published_values: ['tissue', 'permeability']   # optional, measured in place of assumed; options: 'tissue' (3 T), 'cerebral_blood_flow', 'perfusion', 'permeability', 'anisotropy', 'brain_t1' (3 T)
+#     play_memory_gib: 3.0                      # optional: what a played sequence may take for its amplitudes; unset: all cells at once where they fit
+#     magnetic_tissue:                          # optional: blood, iron and calcium of a brain, and the field they make; item: scan, session, stack, volume, phase_contrast or series
+#       bleeds:                                 # per patient class or its prefix; item: scan or session
+#         brain/healthy:
+#           haematoma: {age_days: [0, 30], radius_mm: [5.0, 15.0], mass_effect: false}
+#           microbleeds: {count: [1, 10], radius_mm: [1.0, 2.5], tissues: ['white_matter']}   # refused on cells wider than the smallest
+#           share: 1.0                          # (0, 1]: share of the patients that bleed
+#       iron: {putamen: [1.0, 1.5]}             # range of times the mean iron: 'globus_pallidus', 'putamen', 'caudate', 'thalamus'; {}: the mean
+#       field: true                             # their off-resonance; T2* follows r2_prime
+#     implants:                                 # optional: per patient class or its prefix, a metal implant; item: scan, session, stack or volume
+#       brain/healthy:
+#         kind: 'aneurysm_clip'                 # options: 'hip', 'screw', 'aneurysm_clip', 'dental_crown', 'aneurysm_coil'
+#         at_mm: [20.0, -10.0, 0.0]             # to the left, back and head of the patient
+#         side: 'left'                          # options: 'left', 'right'
+#         metal: null                           # options: null, 'titanium', 'cobalt_chromium', 'stainless_steel', 'platinum' (null: those of the device)
+#         rf_shielding: {share: 0.3, reach_mm: 10.0}   # optional: transmit field lost at the metal, and over which distance
+#     knee_adc: false                           # true: a diffusion map for the simulated knee, assumed values
+#     inserted_lesions:                         # optional: per patient class or its prefix, a synthetic lesion put into the maps
+#       brain/healthy:
+#         kind: 'ms_lesion'                     # options: 'ms_lesion', 'stroke_acute', 'stroke_subacute', 'stroke_chronic', 'tumour_rim', 'tumour_core', 'oedema', 'cartilage_degenerated', 'cartilage_lost', 'haemorrhage_hyperacute', 'haemorrhage_acute', 'haemorrhage_early_subacute', 'haemorrhage_late_subacute', 'haemorrhage_chronic', 'haemosiderin', 'microbleed', 'calcification'
+#         radius_mm: [3.0, 8.0]
+#         count: [1, 4]
+#         share: 0.5                            # of the patients
+#         irregularity: 0.3
+#         edge_mm: 1.0
+#         tissues: ['white_matter']             # unset: those of the kind
+#     patients_draw: {slice_z_mm: [-20, 30], severity: [0.5, 1.0], hours: [1, 8], territory: ['mca'], through_lesion: false}   # optional, item: scan or session: per item
+#     # an entry: dwi_b1000: {tr_ms: 4000, te_ms: 90, b_value: 1000, b_axis: 'x', dwell_us: 20, matrix: 64, fat_suppression: 0.95}
+#     # cine: {family: 'gradient_echo', tr_ms: 10, te_ms: 4, flip_deg: 15, ecg_gated: true, shots_per_beat: 8, breath_hold: true}
+#     # flair: {family: 'fast_spin_echo', tr_ms: 9000, te_ms: 80, ti_ms: 2300, echo_train: 16, echo_spacing_ms: 10}
+#     # item: volume: t1w: {family: 'gradient_echo', tr_ms: 10, te_ms: 4.6, flip_deg: 15, dummies: 600, ideal_spoiling: true}
+#     # item: phase_contrast: pc: {family: 'phase_contrast', tr_ms: 20, te_ms: 6, flip_deg: 20}   # venc is data.phase_contrast.venc
+#     # asl_label: {tr_ms: 4000, te_ms: 20, asl: 'label', asl_label_s: 1.8, asl_delay_s: 1.8}   # and one asl: 'control'
+#     # t1w_2min: {tr_ms: 500, te_ms: 15, contrast_minutes: 2, contrast_dose_mmol_kg: 0.1}
+#     #   or t2w: {family: 'fast_spin_echo', tr_ms: 4000, te_ms: 96, echo_train: 16, echo_spacing_ms: 8, refocus_deg: 150, selective: true, ideal_spoiling: true}
+#     #   refocus_deg is one angle or echo_train of them; selective: false (volume only) drops the slab-select gradient
+#     #   view_order: linear (volume only) reads ky in order of echo number; te_ms then not the first or last echo
+#     # ute: {family: 'radial', tr_ms: 10, te_ms: 1.2, flip_deg: 15, half_spokes: true, selective: false, spokes: 403, golden_angle: true, rf_spoil_deg: 117}
+#     # spiral: {family: 'spiral', tr_ms: 100, te_ms: 6, flip_deg: 40, interleaves: 16, pulse_ms: 2, max_grad_mt_m: 40, max_slew_t_m_s: 150}
+#     # mprage: {family: 'mprage', tr_ms: 2000, ti_ms: 900, te_ms: 4, flip_deg: 8, ideal_spoiling: true, sequence: {echo_spacing_ms: 10}}
+#     # opposed: {family: 'dixon', tr_ms: 100, flip_deg: 20, image: 0, sequence: {te_ms: [11.5, 23]}}
+#     # sms (item: volume, imaging: engine): {family: 'multislice_echo_planar', tr_ms: 2000, te_ms: 45, dwell_us: 10, pulses: {}, sequence: {bands: 2, caipi_shift: 2}}
+#     # own: {file: 'scan.seq', matrix: 128, min_amplitude: 0.001}
+#     protocols:
+#       family: 'spin_echo'                     # options: 'spin_echo', 'gradient_echo', 'balanced_ssfp', 'inversion_recovery', 'fast_spin_echo', 'echo_planar', 'spin_echo_planar', 'phase_contrast', 'radial', 'spiral', 'mprage', 'mp2rage', 'dixon', 'diffusion_echo_planar', 'steam', 'ultrashort_echo', 'zero_echo', 'fingerprinting', 'pseudo_continuous_labelling', 'late_gadolinium', 'molli', 'multislice_gradient_echo', 'multislice_spin_echo', 'multislice_echo_planar'
+#       b_axis: 'x'                             # options: 'x', 'y', 'z', 'trace'
+#       asl: null                               # options: 'None', 'control', 'label'
+#       view_order: 'radial'                    # options: 'radial', 'linear'
+#       recon: 'gridding'                       # options: 'gridding', 'least_squares'
+#       sequence: {partial_fourier: 0.75, acceleration: 2, acs_lines: 8}   # optional: further options of the family (spectramr_io family_options)
+#       image: 0                                # which image of mp2rage, dixon, fingerprinting, late_gadolinium or molli
+#       pulses:                                 # optional: play the RF pulses from their samples, {} for the library's sinc
+#         slice_bins: 45                        # with slice_extent, tolerance, relaxation_bound
+#         slice_offset_mm: 0.0                  # equal to offset_mm of the scanners
+#         excitation:                    # also tbw: 4.0, ripple_in: 0.01, ripple_out: 0.01, step_us: 10
+#           design: 'slr'                 # options: 'slr', 'adiabatic'
+#           phase: 'linear'               # options: 'linear', 'minimum', 'maximum'
+#         refocusing:
+#           design: 'slr'                 # options: 'slr', 'adiabatic'
+#           phase: 'linear'               # options: 'linear', 'minimum', 'maximum'
+#         inversion:                    # also bandwidth_hz: 1500, peak_hz: 1200, cutoff: 0.01 (adiabatic)
+#           design: 'adiabatic'           # options: 'slr', 'adiabatic'
+#           phase: 'linear'               # options: 'linear', 'minimum', 'maximum'
+#         transmit: {file: 'tx.npz', weights: [[1.0, 0.0], [0.0, 1.0]]}
+#       acquired_lines: 195                     # optional, item: scan or session: central lines measured; the others are 0
+#       echo_shift: 0.0                         # item: scan or session: samples the echo comes late in the readout
+#       target_averages: 2                      # optional, item: scan or session: the target has the noise of this mean
+#       averages: 1                             # NEX, 1 to 32: noise / sqrt(averages), scan time * averages
+#       draw: {tr_ms: [400, 800], te_ms: [13, 20], averages: [1, 2]}   # optional, per item; also ti_ms, flip_deg, b_value, echo_spacing_ms
+#     fat_spectrum: false                       # fat with the six lines of its spectrum, a play for each
+#     geometry_check: {spacing_mm: 40, radius_mm: 10, t1_ms: 300, t2_ms: 100}   # optional: a phantom of vials on every preset, for the provenance
+#     sequence_limits:                          # optional: refuse a protocol beyond them; hardware: SAFE parameters of x, y, z
+#       mode: 'normal'                          # options: 'normal', 'first_level'
+#       pns_percent: 100
+#       b1rms_ut: 2.5
+#       b1_ut: 25
+#       window_s: 10
+#       reach_m: 0.3
+#     protocol_of: {brain: ['dwi_b1000']}       # every protocol must appear here
+#     physiology:                               # heart, abdomen, prostate; input scan only
+#       breathing: true
+#       heartbeat: true
+#       levels: 4
+#       filling: null                           # options: null, 'one_wave', 'early_and_atrial'
+#       target_phase: 'end_diastole'            # options: 'end_diastole', 'gate'
+#       breath_s: [3.5, 5.5]
+#       rr_ms: [750.0, 1100.0]
+#       beat_start: [0.0, 1.0]
+#       missed_triggers: 0.0                    # gated scans: share of the R waves
+#       false_triggers: 0.0                     # gated scans: share of the beats
+#       navigator: {window: 0.2, error: 0.0}    # gated scans: read only while the breath is out
+#       rhythm:                                 # unset: regular
+#         kind: 'variable'                      # options: 'variable', 'ectopic', 'atrial_fibrillation'
+#         options: {}                           # of spectramr_io.rhythm_draws.RHYTHMS
+#     heart_function:                           # per heart class or its prefix; unset: healthy pumping
+#       heart/infarct:                          # every size may be [low, high]
+#         ejection_fraction: [0.25, 0.45]
+#         cavity: 1.0                           # factor on the size
+#         wall: 1.0                             # factor on the thickness
+#         wall_motion: 'graded'                 # options: 'graded', 'normal', 'hypokinetic', 'akinetic', 'dyskinetic' (a number too)
+#         scar_thickness: null
+#         border_deg: null
+#     blood_outflow: true                       # dark blood in the spin echoes of heart and abdomen
+#     susceptibility: true                      # off-resonance of lung, bowel and rectal gas
+#     susceptibility_dephasing: true            # signal lost inside a voxel next to gas; needs susceptibility
+#     patient_field: 'tissue'                   # options: null, 'off', 'tissue'
+#     susceptibility_shim: 2                    # order of the shim, 0 to 2; needs susceptibility
+#     # reversible dephasing: a block of 1/s at 3 T per brain tissue ({}: the library's values), or a name for any anatomy and scan
+#     r2_prime: {white_matter: 3.0}             # options: null, 'published', 'assumed', 'off'
+#     blood_flow:                               # flowing blood (heart, abdomen); off without the block
+#       systolic_cm_s: 40                       # assumption
+#       diastolic_cm_s: 10                      # assumption
+#       profile: 'laminar'                      # options: 'laminar', 'plug'
+#       direction: [0, 0, 1]                    # (x, y, z); z is through the slice
+#       phase: null                             # options: null, 'diastole', 'systole', 'mean'
+#       inflow: true
+#       velocity_phase: true
+#       vessels:                                # item: volume: the vessels of the slab, as phase_contrast: {speeds, speed_scale, profile, jet, cerebral_vessels}
+#         vessel_physics:                       # as in phase_contrast, without walls
+#           branching: false
+#           sex: null                           # options: null, 'male', 'female', 'drawn'
+#           turbulence: false
+#           great_vessels:
+#             tree: 'thoracic_aorta'            # options: 'thoracic_aorta', 'pulmonary_arteries', 'both'
+#             disease:                          # of the aorta; abdominal_aneurysm in an abdomen
+#               name: 'dissection_b'            # options: 'ascending_aneurysm', 'abdominal_aneurysm', 'dissection_a', 'dissection_b', 'coarctation', 'valve_stenosis', 'bicuspid_valve'
+#     scanners:
+#       nominal: {snr0: {brain: 12, knee: 60}, acceleration: 4.0, center_fraction: 0.08, line_pattern: 'random', b0_hz_max: 30, b1_range: [0.9, 1.1], digitiser: {bits: 16, fill: 0.8, oversampling: 1}}
+#       halbach: {field_t: 0.064, snr0: {brain: 0.7}, snr0_field_t: 0.0466, noise_crossover_t: 0.5, b0_axis: 'x', b0_harmonics: {x2-y2: 100}, b0_radius_mm: 100, b1_shading: 0.1, offset_mm: 0, concomitant: true, coils: {kind: 'solenoid', radius_mm: 140, length_mm: 200, turns: 8}}
+#       b0_axis: 'z'                            # options: 'x', 'y', 'z'
+#       line_pattern: 'random'                  # options: 'random', 'equispaced'
+#       draw:                                   # optional: ranges per item; the values above must lie in them
+#         field_t:
+#           low: 0.3
+#           high: 3.0
+#           scale: 'linear'                     # options: 'linear', 'log'
+#         snr0_factor: [0.5, 1.5]
+#         acceleration: [2.0, 4.0]
+#         center_fraction: [0.08, 0.12]
+#         b0_hz_max: [10.0, 50.0]
+#         b0_harmonics_factor: [0.5, 1.5]       # with b0_harmonics
+#         b1_shading: [0.0, 0.2]
+#         offset_mm: [-10.0, 10.0]              # with wire or dielectric coils, b0_harmonics or concomitant
+#         line_pattern: ['random', 'equispaced']   # choices; options: 'random', 'equispaced'
+#         digitiser_bits: [12, 14, 16]          # with digitiser
+#         coil_q: [20.0, 60.0]                  # with receive.band.coil_q; and of what receive and errors declare:
+#         # interference_factor, interference_shift_hz, echo_shift_factor, gradient_scale_factor
+#       snr_exponent: 1.5                       # optional, above 3 T: SNR grows as field^snr_exponent, 1 to 2
+#       digitiser:                              # optional converter; all of its options
+#         gain: 'common'                        # options: 'common', 'per_coil'
+#         coil_gain: null                       # [real, imaginary] per coil, left in the input
+#         cubic: 0.0                            # -1/3 to 1/3
+#         clock_jitter_ps: 0.5                  # with carrier_mhz
+#         carrier_mhz: 127.7
+#       head_offset_mm: {y: [-3.3, 13.4], x: [-5.6, 3.4]}   # optional, item: scan or session, brain: place of the head, drawn per scan
+#       coils:
+#         maps: 'exact'                         # options: 'exact', 'espirit'
+#         maps_acs_lines: 24                    # square that espirit calibrates on
+#         # noise_covariance also takes a matrix, [real, imaginary] per pair of coils, mean diagonal 1
+#         noise_covariance: null                # options: null, 'committed_m4raw'
+#         coil_coupling: null                   # optional: [real, imaginary] per pair of coils, mixes signal and noise
+#         map_phase: 'exact'                    # options: 'exact', 'first_coil' (as maps estimated from a scan)
+#         kind: 'seeded'                        # options: 'seeded', 'loop_ring', 'solenoid', 'dielectric', 'solver'
+#         solver: null                          # kind solver: {file: 'head.npz', conjugate: false, transmit: true}
+#         redraw: 'run'                         # options: 'run', 'patient', 'item'
+#         high_field_kind: null                 # options: null, 'seeded', 'dielectric' (wire loops above 1.5 T)
+#         dielectric:                           # null: the library's values; the cylinder is of dielectric coils above 1.5 T
+#           body: 'cylinder'                    # options: 'cylinder', 'sphere' (a phantom, any field; also loop_radius_mm: 40)
+#           head_radius_mm: 100
+#           array_radius_mm: 130
+#           eps_r: 50
+#           sigma_s_m: 0.6
+#         vary: {turn_deg: [0, 45], shift_mm: 10, radius_mm: [130, 150]}   # wire loops with redraw; also loop_radius_mm, length_mm
+#       magnet:                                 # optional: Halbach magnet, b0_axis x or y; its map is added to B0
+#         strength_spread: 0.01                 # also angle_spread_deg, radius_mm, length_mm, rings, magnets
+#         shim: {}                              # tray of shim magnets: radius_mm, length_mm, rings, magnets, sphere_mm, largest, step
+#         warmer_c: 0.0                         # degrees above the tuned temperature; ppm_per_c: -1400
+#       snr_preset: null                        # instead of snr0 and snr0_field_t, e.g. 'halbach_47mt_head'
+#       receive:                                # optional, item: scan, session, stack, volume or tracer; in the input scan
+#         band: {coil_q: 50.0, detuning_hz: 0.0, filter_hz: 30000.0, filter_order: 4, signal: false}
+#         interference:                         # strengths over the noise of a sample; drawn per repeat
+#           lines:                              # a list of tones; also coils
+#             - frequency_hz: 5000.0
+#               strength: 2.0
+#               drift_hz_per_s: 0.0
+#               phase: 'scan'                   # options: 'scan', 'shot'
+#           mains:
+#             centre_hz: 0.0
+#             strength: 1.0
+#             mains_hz: 50.0
+#             harmonics: 3
+#             decay: 0.5
+#             phase: 'scan'                     # options: 'scan', 'shot'
+#           spikes: {per_second: 1.0, strength: 50.0}
+#         echo:
+#           shift: [3.0, 0.0, 0.0]              # samples along x, y, z
+#           random_phase: 'scan'                # options: null, 'scan', 'repeat'
+#       session_drift:                          # optional, item: session or stack: change from scan to scan
+#         minutes_apart: 5.0                    # required; start_minutes: 0 before the first scan
+#         ppm_per_hour: 5.0                     # field; ppm_walk: random walk, ppm per root hour
+#         gain_per_hour: [0.0, 0.0, 0.0]        # relative strength of the x, y, z gradients; gain_walk
+#       prescan:                                # optional: adjusted on each patient before the scans
+#         shim_order: 1                         # options: null, 0, 1, 2; with map_error_hz, max_shim_hz, radius_mm
+#         calibrate_flip: true                  # with flip_error; gain_error needs a digitiser
+#       errors:                                 # in the input scan only, but slice_profile in both
+#         gradient_delay_us: [0, 0, 0]
+#         eddy: [[0.01, 5.0]]                   # amplitude, time constant in ms
+#         motion:
+#           kind: 'jitter'                      # options: 'jitter', 'drift', 'step'
+#           translation_mm: 1.0
+#           rotation_deg: 1.0
+#           through_plane: false                # item: volume only: along z and about x and y too
+#           reference_pose: 'mean'              # options: 'mean', 'kspace_centre'
+#         slice_profile: 'uniform'
+#         gradient_nonlinearity:              # optional: coil fields besides the linear term
+#           x: {x3-3xy2: 2.0}                 # mm at radius_mm, per spherical harmonic
+#           y: {3x2y-y3: 2.0}
+#           z: {z3: 2.0}
+#           radius_mm: 100.0
+#         gradient_scale_error: [0.01, 0, 0]    # optional: relative error of the strength of x, y, z
+#         line_terms:                           # optional, item: volume, closed_form, gradient_echo; a drift also for spin echoes of a slice
+#           eddy_cross: [['x', 'y', 0.01, 5.0]] # from, to, amplitude, time constant in ms
+#           eddy_b0: [['x', 5.0, 5.0]]          # axis, mm, time constant in ms
+#           field_drift: {hz_per_s: 0.1, settling: [[5.0, 60.0]]}   # or warming, not both
+#           # warming: {c_per_s: 0.001, settling_c: [[0.2, 300.0]], ppm_per_c: -1400.0}
+#         draw:                                 # optional: sizes per item, factors on those above
+#           clean_share: 0.25                   # items without errors
+#           clean_each: false                   # true: that share for each of the three errors on its own
+#           scales: {brain: {delay: [0, 2], eddy: [0, 2], motion: [0, 2]}}
+#       fat_suppression: {epi: 0.0}             # optional: a number, or one per protocol, in place of the protocol's
+#       target_scanner: 'same'                  # options: 'same', 'ideal' (item: scan)
+#       target_receive: 'same'                  # options: 'same', 'uniform' (item: scan)
+#       artefacts: {emi: 0.2, spike: 0.1}       # input only; options: 'emi', 'spike'
+#     heldout_scanners: ['halbach']             # scanners never trained or probed on; scored once after training
+#     measured:                                 # required by brain/measured and brain/measured/tumour
+#       pattern: 'maps/{volunteer}_rep1_*{map}*.nii'   # {map}: T1, T2 (seconds) and M0
+#       # or, instead of pattern, a known data set (units, axes and voxel size are its reader's):
+#       # layout: 'cambridge_mrf'               # options: 'cambridge_mrf', 'zenodo_8234101'
+#       # root: 'maps/extracted'                # folder of its extracted files
+#       # scanners: ['3T_SiteA']                # each patient is drawn from one; all at field_t
+#       # repeat: 1                             # which of its repeat scans
+#       field_t: 3.0                            # equal to scanner_twin.field_t
+#       train: ['Sub1']                         # people; none may be in two sets
+#       probe: ['Sub2']
+#       heldout: ['Sub3']
+#       slices: [28, 40]                        # axial slices a patient is drawn from
+#       slice_mm: 6.0
+#       layers: 3                               # source slices averaged as signals; they must fill slice_mm
+#       adc: false                              # true: {map} also takes ADC, in mm^2/s
+#     labelled:                                 # required by brain/labelled or knee/labelled: label volumes of your own; item: scan, session, stack or volume
+#       pattern: '/data/heads/{subject}.nii.gz'
+#       names: {0: 'background', 1: 'csf', 2: 'cortical_grey', 3: 'white_matter', 4: 'fat', 5: 'gas'}   # number in the files: tissue
+#       values: {fat: {t1_ms: 380, t2_ms: 70, pd: 0.9, adc_mm2_s: 0.0}}   # optional, in place of the library's
+#       train: ['a']                            # subjects of each set
+#       probe: ['b']
+#       heldout: ['c']
+#       slice_z_mm: [-20.0, 20.0]               # heights drawn from, up from the middle of the brain
+#       slice_mm: 5.0                           # that of the files
+#     head:                                     # required by brain/head: T1-weighted volumes with the scalp on
+#       pattern: '/data/t1w/{subject}.nii.gz'
+#       train: ['a']                            # subjects of each set
+#       probe: ['b']
+#       heldout: ['c']
+#       below_top_mm: [30.0, 60.0]              # depths drawn from, down from the top of the brain
+#       slice_mm: 5.0
+#       grey: 0.76                              # brightness in the volumes, white matter at 1
+#       fluid: 0.40
+#       values: {fat: {t1_ms: 380, t2_ms: 70, pd: 0.9, adc_mm2_s: 0.0}}   # optional, in place of the library's
+#     scan:                                     # required by brain/scan and knee/scan; not beside measured
+#       object: 'labels'                        # options: 'frozen', 'labels', 'fit'
+#       field_t: 0.3                            # field of the source scans; others are left out
+#       sources:                                # per anatomy: manifest, or root and profile
+#         # keys of one anatomy, e.g. brain: {manifest: ...}
+#         manifest: 'data/manifests/v1/m4raw_multicoil_train_slicechunked.json'
+#         root: null
+#         profile: null
+#         contrast_key: 'manifest'            # options: 'manifest', 'acquisition'
+#         contrasts:                          # the protocol that made each contrast
+#           # {T1: {family: 'spin_echo', tr_ms: 500, te_ms: 18.4}}
+#           family: 'spin_echo'               # options: 'spin_echo', 'gradient_echo', 'inversion_recovery', 'fast_spin_echo'
+#       probe_fraction: 0.1                     # shares of the people, split by subject
+#       heldout_fraction: 0.1
+#       slices: [4, 13]
+#       slice_mm: 5.0
+#       labels:                                 # object: labels only
+#         source: 'clustering'                  # options: 'files', 'clustering', 'model'
+#         contrast: 'T1'
+#         order: ['csf', 'cortical_grey', 'white_matter']   # clustering: dim to bright
+#         pattern: null                         # files: NIfTI (row, column, slice) of {subject_id} or {file_id}
+#         names: null                           # files, model: tissue per label value or channel
+#         model_type: null                      # model: registry name
+#         checkpoint: null
+#         sha256: null
+#         training_people: null
+#       tissue_values: null                     # labels: {tissue: {t1_ms, t2_ms}}; null: tissue table
+#       fit_noise_fraction: null                # fit: noise per component over the 99th percentile
+#       fit_max_undetermined: null              # fit: refuse an object with more of the head undetermined
+#       fit_limits: null                        # fit: {max_relative_std: 0.5, max_misfit: 9.0, min_signal: 0.05, max_density: 2.0}
+#     train_patients: 64                        # per patient class
+#     probe_patients: 2                         # feed the condition controller
+#     heldout_patients: 4                       # reported only
+#     epoch_items: 256
 #   flow_synthetic:
 #     sampling_pattern: 'kt_vd_gaussian'       # options: 'kt_vd_gaussian'
 #   staging:
 #     when_full_after_evict: 'read_in_place'   # options: 'raise', 'read_in_place'
 #     when_full: 'evict'                       # options: 'evict', 'raise', 'read_in_place'
 #     mode: 'off'                              # options: 'off', 'node_local'
+#     when: 'before'                           # options: 'before', 'during' (read with mode: node_local)
 #   nufft_backend: 'native'                    # options: 'native', 'cuda'
 
 # ============================================================================
@@ -583,7 +1219,7 @@ model:
   out_channels: 2
   base_channels: 64
   depth: 4
-  spatial_dims: 2                  # options: 2, 3
+  spatial_dims: 2                  # options: '2', '3'
   input_type: 'image'              # options: 'image', 'kspace', 'sinogram', 'frequency'
   output_activation: null
   target_domain: null
@@ -669,10 +1305,15 @@ training:
 #   certified_robustness:
 #     attack_norm: 'linf'                        # options: 'linf', 'l2'
 #     num_smooth_samples: 32             # Monte-Carlo draws per input for certified_radius
+#   beltrami_epi_distortion:                    # strategy BeltramiEPIDistortionStrategy
+#     # t_esp is seconds, or batch: as the sequence of scanner_twin item series played it
+#     t_esp: 0.0005                             # options: 'batch'
+#     lambda_mu: 0.01
 #   cycle_bloch:
 #     b1_plus: 'off'                             # options: 'off', 'estimated'
 #     backward_model: 'bloch_fixed'              # options: 'bloch_fixed', 'ulf_forward', 'epg_tse'
 #     cycle_criterion: 'l1'                      # options: 'l1', 'l2'
+#     cycle_reduction: 'mean'                    # options: 'mean', 'sum'
 #     segmenter_backend: 'none'                  # options: 'none', 'label_dice'
 #   diffusion:
 #     cross_modal:
@@ -754,22 +1395,69 @@ training:
 #               mode: 'default'                  # options: 'default', 'reduce-overhead', 'max-autotune', 'max-autotune-no-cudagraphs'
 #   perfusion_kinetic:
 #     parameter_activation: 'softplus'           # options: 'softplus', 'none'
+#   degradation_policy:              # which degradations give a volume the target's measured quality
+#     axes: [complex_gaussian, resolution_snr]   # DEGRADATION_REGISTRY axes, applied in this order
+#     attributes: [tenengrad_variance, laplacian_variance]   # registered no-reference metrics
+#     # physical range per axis, e.g. {complex_gaussian: {start: 40.0, end: 10.0}}; default: the declared one
+#     severity_axes: {}
+#       schedule: 'linear'                       # options: 'linear', 'polynomial', 'exponential', 'step', 'power_law', 'log'
+#     method: 'policy_gradient'                  # options: 'policy_gradient', 'regression'
+#     # method 'regression' needs target 'simulated'
+#     target: 'batch'                            # options: 'batch', 'simulated'
+#     samples: 4                                 # chains tried per volume per step
+#     step_cost: 0.01                            # reward taken off per axis on
+#     entropy: 0.01
+#     intensity_percentile: 99.0
 #   quality_matching:
+#     picker:                                    # who picks each synthesised volume's chain
+#       name: 'fixed'                            # options: 'fixed', 'search', 'regression', 'policy'
+#       checkpoint: null                         # required by 'regression' and 'policy'
+#       training_people: 'record'                # options: 'record', 'unknown'
+#       hidden: 64
+#       severity_axes: {}                        # as the network was trained with
+#         schedule: 'linear'                     # options: 'linear', 'polynomial', 'exponential', 'step', 'power_law', 'log'
+#     contrast_step:                             # off unless set; converter contrast before the pick
+#       people: 'people.json'                    # rows of {name, t1w, t2w, labels, split}
+#       protocol: 'hyperfine_rc8_axial'
+#       contrast: 'T1w'                          # options: 'T1w', 'T2w'
+#     axes:                                      # degradation axes in application order; an entry may be a frozen network:
+#       - converter: null                        # options: 'gan', 'diffusion', 'unrolled'; fills in the fields not given
+#         model: 'modl_ulf'                      # any registered model name
+#         checkpoint: null                       # required: file or run directory
+#         part: 'generator'
+#         sha256: null                           # expected sha256 of the file
+#         model_kwargs: {}
+#         provides: ['contrast']                 # options: 'noise', 'resolution', 'contrast', 'geometry'; an axis changing the same raises
+#         trainable: false                       # only false: the chain fit has no gradient
+#         training_people: 'record'              # options: 'record', 'unknown'
+#         runner: 'forward'                      # options: 'forward', 'field_bridge'
+#         runner_kwargs: {}                      # field_bridge: source_t, target_t, n_steps, sigma_bridge
+#         percentile: 99.0                       # input scale, as in training
+#         batch_size: 16
+#         contrast: null                         # what the weights are for; must agree with the checkpoint's record
+#         protocol: null
+#       - 't2star_blur'
 #     target:
 #       pair_layout: 'field_keyed'               # options: 'field_keyed', 'explicit'
 #       pairing: 'unpaired'                      # options: 'paired', 'unpaired'
 #       source: 'cohort'                         # options: 'cohort', 'literal'
 #     method: 'differential_evolution'           # options: 'differential_evolution', 'nelder_mead'
+#     match_spacing: false
+#     spacing_resample:                          # needs match_spacing: true
+#       method: 'area'                           # options: 'area', 'kspace'
 #     enable_acquisition_prior: null     # derive the noise axis warm start from ISMRMRD acquisition parameters; needs target.source 'cohort'
 #   recoverability_vib:
 #     rate_reduction: 'sum'                      # options: 'sum', 'mean_per_dim'
 #   se3_equivariant_navigator:
 #     group: 'SE3'                               # options: 'SO3', 'SE3'
+#     equivariance_reduction: 'mean'             # options: 'mean', 'sum'
 #   ssdu:
 #     split_density: 'uniform'                 # options: 'uniform', 'gaussian'
 #     noise_model: 'gaussian_kspace'             # options: 'gaussian_kspace', 'ncchi_magnitude'
 #     noise_std_source: 'declared'               # options: 'declared', 'self_calibrated'
 #     noise_covariance: 'white'                  # options: 'white', 'committed_m4raw'
+#     earlier_scan:
+#       scans: 1                                 # options: 1, 2
 #   trajectory_recon:
 #     trajectory_units: 'cycles_per_fov'         # options: 'cycles_per_fov'
 #   twin_dps:
@@ -794,6 +1482,11 @@ training:
   #   phase_schedule: null              # ProGAN phase boundaries (list[int])
   #   progan_gradient_penalty_lambda: 10.0
   #   beta_tc_weight: 1.0
+  #
+  # segmentation:                       # SegmentationStrategy (docs/segmentation.rst)
+  #   input_normalization: 'zscore'     # options: 'zscore', 'none'
+  #   class_names: null                 # one name per model.out_channels
+  #   fold_frames: false                # each input channel is an image of its own (a cine)
   #
   # pnp:                                # Plug-and-play denoiser strategy
   #   enabled: false
@@ -820,7 +1513,106 @@ training:
   #   parameters: []
   #   uncertainty_weighting: true
   #   bloch_consistency_lambda: 0.5
+  #   contrast_weight: 0.0             # L1 on the network's own contrasts (needs one that returns them)
   #   n_contrasts: 3
+  #   likelihood: 'none'               # options: 'none', 'gaussian', 'laplace'
+  #   contrast_dropout: 0.0            # probability of withholding each contrast of a session
+  #   scan_agent:                      # learn which scan a SIMULATED patient gets next
+  #     actions: 'menu'                # options: 'menu', 'settings'
+  #     state: 'counts'                # options: 'counts', 'settings'
+  #     algorithm:
+  #       name: 'ppo'                  # options: 'contextual_bandit', 'reinforce', 'ppo'
+  #       optimizer: {type: 'adam', learning_rate: 0.0003, weight_decay: 0.0}
+  #       entropy: 0.01
+  #       value_coef: 0.5
+  #       normalise_advantage: true
+  #       gamma: 1.0                   # reinforce, ppo
+  #       gae_lambda: 0.95             # ppo
+  #       clip: 0.2                    # ppo
+  #       update_epochs: 4             # ppo
+  #     menu:
+  #       # {t1w: {scan: {tr_ms: 500, te_ms: 15}, nex: 1}, t2w: {scan: {tr_ms: 4000, te_ms: 90}}}
+  #       scan:                        # of a named entry: a protocol, as in data.scanner_twin.protocols
+  #         family: 'spin_echo'        # options: 'spin_echo', 'gradient_echo', 'balanced_ssfp', 'inversion_recovery', 'fast_spin_echo', 'echo_planar', 'spin_echo_planar', 'phase_contrast', 'radial', 'spiral', 'mprage', 'mp2rage', 'dixon', 'diffusion_echo_planar', 'steam', 'ultrashort_echo', 'zero_echo', 'fingerprinting', 'pseudo_continuous_labelling', 'late_gadolinium', 'molli', 'multislice_gradient_echo', 'multislice_spin_echo', 'multislice_echo_planar'
+  #         recon: 'gridding'          # options: 'gridding', 'least_squares' (radial, spiral)
+  #         view_order: 'radial'       # options: 'radial', 'linear'
+  #         b_axis: 'trace'            # options: 'x', 'y', 'z', 'trace'
+  #         asl: null                  # options: null, 'control', 'label'
+  #         pulses:                    # optional: play the RF pulses from their samples
+  #           excitation:                    # also tbw: 4.0, ripple_in: 0.01, ripple_out: 0.01, step_us: 10
+  #             design: 'slr'                 # options: 'slr', 'adiabatic'
+  #             phase: 'linear'               # options: 'linear', 'minimum', 'maximum'
+  #           refocusing:
+  #             design: 'slr'                 # options: 'slr', 'adiabatic'
+  #             phase: 'linear'               # options: 'linear', 'minimum', 'maximum'
+  #           inversion:                    # also bandwidth_hz: 1500, peak_hz: 1200, cutoff: 0.01 (adiabatic)
+  #             design: 'adiabatic'           # options: 'slr', 'adiabatic'
+  #             phase: 'linear'               # options: 'linear', 'minimum', 'maximum'
+  #     localiser: 't1w'
+  #     scanners: null                 # presets the policy chooses one of; null: the item's own
+  #     mapper:
+  #       checkpoint: 'runs/mapper/checkpoints/step_00004000.safetensors'
+  #       training_people: 'record'    # options: 'record', 'unknown'
+  #       sha256: null
+  #     state_outputs: []              # further mapper outputs in the state: 'lesion', 'anomaly', 'b0_hz', 'b1', 'delay_us', 'motion', 'faults'
+  #     visits:                        # null: one visit
+  #       count: 3
+  #       change_weight: 1.0
+  #       course:                      # as data.scanner_twin.course
+  #         now_days: [30, 120]
+  #         interval_days: [30, 180]
+  #         diseases:
+  #           dementia:
+  #             per_year: 'alzheimer'    # options: 'alzheimer', 'ageing'
+  #     faults: null                   # e.g. {read: ['motion', 'noise'], estimate: ['b0'], reward_weight: 0.5}
+  #     redo: false                    # one more action: discard the last scan and take it again
+  #     joint: false                   # also train the mapping network
+  #     episodes:                        # validation also writes each person's episode; {} is simulated people only
+  #       real:                          # measured people beside them; they have no true maps
+  #         rows: {t1w: 'T1', t2w: 'T2'}   # menu row to the contrast that stands for it
+  #         session_files: []            # read instead of reader.manifest
+  #         preset: null                 # simulated scanner the state names, one the policy uses; null: the first
+  #         max_items: 2                 # person-slices at most
+  #         reader:                      # as data.mixed.real_sessions
+  #           manifest: 'data/manifests/v1/m4raw_multicoil_train_slicechunked.json'
+  #           contrasts:
+  #             - {contrast: T1, protocol: t1w, flip_deg: 90}
+  #             - {contrast: T2, protocol: t2w, flip_deg: 90, ti_ms: 0}
+  #               family: 'spin_echo'      # options: 'spin_echo', 'inversion_recovery'
+  #           coil_maps_root: 'databases/m4raw/coil_maps_input_rep_acs24'
+  #           coil_maps_contrast: 'T1'
+  #           # 'all_reps_mean' is refused here: those maps hold the target
+  #           coil_maps_recipe: 'input_repetition'   # options: 'all_reps_mean', 'input_repetition'
+  #           coil_maps_missing: 'raise'   # options: 'raise', 'estimate'
+  #           line_pattern: 'equispaced'   # options: 'equispaced', 'random'
+  #           registration: 'translation'  # options: 'none', 'translation'
+  #     network:
+  #       name: 'rl_acquisition_agent'   # options: 'patch_transformer', 'rl_acquisition_agent'
+  #       image_size: 64
+  #       hidden_dim: 128
+  #     limits: {budget_s: 240.0, sar_max: null, pulse_ms: 3.0, allow_stop: true}  # sar_max: relative SAR, not W/kg
+  #     reward:
+  #       error_weight: 1.0
+  #       uncertainty_weight: 0.25
+  #       lesion_boost: 9.0
+  #       scale: 'total'               # options: 'total', 'per_minute'
+  #       kspace_weight: 0.0           # how much better the maps explain the k-space in hand; reads no truth
+  #       truth_free: false            # with error_weight: 0 and lesion_boost: 0
+  #       allow_uncertainty_only: false
+  #     baselines: ['random', 'fixed', 'best_single']   # options: 'random', 'fixed', 'greedy', 'best_single'
+  #     selection_patients: 8          # training patients best_single is chosen on
+  #     cache_mb: 1024
+  #   partial_truth: false             # skip a term where the batch lacks its truth
+  #   withheld_acquisition: []         # 'b_value', 'echo_train': columns the network reads as 0
+  #   universal:                       # further outputs; each block goes with its model_kwargs option
+  #     synthesis: {weight: 1.0, contrasts: null}
+  #     sharpening: {weight: 1.0}
+  #     errors: {weight: 1.0}
+  #     healthy: {weight: 1.0}
+  #     replay:
+  #       weight: 1.0
+  #       contrasts: null
+  #       verify: 'none'               # options: 'none', 'simulator'
   #
   # scattering_besov:                   # B-1.3 scattering-Besov detail prior (MRIxFields ->7T)
   #   lambda_scatter: 0.5              # weight of the detail prior (0 => L1-only control)
@@ -832,6 +1624,9 @@ training:
 #   disentangled_vae:
 #     inference_family: null                   # options: null, 'vae', 'disentangled'
 #     physics_source: 'fixed_t1w_64mt_3t'      # options: 'fixed_t1w_64mt_3t', 'paired_field_stamps', 'single_field'
+#     anatomy_reduction: 'mean'                # options: 'mean', 'sum'
+#   disentangled_diffusion:
+#     noise_reduction: 'mean'                  # options: 'mean', 'sum'
 #   distillation:
 #     validation_input: 'digital_twin'         # options: 'digital_twin', 'loaded'
 #   field_cold_diffusion:
@@ -880,6 +1675,13 @@ training:
 #     synthetic_paired_manifest: null        # required only when a cell has n_synthetic > 0
 #   guided_sr:
 #     reference_mode: 'random_slice'           # options: 'random_slice', 'random_slab', 'center_slice', 'center_slab'
+#     ref_consistency_reduction: 'mean'        # options: 'mean', 'sum'
+#     content_reduction: 'mean'                # options: 'mean', 'sum'
+#     adv_reduction: 'mean'                    # options: 'mean', 'sum'
+#     ssim:
+#       reduction: 'mean'                      # options: 'mean', 'sum'
+#     hfen:
+#       reduction: 'mean'                      # options: 'mean', 'sum'
 #   hardware_warp_calibration:
 #     readout_term: 'off'                      # options: 'off'
 #     artifact_path: 'warp.pt'              # required: where {coeffs, covariance, ...} is written
@@ -1019,6 +1821,7 @@ optimization:
   memory:
     enable_monitoring: false
     safety_margin: 0.8
+    peak_budget_gb: null
 
   # LR scheduling — still FLAT, but #662 is FIXED (2026-08-08). The strategy
   # alone now resolves: `lr_scheduler_strategy: cosine` with no `scheduler:`
@@ -1210,9 +2013,12 @@ validation:
     # nothing (#937); they RAISE now, so they are not listed.
     output_transform: null
     enable_image_metrics: true
+    coil_support_metrics: false   # also score inside the support of the coil maps
     measurement_maps: 'off'   # options: 'off', 'metrics'
 #     test_time_optimization:
 #       objective: 'bloch_signal'              # options: 'bloch_signal'
+#     change_probe:
+#       earlier_visit: 'reconstructed'         # options: 'reconstructed', 'full', 'full_mean'
 
   visualization:
     enabled: false
@@ -1467,6 +2273,11 @@ undersampling:
   # Minimum share of the requested budget an enforced mask may realise before
   # enforce_nested raises. Only read when enforce_nested is true.
   nested_tolerance: 0.5
+
+  # Offline per-level estimates the audit's schedule witnesses judge the ladder on
+  # (core/metrics/manifold_diagnostics.py); the forward process ignores them. A set block is
+  #   per_level: [{t: 1, delta_hat: 0.9, tau_hat: 2.4, theta_hat: 0.31}]   (theta_hat optional)
+  certification: null
 
   # Adaptive (post-hoc PILOT-style adaptive acquisition).
   adaptive:
@@ -1865,7 +2676,7 @@ parallel:
   fsdp:
     enabled: false                  # must equal (strategy == 'fsdp')
     sharding_strategy: 'full_shard' # options: 'full_shard', 'shard_grad_op', 'no_shard', 'hybrid_shard'
-    auto_wrap_policy: 'size_based'  # options: 'size_based', 'transformer_block', 'none'
+    auto_wrap_policy: 'size_based'  # options: 'size_based', 'transformer_block', 'declared_blocks', 'none'
     # REQUIRED when auto_wrap_policy is 'transformer_block'. An empty list
     # matches no module, which is what made that policy wrap nothing while
     # logging that it had sharded.
@@ -1938,6 +2749,17 @@ parallel:
 #   pre_metric: []
 #
 # diffusion: {}                # free-form dict[str, Any]; distinct from the `training.diffusion` block
+#
+# condition_controller:          # closed-loop choice of simulated acquisition conditions per epoch
+#   type: 'uniform'                            # options: 'uniform', 'adaptive'
+#   floor_share: 0.3                           # adaptive: share spread equally over cells
+#   cell_cap: 0.25                             # adaptive: largest fresh share of one cell
+#   retention_share: 0.2                       # share of an epoch replayed from earlier epochs
+#   window: 4                                  # adaptive: validation passes the slope is fitted on
+#   min_progress: 0.01                         # adaptive: a smaller absolute slope counts as 0
+#   stages:                                    # empty: every anatomy drawable from epoch 0
+#     - from_epoch: 0
+#       anatomies: ['brain']
 #
 # loss_schedule:                 # declarative loss-weight schedule; `rules:` is a LIST
 #   checkpoint_min_interval: null

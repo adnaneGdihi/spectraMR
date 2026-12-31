@@ -103,6 +103,31 @@ context owned by the GAN strategy.
 Pinned by
 :py:func:`tests.unit.test_loss_computers.TestUnifiedReconstructionLossComputer.test_declarative_mse_only_yaml_still_computes_loss_pre_warmup`.
 
+Losses a strategy trains on by itself
+=====================================
+
+Some objectives are computed inside the training step, on tensors only the step
+has: the noise of a diffusion arm, the re-measured data of equivariant imaging.
+The strategy names them in ``required_losses`` with the list each belongs to,
+and the arm declares them like any other loss:
+
+.. code-block:: yaml
+
+   losses:
+     policy: {output_domain: image}
+     image_losses:
+       - name: eps_matching
+         weight: 1.0
+         kwargs: {criterion: smooth_l1}
+       - name: ssim          # an ordinary loss, on the denoised estimate
+         weight: 0.1
+
+The entry's ``weight`` multiplies the term in the training total, and its
+``kwargs`` reach the registered loss. Each term is logged unweighted. An arm that
+leaves a required entry out is refused, by the audit
+(``required_losses_are_declared``) and at the start of a run; weight 0 turns the
+term off.
+
 One weight, one declaration surface
 ------------------------------------
 
@@ -307,14 +332,8 @@ A list entry passes constructor arguments through ``kwargs:``:
            sigma: 0.02
 
 :class:`~spectramr.config.schemas.loss.LossComponentConfig` declares exactly four
-fields — ``name``, ``weight``, ``enabled``, ``kwargs`` — and is
-``extra="ignore"``. A ``config:`` mapping in that position therefore **loads
-without error and is discarded at parse time**, so the loss is constructed with
-its own defaults while the YAML still advertises the setting. No gate catches
-this: it is not a ``RENAMES`` record, so
-``scripts/ci/check_no_legacy_config_keys.py`` cannot see it, and
-``scripts/ci/report_discarded_config_keys.py`` stops at mappings and does not
-descend into list entries.
+fields — ``name``, ``weight``, ``enabled``, ``kwargs``. A ``config:`` mapping in that
+position is refused when the file is loaded.
 
 **Do not migrate ``config:`` to ``kwargs:`` blindly.** ``LossBuilder`` merges
 the entry's kwargs over the schema-derived ones and splats the result into the
@@ -990,6 +1009,24 @@ The cross-contrast cold-diffusion arms therefore declare
 generator as ``model.model_kwargs.reference_channels`` and never enters the
 tensor the losses score, so both terms run there as on every single-contrast
 arm (#2452). The diffusion strategy refuses a stacked batch outright.
+
+
+Unit gain
+---------
+
+**Registry name:** ``unit_gain`` — **Class:** ``UnitGainLoss`` — **Domain:** ``kspace``
+
+Adds a known change :math:`\delta s_i` to the input k-space, runs the generator once more and
+penalises the share of it that is lost:
+
+.. math::
+
+   \mathcal{L}_{\mathrm{gain}} = \frac{1}{n}\sum_{i=1}^{n} (g_i - 1)^2, \qquad
+   g_i = \frac{\langle s_i,\, f(y + \delta \sum_j s_j) - f(y) \rangle}{\delta\,\lVert s_i \rVert^2}
+
+The spots sit on a grid whose offset is drawn at every step. It costs one more forward and backward,
+applies only to models that map k-space to k-space, and is not evaluated at validation, where
+``change_gain`` measures the same quantity on data the model has not seen.
 
 
 Masked k-space L2 (CoNEX)

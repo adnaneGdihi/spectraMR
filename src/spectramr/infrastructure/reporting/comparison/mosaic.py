@@ -99,14 +99,14 @@ def make(
             )
         accel = first.get("acceleration")
         tag = f"slice {i + 1}" + (f"\nR = {accel:g}" if accel is not None else "")
-        axes[2 * i][0].set_ylabel(tag, fontsize="x-small")
-        axes[2 * i + 1][1].set_ylabel("|error|", fontsize="x-small")
+        axes[2 * i][0].set_ylabel(tag, fontsize="small")
+        axes[2 * i + 1][1].set_ylabel("|error|", fontsize="small")
         fig.colorbar(artist, ax=axes[2 * i + 1, 1:].tolist(), shrink=0.9, pad=0.01, aspect=12)
     size = "small" if k <= 7 else "x-small"
     points = FontProperties(size=size).get_size_in_points()
     chars = max(6, int(width / k * 72 / (points * 0.6)))
     for j, lab in enumerate(["reference", *labels]):
-        axes[0][j].set_title(textwrap.fill(lab.replace("_", " "), chars), fontsize=size)
+        axes[0][j].set_title(textwrap.fill(lab.replace("_", " "), chars), fontsize=size, loc="center")
     steps = sorted(set(arms.steps.values()))
     where = (
         f"validation step {steps[0]}" if len(steps) == 1 else f"each arm at its {arms.view} step"

@@ -2,25 +2,13 @@
 
 from __future__ import annotations
 
-import warnings
-
 import pytest
 import torch
 
+from spectramr.models.construction.construct import construct_generator
 from spectramr.models.generators.cross_field_fm import CrossFieldFM
 
 _TINY = {"base_channels": 8, "depths": (1, 2), "num_heads": (1, 2), "window_size": 4}
-
-
-def _factory():
-    from spectramr.models.init_registry import populate_model_registry
-
-    populate_model_registry()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        from spectramr.models.factories.model_factory import ModelFactory
-
-        return ModelFactory()
 
 
 def _judge_refuses(model_type: str, key: str, value: object) -> str:
@@ -44,7 +32,7 @@ def test_registry_builds_the_real_model_and_refuses_an_unread_knob() -> None:
     from spectramr.models.registry import MODEL_REGISTRY
 
     kw = {**_TINY, "field_conditioning_dim": 8}
-    model = _factory().create_generator(
+    model = construct_generator(
         model_type="cross_field_fm",
         in_channels=1,
         out_channels=1,
@@ -58,7 +46,7 @@ def test_registry_builds_the_real_model_and_refuses_an_unread_knob() -> None:
     # The judge refuses the key from the arm's settings; the constructor refuses it again.
     assert "bottomley_alpha" in _judge_refuses("cross_field_fm", "bottomley_alpha", {"csf": 0.05})
     with pytest.raises(TypeError, match="bottomley_alpha"):
-        _factory().create_generator(
+        construct_generator(
             model_type="cross_field_fm",
             in_channels=1,
             out_channels=1,

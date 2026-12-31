@@ -322,7 +322,7 @@ class SwinKANGenerator(nn.Module):
             nn.ConvTranspose2d(embedding_dim * 4, embedding_dim, 4, 4),
             nn.InstanceNorm2d(embedding_dim),
             nn.GELU(),
-            nn.ConvTranspose2d(embedding_dim, in_chans, 3, 3, padding=1),
+            nn.ConvTranspose2d(embedding_dim, num_classes, 3, 3, padding=1),
             nn.Tanh(),
         )
         self.final_upsample = lambda x: F.interpolate(
@@ -333,8 +333,9 @@ class SwinKANGenerator(nn.Module):
         )
 
     def forward(self, x):
-        H, W = x.shape[2] // 4, x.shape[3] // 4
-        x = self.patch_embed(x)
+        x = self.patch_embed[0](x)
+        H, W = x.shape[2:]
+        x = self.patch_embed[2](self.patch_embed[1](x))
         x = self.pos_drop(x)
 
         for layer in self.layers:

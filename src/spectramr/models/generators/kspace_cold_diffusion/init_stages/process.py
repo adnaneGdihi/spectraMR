@@ -10,7 +10,7 @@ from spectramr.infrastructure.physics.dc_plan import (
     reverse_dc_method,
 )
 from spectramr.models.constants import DEFAULT_DIFFUSION_TIMESTEPS
-from spectramr.models.factories.child_builder import build_child
+from spectramr.models.construction.child_builder import build_child
 from spectramr.models.generators.kspace_cold_diffusion_params import validate_generator_kwargs
 from spectramr.models.generators.reference_conditioning import (
     resolve_reference_channels,

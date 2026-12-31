@@ -169,6 +169,17 @@ class ChannelTraitSupport:
         # unconditionally, so membership IS the answer there.
         return True
 
+    @staticmethod
+    def _channels_per_virtual_coil(model_type: str | None) -> int:
+        """1 for a network that counts complex coil images, else 2 (real and imaginary)."""
+        from spectramr.models.registry import get_model_class
+
+        try:
+            cls = get_model_class(str(model_type))
+        except (KeyError, ValueError):
+            return 2  # an unknown model_type is another check's finding
+        return 1 if getattr(cls, "counts_complex_coils", False) is True else 2
+
     # Training strategies whose ``_forward_model`` UNCONDITIONALLY promotes the
     # image input to complex64 and real-stacks it ([B, C, H, W] complex →
     # [B, 2C, H, W] real) before the generator's nn.Conv2d. For a 1-channel

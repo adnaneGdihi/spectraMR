@@ -4,7 +4,7 @@ and the entry/exit precision boundary around the members (``precision_bounded_ap
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -12,6 +12,9 @@ import torch
 from spectramr.core import snapshot_trace
 from spectramr.data import chain_precision
 from spectramr.data.precision import active_precision
+
+#: The stage that stands for those a snapshot may not show.
+WITHHELD = "withheld"
 
 
 def plane(t: torch.Tensor) -> torch.Tensor:
@@ -56,9 +59,24 @@ def keep_changed(
     return settle
 
 
+def withheld(members: Sequence[Any]) -> int:
+    """How many of ``members`` a snapshot may not show: up to the last that removes a face."""
+    at = (i for i, m in enumerate(members) if getattr(m, "removes_face", False))
+    return max(at, default=-1) + 1
+
+
+def record_withheld(members: Sequence[Any]) -> int:
+    """``withheld(members)``, stated in the trace before any of them runs: a trace is written even
+    when its sample fails, and what was recorded before this stage is dropped from it."""
+    if n := withheld(members):
+        last = f"{n - 1:02d}_{type(members[n - 1]).__name__}"
+        snapshot_trace.record("loader", WITHHELD, {}, params={"until_after": last})
+    return n
+
+
 def record_members(
     subject: Any,
-    members: Iterable[Any],
+    members: Sequence[Any],
     apply: Callable[[Any, Any], Any],
     tensors_of: Callable[[Any], dict[str, torch.Tensor]],
 ) -> Any:
@@ -66,10 +84,14 @@ def record_members(
 
     The by-content change test runs on the snapshot writer thread (``settle``), so the step
     pays only the clones; each member's full-size clone is held until the writer settles.
+    A trace is written to disk, so it starts after the last member that removes a face.
     """
+    first = record_withheld(members)
+    for member in members[:first]:
+        subject = apply(member, subject)
     before = _snapshot(tensors_of(subject))
     snapshot_trace.record("loader", "dataset_output", {k: plane(v) for k, v in before.items()})
-    for i, member in enumerate(members):
+    for i, member in enumerate(members[first:], first):
         subject = apply(member, subject)
         now = _snapshot(tensors_of(subject))
         snapshot_trace.record(

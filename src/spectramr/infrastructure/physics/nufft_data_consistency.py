@@ -11,9 +11,12 @@ a per-sample mask ``m`` over the ``N`` trajectory points. Three updates of an im
     onto ``{A_m x = y}``; the first iterate is the density-compensated adjoint. A fixed
     step count keeps it free of host syncs (non-negotiable 9).
 ``gradient``
-    One Landweber step ``x - (step / ||A^H W A||) A^H W m (A x - y)``. The normaliser makes
-    ``step: 1`` the stability limit on every trajectory: torchkbnufft's pair is not
-    unit-gain (``||A^H W A|| = 2.2e3`` for a 1024-point spiral onto 32x32).
+    One Landweber step ``x - (step / ||A^H W A||) A^H W m (A x - y)``, stable below
+    ``step: 2`` on every trajectory: torchkbnufft's pair is not unit-gain
+    (``||A^H W A|| = 2.2e3`` for a 1024-point spiral onto 32x32). The norm is estimated up to
+    11 % too small, so keep ``step`` below 1.7. It belongs to one trajectory and one set of
+    density weights: others with as many samples give NaN, because telling them apart on the
+    host would cost a sync per step.
 ``replace``
     Blend in the sample domain, then ``A^H W``. Approximate: ``A A^H W`` is not the identity,
     and on a 128x128 spiral the round trip corrupts the samples by 85% at 54x the cost of
@@ -159,7 +162,6 @@ class NonCartesianDataConsistency(nn.Module):
     """
     IS_PHYSICS_MODULE: ClassVar[bool] = True
 
-
     #: Recorded as a ``post`` stage of the debug snapshot (``snapshot.hooks``).
     snapshot_stage: ClassVar[str] = "post"
 
@@ -193,33 +195,43 @@ class NonCartesianDataConsistency(nn.Module):
         if self.step_size is None:
             self.register_buffer("_step_const", torch.tensor(float(step_size)))
         self.register_load_state_dict_pre_hook(_promote_scalar_step)
-        # Estimated once per (N, device, dtype): two NUFFTs and a host sync (non-negotiable 9).
-        self._gram_norm: dict[tuple[int, str, torch.dtype], float] = {}
+        # Estimated once per (N, weight rows, device, dtype): 16 NUFFTs and a host sync.
+        self._gram_norm: dict[tuple[int, int, str, torch.dtype], float] = {}
+        self._gram_of: dict[tuple[int, int, str, torch.dtype], tuple[Tensor, Tensor]] = {}
         # One seed for every copy of a layer (EMA, each rank): the same Gram scale.
         self._power_seed = fixed_seed("power_iteration")
 
     def _step(self) -> Tensor:
         return self.step_size if self.step_size is not None else self._step_const
 
-    def _gram_scale(self, trajectory: Tensor, weights: Tensor, like: Tensor) -> float:
-        """Spectral norm of ``A^H W A`` by a seeded power iteration, cached."""
-        key = (trajectory.shape[-1], str(like.device), like.dtype)
+    def _normalised_step(self, trajectory: Tensor, weights: Tensor, like: Tensor) -> Tensor:
+        """The step over the Gram norm; NaN where the norm is another trajectory's."""
+        if weights.stride(0) == 0:  # one set of weights, expanded over the batch
+            weights = weights[:1]
+        key = (trajectory.shape[-1], weights.shape[0], str(like.device), like.dtype)
+        step = self._step() / self._gram_scale(key, trajectory, weights, like)
+        seen_trajectory, seen_weights = self._gram_of[key]
+        same = (seen_trajectory == trajectory).all() & (seen_weights == weights).all()
+        return torch.where(same, step, torch.nan)
+
+    def _gram_scale(self, key: tuple, trajectory: Tensor, weights: Tensor, like: Tensor) -> float:
+        """Spectral norm of ``A^H W A`` by a seeded power iteration, cached: the largest over
+        the rows of ``weights``."""
         if key in self._gram_norm:
             return self._gram_norm[key]
+        self._gram_of[key] = (trajectory.detach().clone(), weights.detach().clone())
         with torch.no_grad():
             generator = generator_from_seed(self._power_seed)
             v = torch.randn(1, 1, *self.im_size, dtype=torch.complex64, generator=generator)
             v = v.to(device=like.device, dtype=like.dtype)
-            v = v / v.abs().norm()
+            v = (v / v.abs().norm()).expand(weights.shape[0], -1, -1, -1)
             for _ in range(8):
                 av = self.operator.forward_project(v, trajectory)
-                v = self.operator.adjoint_project(av * weights[:1, :1], trajectory)
-                norm = v.abs().norm()
-                if norm <= 0:
-                    return 1.0
-                v = v / norm
-            estimate = float(norm)
-        self._gram_norm[key] = max(estimate, 1e-12)
+                v = self.operator.adjoint_project(av * weights, trajectory)
+                norm = torch.linalg.vector_norm(v, dim=(1, 2, 3), keepdim=True)
+                v = v / norm.clamp_min(_TINY)
+            estimate = float(norm.max())
+        self._gram_norm[key] = estimate if estimate > 0 else 1.0
         return self._gram_norm[key]
 
     def forward(
@@ -273,7 +285,7 @@ class NonCartesianDataConsistency(nn.Module):
         predicted = self.operator.forward_project(image, trajectory)
         if self.mode == "gradient":
             residual = (predicted - measured_samples) * mask * weights
-            step = (self._step() / self._gram_scale(trajectory, weights, image)).to(image.dtype)
+            step = self._normalised_step(trajectory, weights, image).to(image.dtype)
             return image - step * self.operator.adjoint_project(residual, trajectory)
         blended = (1.0 - self.lambda_dc) * predicted + self.lambda_dc * measured_samples
         return self.operator.adjoint_project(

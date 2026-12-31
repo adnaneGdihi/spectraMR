@@ -51,7 +51,7 @@ def _settings(model_type: str, gan: dict | None):
     from spectramr.config.settings import TrainingSettings
 
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+        data={"loader": {"batch_size": 2}},
         model={"model_type": model_type, "in_channels": 1, "out_channels": 1},
         optimization={"optimizer": {"learning_rate": 1e-2}},
         logging={},
@@ -104,7 +104,7 @@ def _build(which: str):
     gan = {
         "cyclegan": {"lambda_cycle": 10.0, "lambda_identity": 0.5, **lsgan},
         "cut": dict(lsgan),
-        "stargan_v2": {"lambda_style": 1.0, "lambda_diversity": 1.0, "lambda_cycle": 1.0},
+        "stargan_v2": {"lambda_adv": 1.0, "lambda_style": 1.0, "lambda_diversity": 1.0, "lambda_cycle": 1.0},
         "privileged_learning": None,
     }[which]
     model_type = {"privileged_learning": "unet", "stargan_v2": "stargan_v2_generator"}.get(
@@ -167,10 +167,13 @@ def _bootstrap_container(log_dir: str) -> None:
 def _run(rank: int, store: str, which: str, out_dir: str) -> None:
     import torch.distributed as dist
 
+    from spectramr.core.seeding import SeedPlan, install_plan
+
     dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=WORLD)
     try:
         _bootstrap_container(out_dir)
         torch.manual_seed(0)  # identical initialisation on both ranks
+        install_plan(SeedPlan(master=0))  # spawned ranks do not inherit the conftest plan
         strategy = _build(which)
         for _ in range(2):
             _iterate(strategy, which, _batch(rank))

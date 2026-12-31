@@ -59,7 +59,7 @@ def test_every_dispatchable_route_has_an_entry() -> None:
 
 def test_no_file_routes_are_declared_not_skipped() -> None:
     no_files = {k for k, v in sr.ROUTE_STAGING.items() if isinstance(v, sr.NoFiles)}
-    assert no_files == {"synthetic", "pde_synthetic", "flow_synthetic"}
+    assert no_files == {"synthetic", "pde_synthetic", "flow_synthetic", "scanner_twin"}
 
 
 def test_stage_records_off_returns_records_unchanged_without_copying(
@@ -68,7 +68,7 @@ def test_stage_records_off_returns_records_unchanged_without_copying(
     def boom(*a, **k):
         raise AssertionError("mode off must not copy")
 
-    monkeypatch.setattr(sr, "stage_files", boom)
+    monkeypatch.setattr(sr, "stage_sources", boom)
     src = _nifti(tmp_path / "in" / "a.nii.gz")
     recs = [{"primary_path": str(src)}]
     (out,) = sr.stage_records(_stage_cfg(tmp_path, mode="off"), "nifti", recs)

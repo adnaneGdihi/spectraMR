@@ -15,10 +15,14 @@ from __future__ import annotations
 import pytest
 import torch
 
+from spectramr.infrastructure.physics import magnus_exponential
+from spectramr.infrastructure.physics.degradation_generators import build_generators
 from spectramr.infrastructure.physics.magnus_exponential import (
     LinearOperator,
+    assemble_omega,
     bch_two_term,
     commutator,
+    dense_matrix,
     expm_multiply,
 )
 
@@ -65,6 +69,81 @@ def test_squaring_and_no_squaring_agree_for_moderate_norm() -> None:
     )
     exact = torch.exp(diag) * x
     assert (y_scaled - exact).abs().max() / exact.abs().max() < 1e-4
+
+
+@pytest.mark.parametrize("krylov_dim", [10, 30])
+@pytest.mark.parametrize(
+    "diag",
+    [-torch.arange(64.0) * 200 / 63, 1j * torch.linspace(0, 100, 64)],
+    ids=["decay", "rotation"],
+)
+def test_an_operand_that_hides_the_norm_still_gives_the_exponential(diag, krylov_dim) -> None:
+    """``||op x|| / ||x||`` is 3.3 and 1.7 here against norms of 200 and 100; the squarings
+    that this chose left errors of 5e-3 and 1.2e-2."""
+    diag = diag.to(torch.complex64)[None]
+    x = torch.full((1, 64), 1e-3, dtype=torch.complex64)
+    x[0, 1] += 1
+    y = expm_multiply(_diag_operator(diag), x, krylov_dim=krylov_dim)
+    exact = torch.exp(diag) * x
+    assert torch.linalg.vector_norm(y - exact) < 3e-5 * torch.linalg.vector_norm(exact)
+
+
+def test_an_exponential_out_of_reach_is_refused() -> None:
+    diag = 1j * torch.linspace(0, 1e5, 64)[None].to(torch.complex64)
+    x = torch.ones(1, 64, dtype=torch.complex64)
+    with pytest.raises(ArithmeticError, match="256 factors of dimension 5"):
+        expm_multiply(_diag_operator(diag), x, krylov_dim=5)
+
+
+_MODES = ("motion_rigid", "bias_field_multiplicative", "b0_phase", "gibbs_truncation")
+
+
+def _operator_id(severity: float, dtype: torch.dtype = torch.complex64) -> LinearOperator:
+    """The order-2 generator of the operator_id arm on a 16 x 16 image."""
+    generators, _, _ = build_generators(_MODES, 16, 16, dtype=dtype)
+    real = torch.empty(0, dtype=dtype).real.dtype
+    return assemble_omega(generators, torch.full((1, 4), severity, dtype=real), order=2)
+
+
+def _image(seed: int = 0) -> torch.Tensor:
+    return torch.randn(
+        1, 1, 16, 16, dtype=torch.complex64, generator=torch.Generator().manual_seed(seed)
+    )
+
+
+def test_a_result_whose_square_leaves_float32_is_still_right() -> None:
+    """At severity 10 the image reaches 1e31: it fits float32, its squared norm does not (NaN)."""
+    y = expm_multiply(_operator_id(10.0), _image())
+    exact = dense_matrix(_operator_id(10.0, torch.complex128), (1, 16, 16)).matrix_exp()
+    exact = (exact @ _image().to(torch.complex128).reshape(-1)).reshape(1, 1, 16, 16)
+    assert exact.abs().max() > 1e25
+    assert torch.linalg.vector_norm(y - exact) < 1e-4 * torch.linalg.vector_norm(exact)
+
+
+@pytest.mark.parametrize("severity", [12.0, 24.0])
+def test_a_result_outside_float32_is_refused(severity: float) -> None:
+    """The exact image holds 1e51 at severity 12."""
+    with pytest.raises(ArithmeticError, match=r"leaves the range of torch\.complex64"):
+        expm_multiply(_operator_id(severity), _image())
+
+
+def test_an_operand_or_operator_that_is_not_finite_is_refused() -> None:
+    x = _image()
+    with pytest.raises(ArithmeticError, match="NaN or Inf"):
+        expm_multiply(_operator_id(1.0), torch.full_like(x, torch.nan))
+    with pytest.raises(ArithmeticError, match="NaN or Inf"):
+        expm_multiply(_operator_id(torch.nan), x)
+
+
+def test_the_wide_norm_keeps_the_bits_of_the_plain_norm() -> None:
+    x = torch.cat([_image(0) * scale for scale in (0.0, 1e-20, 1.0, 1e12, 1e17)])
+    a, b = x.clone().requires_grad_(), x.clone().requires_grad_()
+    plain, wide = magnus_exponential._norm(a), magnus_exponential._wide_norm(b)
+    assert torch.equal(plain, wide)
+    weights = torch.tensor([0.0, 1.0, 1.0, 1.0, 1.0])
+    grads = [torch.autograd.grad((n * weights).sum(), v)[0][1:] for n, v in ((plain, a), (wide, b))]
+    assert torch.equal(*grads)
+    assert torch.allclose(magnus_exponential._wide_norm(x[2:3] * 1e30), plain[2] * 1e30)
 
 
 @pytest.mark.parametrize(("order", "calls"), [(1, 1), (2, 2), (3, 4)])

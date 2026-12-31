@@ -11,7 +11,7 @@ Models
 - ``cascade_residual``: Cascaded residual blocks for iterative correction
 - ``cin_unet``: Conditional Instance Normalization U-Net
 - ``cross_attention_fusion``: Cross-attention multi-modal fusion network
-- ``deep_unfolding``: Learned ADMM / deep unfolding network
+- ``deep_unfolding``: Unrolled proximal gradient on the measured k-space
 - ``learned_dictionary``: LISTA (unrolled sparse coding) network
 - ``pinn_mri``: Physics-Informed Neural Network for MRI
 - ``variational_network``: Variational Network (VarNet)
@@ -26,6 +26,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.models.blocks.attention_domains import (
+    complex_to_interleaved,
+    interleaved_to_complex,
+)
 from spectramr.models.blocks.conv_bn import DoubleConvBNReLU
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
@@ -269,7 +274,7 @@ class CascadeResidualGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         identity = x
         h = self.stem(x)
         for cascade in self.cascades:
-            h = h + cascade(h)  # residual cascade connection
+            h = cascade(h)  # its blocks are residual already; a second skip doubles h
         out = self.head(h)
         return out + identity  # global residual
 
@@ -462,14 +467,20 @@ class _ProximalBlock(nn.Module):
 
 @register_model(name="deep_unfolding", training_mode="reconstruction")
 class DeepUnfoldingGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
-    """Deep unfolding network (learned ADMM).
+    r"""Deep unfolding network: unrolled proximal gradient with learned prox blocks.
 
-    Unrolls N iterations of the proximal gradient descent algorithm
-    with learnable step sizes and proximal operators. Each iteration:
-        x_{n+1} = prox_theta(x_n - eta * grad)
+    Starting at the zero-filled image ``x_0``, iteration ``n`` applies the learned prox and
+    then a gradient step on the measured k-space ``y`` with a learned step size:
+
+    .. math::
+
+        z = \mathrm{prox}_n(x_n), \qquad x_{n+1} = z - \eta_n F^H M (M F z - y)
+
+    The gradient follows the prox because at ``x_0`` it is zero. ``y`` defaults to the
+    masked k-space of the input and ``M`` to a full mask.
 
     Args:
-        in_channels: Input channels.
+        in_channels: Re/Im interleaved channels when even, one real image when odd.
         out_channels: Output channels.
         num_cascades: Number of unrolled iterations.
         learnable_step_size: Always on in this network; ``False`` is refused.
@@ -511,14 +522,36 @@ class DeepUnfoldingGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
     def name(self) -> str:
         return "deep_unfolding"
 
-    def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        kspace_measured: torch.Tensor | None = None,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        interleaved = x.shape[1] % 2 == 0
+
+        def as_complex(u: torch.Tensor) -> torch.Tensor:
+            return interleaved_to_complex(u) if interleaved else torch.complex(u, u.new_zeros(()))
+
+        sampled = 1.0 if mask is None else mask.to(x.dtype)
+        if kspace_measured is None:
+            measured = fft2c(as_complex(x))
+        elif kspace_measured.is_complex():
+            measured = kspace_measured
+        else:
+            measured = interleaved_to_complex(kspace_measured)
+        coils = x.shape[1] // 2 if interleaved else x.shape[1]
+        if measured.shape != (x.shape[0], coils, *x.shape[2:]):
+            raise ValueError(
+                f"deep_unfolding: k-space {tuple(measured.shape)} is not the measurement of an "
+                f"image of {coils} complex channel(s) on the grid of {tuple(x.shape)}."
+            )
+        measured = sampled * measured
         x_cur = x
-        for i in range(self.num_iterations):
-            # Gradient step (simplified: gradient of ||Ax - y||^2 ≈ x - input)
-            grad = x_cur - x
-            x_cur = x_cur - self.step_sizes[i] * grad
-            # Proximal step (learned denoiser)
-            x_cur = self.prox_blocks[i](x_cur)
+        for step, prox in zip(self.step_sizes, self.prox_blocks, strict=True):
+            z = prox(x_cur)
+            grad = ifft2c(sampled * (sampled * fft2c(as_complex(z)) - measured))
+            x_cur = z - step * (complex_to_interleaved(grad) if interleaved else grad.real)
         return self.output_proj(x_cur)
 
 
@@ -626,6 +659,9 @@ class PINNMRIGenerator(_VFGeneratorMixin, IGenerator, nn.Module):
         hidden_dim: Hidden dimension width.
         omega_0: Frequency of sinusoidal activation.
     """
+
+    #: Read by ``_is_implicit_model``: the class name alone would swap the image for a grid.
+    takes_image_input = True
 
     def __init__(
         self,

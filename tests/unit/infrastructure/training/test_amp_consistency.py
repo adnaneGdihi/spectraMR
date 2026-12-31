@@ -388,7 +388,6 @@ class TestAMPBestPractices:
         """Test .item() is not called during training (blocks GPU)."""
         # This is a structural test (checked via code review)
         # Real validation: grep for .item() in strategy train_step methods
-        # See: gradient_stability.py lines 266-285 for proper deferred sync
         pass
 
     def test_optimizer_zero_grad_uses_set_to_none(self, device):

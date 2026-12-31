@@ -23,13 +23,21 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
-from spectramr.infrastructure.reporting.style import save_plot, use_default_style
+from spectramr.infrastructure.reporting.legend import (
+    arm_palette,
+    collect_handles,
+    reserve_legend_space,
+    shared_legend,
+    sparse_ticks,
+)
+from spectramr.infrastructure.reporting.palette import SEQUENTIAL, SERIES
+from spectramr.infrastructure.reporting.style import column_width, save_plot, use_default_style
 
 logger = logging.getLogger(__name__)
 
 
 def _save(fig, out_path: str | Path, formats=None, dpi: int = 600) -> Path | None:
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, reserve_legend_space(fig), 1, 1))
     return save_plot(fig, out_path, formats=formats, dpi=dpi)
 
 
@@ -58,8 +66,10 @@ def make_beltrami_field(
         logger.warning("fig_c1: expected 2-D mu, got shape %s", mu.shape)
         return None
     use_default_style()
-    fig, (ax_mag, ax_phase) = plt.subplots(1, 2, figsize=(8.0, 3.5))
-    im0 = ax_mag.imshow(np.abs(mu), cmap="viridis", vmin=0.0)
+    fig, (ax_mag, ax_phase) = plt.subplots(1, 2, figsize=(column_width("onehalf"), 2.1))
+    im0 = ax_mag.imshow(np.abs(mu), cmap=SEQUENTIAL, vmin=0.0)
+    for ax in (ax_mag, ax_phase):
+        ax.grid(False)
     ax_mag.set_title("|μ| (Beltrami magnitude)")
     plt.colorbar(im0, ax=ax_mag, shrink=0.85)
     im1 = ax_phase.imshow(np.angle(mu), cmap="twilight", vmin=-np.pi, vmax=np.pi)
@@ -97,12 +107,12 @@ def make_spd_geodesic_trajectory(
         logger.info("fig_c2: no data — skipping.")
         return None
     use_default_style()
-    fig, ax = plt.subplots(figsize=(5.0, 3.2))
-    ax.plot(steps, d, linewidth=1.6)
+    fig, ax = plt.subplots(figsize=(column_width("single"), 2.1))
+    ax.plot(steps, d, linewidth=1.2)
     ax.set_xlabel("Training step")
     ax.set_ylabel("Affine-invariant geodesic distance")
     ax.set_title("FC manifold geodesic error")
-    ax.grid(True, alpha=0.3)
+    sparse_ticks(ax)
     return _save(fig, out_path, formats, dpi)
 
 
@@ -131,17 +141,17 @@ def make_teichmuller_schedule(
     t = np.linspace(0.0, 1.0, len(r))
     log_k = np.log((1.0 + r) / np.clip(1.0 - r, 1e-6, None))
     use_default_style()
-    fig, (ax_r, ax_k) = plt.subplots(1, 2, figsize=(7.5, 3.2))
-    ax_r.plot(t, r, linewidth=1.6)
+    fig, (ax_r, ax_k) = plt.subplots(1, 2, figsize=(column_width("onehalf"), 2.0))
+    ax_r.plot(t, r, linewidth=1.2)
     ax_r.set_xlabel("t")
     ax_r.set_ylabel("r(t)")
     ax_r.set_title("Teichmüller radial parameter")
-    ax_r.grid(True, alpha=0.3)
-    ax_k.plot(t, log_k, linewidth=1.6, color="tab:orange")
+    sparse_ticks(ax_r)
+    ax_k.plot(t, log_k, linewidth=1.2, color=SERIES)
     ax_k.set_xlabel("t")
     ax_k.set_ylabel("log K(t)")
     ax_k.set_title("log maximal dilatation")
-    ax_k.grid(True, alpha=0.3)
+    sparse_ticks(ax_k)
     return _save(fig, out_path, formats, dpi)
 
 
@@ -178,18 +188,20 @@ def make_fingerprint_embedding(
     u, s, vt = np.linalg.svd(x, full_matrices=False)
     proj = u[:, :2] * s[:2]
     use_default_style()
-    fig, ax = plt.subplots(figsize=(5.0, 4.0))
+    fig, ax = plt.subplots(figsize=(column_width("single"), 2.9))
     if labels is not None:
-        sc = ax.scatter(
-            proj[:, 0], proj[:, 1], c=np.asarray(labels), cmap="tab10", s=12, alpha=0.85
-        )
-        plt.colorbar(sc, ax=ax, shrink=0.8, label="class")
+        classes = [str(c) for c in np.unique(np.asarray(labels))]
+        palette = arm_palette(classes)
+        for name in classes:
+            hit = np.asarray(labels).astype(str) == name
+            ax.scatter(*proj[hit].T, color=palette[name], s=8, alpha=0.7, linewidths=0, label=name)
+        shared_legend(fig, *collect_handles([ax]))
     else:
-        ax.scatter(proj[:, 0], proj[:, 1], s=12, alpha=0.85)
+        ax.scatter(proj[:, 0], proj[:, 1], s=8, color=SERIES, alpha=0.7, linewidths=0)
     ax.set_xlabel("PC 1")
     ax.set_ylabel("PC 2")
     ax.set_title("Conformal fingerprint embedding (PCA(5→2))")
-    ax.grid(True, alpha=0.3)
+    sparse_ticks(ax)
     return _save(fig, out_path, formats, dpi)
 
 

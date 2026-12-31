@@ -17,14 +17,18 @@ import pandas as pd
 from matplotlib.colors import ListedColormap
 from matplotlib.patches import Patch
 
+from spectramr.core.design_tokens import CATEGORICAL
+
+from ..legend import reserve_legend_space
 from ..metadata import RunMetadata
+from ..palette import MUTED
 from ..style import column_width, pretty_label, use_default_style
 from ._grid import chunks, write_chunks
 
 #: Metrics per figure; a wider matrix continues in ``<stem>_2``.
 MAX_COLUMNS = 30
 STATES = ("not logged", "measured", "not computed")
-_COLOURS = ["#ffffff", "#2a6f97", "#e9c46a"]
+_COLOURS = ["#FFFFFF", "#94B6D8", CATEGORICAL[3]]
 PHASE_NAMES = {"train": "training", "val": "validation", "test": "inference"}
 
 
@@ -61,25 +65,26 @@ def _draw(names, table, unavailable, arms, phases):
         grid = coverage_grid(table, unavailable, arms, phase, names)
         ax.imshow(grid, cmap=ListedColormap(_COLOURS), vmin=0, vmax=2, aspect="auto")
         ax.set_xticks(range(len(names)))
-        ax.set_xticklabels([pretty_label(m) for m in names], rotation=60, ha="right", fontsize=5)
+        ax.set_xticklabels([pretty_label(m) for m in names], rotation=60, ha="right")
         ax.set_yticks(range(len(arms)))
-        ax.set_yticklabels(arms, fontsize=6)
+        ax.set_yticklabels(arms)
         ax.set_xticks(np.arange(-0.5, len(names)), minor=True)
         ax.set_yticks(np.arange(-0.5, len(arms)), minor=True)
-        ax.grid(which="minor", color="#bbbbbb", linewidth=0.4)
+        ax.grid(which="minor", color="white", linewidth=1.6)
+        ax.spines[:].set_visible(False)
         ax.tick_params(which="minor", length=0)
-        ax.set_title(PHASE_NAMES[phase], fontsize="x-small", loc="left")
+        ax.set_title(PHASE_NAMES[phase], fontsize="small", loc="left")
     fig.legend(
         handles=[
-            Patch(facecolor=c, edgecolor="#777777", label=s)
+            Patch(facecolor=c, edgecolor=MUTED, label=s)
             for c, s in zip(_COLOURS, STATES, strict=True)
         ],
         loc="lower center",
         ncol=3,
         frameon=False,
-        fontsize="x-small",
+        fontsize="small",
     )
-    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    fig.tight_layout(rect=(0, reserve_legend_space(fig), 1, 1))
     return fig
 
 

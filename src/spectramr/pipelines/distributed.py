@@ -127,7 +127,7 @@ def setup_distributed(
 
     if rank == 0:
         logger.info(
-            f"[DDP] Initialized: rank={rank}, world_size={world_size}, "
+            f"[distributed] Initialized: rank={rank}, world_size={world_size}, "
             f"local_rank={local_rank}, backend={backend}"
         )
     else:
@@ -258,11 +258,11 @@ def cleanup_distributed(*, failed: bool = False) -> None:
     """Destroy the process group, unless this rank ``failed``: the teardown waits for collectives
     its peers are still in, so the run would hang instead of exiting for torchrun to reap."""
     if failed:
-        logger.error("[DDP] Rank failed; leaving the process group to torchrun.")
+        logger.error("[distributed] Rank failed; leaving the process group to torchrun.")
         return
     if dist.is_initialized():
         dist.destroy_process_group()
-        logger.info("[DDP] Process group destroyed.")
+        logger.info("[distributed] Process group destroyed.")
 
 
 def run_distributed_training(
@@ -272,6 +272,7 @@ def run_distributed_training(
     overrides: list[str] | None = None,
     validate_only: bool = False,
     frozen_config: bool = False,
+    allow_status: str | None = None,
 ) -> dict:
     """Main distributed training function invoked by each torchrun worker.
 
@@ -291,6 +292,7 @@ def run_distributed_training(
             optimizer step (``spectramr train-distributed --validate-only``).
         frozen_config: Build the settings from the resolved config of the run
             ``resume_path`` belongs to instead of ``config_path`` (a re-grade).
+        allow_status: ``train --allow-status``, forwarded to the pipeline.
     """
     # Backend is resolved from the config AFTER it loads, so parallel.backend
     # can win. The process group therefore starts below, not here.
@@ -372,7 +374,7 @@ def run_distributed_training(
             timeout_seconds=getattr(declared_parallel, "timeout_seconds", None),
             device=run_device,
         )
-        logger.info("[DDP] backend=%s (source=%s)", resolved_backend, backend_source)
+        logger.info("[distributed] backend=%s (source=%s)", resolved_backend, backend_source)
 
         # The launcher no longer rewrites `strategy`.
         #
@@ -500,6 +502,7 @@ def run_distributed_training(
             settings,
             device=str(device),
             resume_path=resume_path,
+            allow_status=allow_status,
             validate_only=validate_only,
         )
 
@@ -513,7 +516,7 @@ def run_distributed_training(
 
 def main() -> None:
     """CLI entry point for ``python -m spectramr.pipelines.distributed``."""
-    parser = argparse.ArgumentParser(description="Distributed training via DDP")
+    parser = argparse.ArgumentParser(description="Distributed training (ddp, fsdp or deepspeed)")
     parser.add_argument("--config", "-c", type=str, required=True, help="Path to config YAML")
     parser.add_argument(
         "--resume",

@@ -148,6 +148,8 @@ class CollationStrategySelector:
         "preprocessed": "image",  # *_image/ preprocessing trees
         "flow_synthetic": "flow",  # complex k-space slice dicts, stacked as-is
         "noncartesian_samples": "flow",  # the same strict stacking of dicts
+        "solver_items": "flow",
+        "scanner_twin": "flow",
         # Canonical types that collate through the robust path today; named
         # here so an unknown type raises instead of reaching the fallback.
         "fmri": "robust",

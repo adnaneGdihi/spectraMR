@@ -29,6 +29,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.models.diffusion.objective_pair import ObjectivePair, concat_condition
 from spectramr.models.diffusion.schedules.blurring_schedule import BlurringSchedule
 from spectramr.models.registry import register_model
 
@@ -180,7 +181,7 @@ class BlurringDiffusion(nn.Module):
     a :class:`BlurringSchedule` are built from the scalar kwargs.
 
     Args:
-        in_channels: Input image channels.
+        in_channels: Input channels: the blurred image plus the condition, if any.
         out_channels: Output (v-prediction) channels.
         num_timesteps: Number of diffusion steps :math:`T`.
         image_size: Spatial side length :math:`L` used to build the
@@ -190,6 +191,9 @@ class BlurringDiffusion(nn.Module):
         base_channels: U-Net width.
         time_embedding_dim: Sinusoidal time-embedding dimension.
     """
+
+    #: The diffusion loss pass takes its regression pair from :meth:`objective_pair`.
+    owns_training_objective = True
 
     def __init__(
         self,
@@ -205,6 +209,7 @@ class BlurringDiffusion(nn.Module):
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
+        self.condition_channels = in_channels - out_channels
         self.num_timesteps = num_timesteps
 
         self.unet = BlurringUNet(
@@ -220,17 +225,20 @@ class BlurringDiffusion(nn.Module):
             sigma_max=sigma_max,
         )
 
-    def forward(self, x_t: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x_t: torch.Tensor, t: torch.Tensor, condition: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Predict the v-target for a blurred image ``x_t`` at step ``t``.
 
         Args:
             x_t: Blurred + noised image ``[B, C, H, W]``.
             t: Long timestep indices ``[B]``.
+            condition: Measured image, the input channels beyond ``out_channels``.
 
         Returns:
             Predicted v-target of the same spatial shape as ``x_t``.
         """
-        return self.unet(x_t, t)
+        return self.unet(concat_condition(x_t, condition, self.condition_channels), t)
 
     def q_sample(
         self, x0: torch.Tensor, t: torch.Tensor, noise: torch.Tensor | None = None
@@ -240,23 +248,33 @@ class BlurringDiffusion(nn.Module):
             noise = torch.randn_like(x0)
         return self.schedule.q_sample(x0, t, noise)
 
-    def training_loss(self, x0: torch.Tensor) -> torch.Tensor:
-        r"""v-parameterised MSE training objective.
+    def objective_pair(
+        self, network: nn.Module, x_0: torch.Tensor, condition: torch.Tensor | None = None
+    ) -> ObjectivePair:
+        r"""The v-prediction and its target at :math:`t \sim \mathrm{Uniform}\{0, \dots, T-1\}`.
 
-        Draws :math:`t \sim \mathrm{Uniform}\{0, \dots, T-1\}`, blurs
-        ``x0`` to ``x_t`` via the heat-equation forward process, and
-        regresses the denoiser onto the v-target.
-
-        Args:
-            x0: Clean image batch ``[B, C, H, W]``.
-
-        Returns:
-            Scalar MSE loss between predicted and true v-targets.
+        ``network`` is this model as the trainer wrapped it.
         """
-        b = x0.shape[0]
-        t = torch.randint(0, self.num_timesteps, (b,), device=x0.device)
-        noise = torch.randn_like(x0)
-        x_t = self.schedule.q_sample(x0, t, noise)
-        v_target = self.schedule.v_target(x0, noise, t)
-        v_pred = self.unet(x_t, t)
-        return F.mse_loss(v_pred, v_target)
+        t = torch.randint(0, self.num_timesteps, (x_0.shape[0],), device=x_0.device)
+        noise = torch.randn_like(x_0)
+        x_t = self.schedule.q_sample(x_0, t, noise)
+        target = self.schedule.v_target(x_0, noise, t)
+        return ObjectivePair(network(x_t, t, condition=condition), target, x_t, t, is_image=False)
+
+    @torch.no_grad()
+    def generate(
+        self, z: torch.Tensor, steps: int | None = None, condition: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Sharpen ``z`` from the last blur level to the clean estimate.
+
+        The schedule keeps the lowest frequencies at its last step, so the chain starts from the
+        blurred ``z`` (the measured image) and not from noise. ``steps`` strides the schedule.
+        """
+        count = self.num_timesteps if steps is None else min(int(steps), self.num_timesteps)
+        seq = torch.linspace(self.num_timesteps - 1, 0, count, device=z.device).round().long()
+        x = self.q_sample(z, seq[:1].expand(z.shape[0]))
+        for i in range(count):
+            t = seq[i].expand(z.shape[0])
+            t_prev = seq[i + 1].expand(z.shape[0]) if i + 1 < count else None
+            x = self.schedule.denoise_step(x, self.forward(x, t, condition=condition), t, t_prev)
+        return x

@@ -86,7 +86,3 @@ class ActiveScanner(nn.Module):
         probs = F.softmax(logits, dim=-1)
         action = torch.multinomial(probs, 1).item()
         return action
-
-
-def create_rl_mri(**kwargs):
-    return ActiveScanner(**kwargs)

@@ -11,6 +11,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from spectramr.config.schemas.schedule_certification import ScheduleCertificationConfig
+from spectramr.config.schemas.strictness import DeadKeySchema
+
 from .enums import AccelerationSchedule, reject_log_schedule
 from .renames import reject_renamed_keys
 
@@ -29,7 +32,7 @@ class AdaptiveAccelerationConfig(BaseModel):
 
     model_config = {
         "protected_namespaces": (),
-        "extra": "ignore",
+        "extra": "forbid",
         "frozen": True,
     }
 
@@ -63,7 +66,7 @@ class AdaptiveAccelerationConfig(BaseModel):
     )
 
     class _AnnealConfig(BaseModel):
-        model_config = {"extra": "ignore", "frozen": True}
+        model_config = {"extra": "forbid", "frozen": True}
         tau_init: float = Field(default=5.0, gt=0.0)
         tau_final: float = Field(default=0.1, gt=0.0)
         anneal_steps: int = Field(default=50_000, ge=1)
@@ -71,7 +74,7 @@ class AdaptiveAccelerationConfig(BaseModel):
     annealing: _AnnealConfig = Field(default_factory=_AnnealConfig)
 
 
-class AccelerationConfigSchema(BaseModel):
+class AccelerationConfigSchema(DeadKeySchema):
     """K-space undersampling configuration.
 
     Mounted at ``undersampling:`` since phase 11. The block was ``acceleration:``,
@@ -114,9 +117,17 @@ class AccelerationConfigSchema(BaseModel):
 
     model_config = {
         "protected_namespaces": (),
-        "extra": "ignore",  # Improved flexibility for experimental configs
+        "extra": "ignore",
         "frozen": True,
     }
+    DEAD_KEYS = frozenset(
+        {
+            "dynamic_masking",
+            "masking_schedule",
+            "num_accumulation_steps",
+            "profile_memory",
+        }
+    )
 
     # Retired spellings (renames.py) are refused with their replacement, not dropped.
     # pydantic accepts the classmethod at runtime; its protocol types cannot describe one.
@@ -413,6 +424,14 @@ class AccelerationConfigSchema(BaseModel):
             "builder raises otherwise, and on any other pattern."
         ),
     )
+    certification: ScheduleCertificationConfig | None = Field(
+        default=None,
+        description=(
+            "Offline per-level estimates (t, delta_hat, tau_hat, theta_hat) that the schedule "
+            "witnesses judge the ladder on; the built forward process ignores them."
+        ),
+    )
+
     @property
     def declares_no_acceleration(self) -> bool:
         """True for the explicit fully-sampled declaration.

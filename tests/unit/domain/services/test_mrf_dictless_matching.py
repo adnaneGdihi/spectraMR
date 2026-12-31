@@ -21,11 +21,6 @@ from spectramr.domain.services.mrf_dictless_matching import (  # noqa: E402
 )
 
 
-def test_shim_reexports_same_objects() -> None:
-    from spectramr.application.use_cases import mrf_dictless_matching_use_case as shim
-
-    assert shim.MRFDictlessMatcher is MRFDictlessMatcher
-    assert shim.MRFDictionary is MRFDictionary
 
 
 def test_build_and_query_round_trip() -> None:

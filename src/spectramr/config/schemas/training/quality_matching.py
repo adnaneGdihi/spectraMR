@@ -15,7 +15,14 @@ from typing import Literal
 from pydantic import Field, field_validator, model_validator
 
 from spectramr.config.schemas.renames import reject_renamed_keys
+from spectramr.config.schemas.severity_axes import require_chain_ranges
 from spectramr.config.schemas.strictness import StrictSchema
+from spectramr.config.schemas.training.chain_picker import ChainPickerConfig, ContrastStepConfig
+from spectramr.config.schemas.training.learned_step import (
+    LearnedStepConfig,
+    refuse_double_counting,
+)
+from spectramr.config.schemas.training.spacing_resample import SpacingResampleConfig
 
 __all__ = ["QualityMatchingConfig", "QualityTargetConfig"]
 
@@ -181,10 +188,13 @@ class QualityMatchingConfig(StrictSchema):
         classmethod(reject_renamed_keys("training.quality_matching"))  # type: ignore[arg-type]
     )
 
-    axes: list[str] = Field(
+    axes: list[str | LearnedStepConfig] = Field(
         min_length=1,
         description=(
-            "DEGRADATION_REGISTRY axes composing the chain, in application order. "
+            "DEGRADATION_REGISTRY axes composing the chain, in application order. An entry may "
+            "instead be a frozen network (LearnedStepConfig: model, checkpoint, provides, ...); "
+            "the severities of the axes are then fitted around it, and an axis that changes "
+            "what the network provides raises. "
             "Native-only DigitalTwinSimulator axes are rejected -- they cannot be "
             "applied standalone."
         ),
@@ -223,6 +233,10 @@ class QualityMatchingConfig(StrictSchema):
             "synthetic volume on the wrong grid. Set false only when matching "
             "quality alone is genuinely intended, and say so in metadata.note."
         ),
+    )
+    spacing_resample: SpacingResampleConfig = Field(
+        default_factory=SpacingResampleConfig,
+        description="Operator that imposes the target voxel size. Needs match_spacing.",
     )
     enable_acquisition_prior: bool | None = Field(
         default=None,
@@ -326,16 +340,48 @@ class QualityMatchingConfig(StrictSchema):
         description="Where the calibration artifact and synthetic volumes are written.",
     )
 
+    picker: ChainPickerConfig = Field(
+        default_factory=ChainPickerConfig,
+        description="Who picks each synthesised volume's chain. Needs synthesise unless 'fixed'.",
+    )
+    contrast_step: ContrastStepConfig | None = Field(
+        default=None,
+        description="Low-field contrast before the picker. Needs a per-volume picker.",
+    )
+
+    @model_validator(mode="after")
+    def _picker_has_volumes(self) -> QualityMatchingConfig:
+        if self.picker.name != "fixed" and not self.synthesise:
+            raise ValueError("picker picks the chains of synthesised volumes; synthesise is off")
+        if self.picker.name != "fixed" and len(self.physics_axes) != len(self.axes):
+            raise ValueError("a per-volume picker chooses over physics axes; drop the network entry")
+        require_chain_ranges(
+            "quality_matching.picker.severity_axes", self.picker.severity_axes, self.physics_axes
+        )
+        if self.contrast_step is not None and self.picker.name == "fixed":
+            raise ValueError(
+                "contrast_step needs picker.name search, regression or policy: the fixed chain "
+                "is fitted on volumes without that step"
+            )
+        return self
+
     @field_validator("axes")
     @classmethod
-    def _axes_are_applicable(cls, v: list[str]) -> list[str]:
+    def _axes_are_applicable(cls, v: list[str | LearnedStepConfig]) -> list[str | LearnedStepConfig]:
         # Constructing the chain runs the REAL axis validation, so the schema and the
         # runtime can never disagree about which axes are legal.
         from spectramr.core import native_extension
 
         chain = native_extension.extension_submodule("quality_matching.axes", "degradation_chain")
-        chain.DegradationChain([chain.ChainLink(a, 0.5) for a in v])
+        if physics := [a for a in v if isinstance(a, str)]:
+            chain.DegradationChain([chain.ChainLink(a, 0.5) for a in physics])
+        refuse_double_counting(v)
         return v
+
+    @property
+    def physics_axes(self) -> list[str]:
+        """The entries whose severity is fitted."""
+        return [a for a in self.axes if isinstance(a, str)]
 
     @model_validator(mode="after")
     def _severities_are_identified(self) -> QualityMatchingConfig:
@@ -343,9 +389,9 @@ class QualityMatchingConfig(StrictSchema):
         # zero-residual curve, not a point: the fit then reports whichever theta the seed
         # lands on (issue #2411). A motion axis therefore needs its own attribute, and
         # until one is declared rigid motion is held at zero by leaving it out.
-        if len(self.axes) > len(self.target.attributes):
+        if len(self.physics_axes) > len(self.target.attributes):
             raise ValueError(
-                f"{len(self.axes)} axes {list(self.axes)} are fitted against "
+                f"{len(self.physics_axes)} axes {self.physics_axes} are fitted against "
                 f"{len(self.target.attributes)} attribute(s) {self.target.attributes}: the "
                 "severities are unidentified and the fit lands on a curve. Drop an axis "
                 "(rigid_motion is held at zero by omitting it) or add an attribute that "
@@ -387,6 +433,8 @@ class QualityMatchingConfig(StrictSchema):
 
     @model_validator(mode="after")
     def _spacing_is_resolvable(self) -> QualityMatchingConfig:
+        if not self.match_spacing and self.spacing_resample.method != "area":
+            raise ValueError("spacing_resample.method: kspace needs match_spacing: true.")
         # With a literal target there is no cohort whose headers could supply the
         # grid, so an explicit spacing is the only way match_spacing can mean
         # anything. Catching it here beats failing mid-run after the fit.

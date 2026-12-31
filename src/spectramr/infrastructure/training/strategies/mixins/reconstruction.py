@@ -13,6 +13,7 @@ import torch
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import batch_as_mapping
 from spectramr.data.index.quantitative_records import INPUT_MAP_KEYS
+from spectramr.data.index.scan_records import RECORD_SERIES
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ AUX_KEY_MAPPING: dict[str, tuple[str, ...]] = {
 }
 # Added outside the literal, which the batch-key census reads with ast.literal_eval.
 AUX_KEY_MAPPING |= {key: (key,) for key in INPUT_MAP_KEYS.values()}
+AUX_KEY_MAPPING |= {s.batch_key: (s.batch_key,) for s in RECORD_SERIES.values()}
 
 
 def _as_aux_mapping(batch: Any) -> dict[str, Any]:
@@ -89,9 +91,12 @@ class ReconstructionMixin:
            These HAVE an encoder and need the actual measurements as input!
 
         This method returns True ONLY for pure coordinate NeRFs.
-        Encoder-based models like PINNNeRFGenerator handle coords internally.
+        Encoder-based models like PINNNeRFGenerator handle coords internally, and a model
+        whose class sets ``takes_image_input`` is not one either, whatever its name says.
         """
         if self.env.generator is None:
+            return False
+        if getattr(unwrap_model(self.env.generator), "takes_image_input", False) is True:  # ty: ignore[missing-attribute]
             return False
 
         model_name = self.env.generator.__class__.__name__.lower()

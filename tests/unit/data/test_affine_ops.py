@@ -7,6 +7,7 @@ import itertools
 import nibabel as nib
 import numpy as np
 import pytest
+import torch
 
 from spectramr.data import affine_ops
 
@@ -60,3 +61,29 @@ def test_canonical_is_a_bitwise_copy_through_the_reorient_op(monkeypatch):
     assert "cpu" in affine_ops.extension_for("t").reorient_backends()
     with pytest.raises(ValueError, match="3-D"):
         affine_ops.canonical(data[..., None], aff)
+
+
+@pytest.mark.parametrize("column", [None, 1])
+def test_flip_keeps_every_voxel_in_its_place(column):
+    data = np.arange(24.0).reshape(2, 3, 4)
+    aff = _affine((1, 0, 2), (1, -1, 1), np.random.default_rng(0))
+    out, moved = affine_ops.flip(data, aff, 0, column)
+    assert out[1, 2, 3] == data[0, 2, 3]
+    at, was = [0, 0, 0], [0, 0, 0]
+    at[0 if column is None else column] = 1  # the last of the two along axis 0
+    np.testing.assert_allclose(affine_ops.apply_affine(moved, at), affine_ops.apply_affine(aff, was))
+
+
+@pytest.mark.parametrize(("perm", "flips"), CASES)
+def test_the_canonical_turn_of_a_tensor_is_undone_by_its_inverse(perm, flips):
+    rng = np.random.default_rng(1)
+    aff = _affine(perm, flips, rng)
+    data = rng.normal(size=(2, 4, 5, 6)).astype(np.float32)
+    turned, new = affine_ops.canonical_tensor(torch.from_numpy(data), aff)
+    want, want_affine = affine_ops.canonical(data[1], aff)
+    assert np.array_equal(turned[1].numpy(), want)
+    np.testing.assert_allclose(new, want_affine, atol=1e-6)
+    shape, stated = affine_ops.canonical_shape(data.shape[1:], aff)
+    assert tuple(shape) == tuple(turned.shape[1:])
+    np.testing.assert_allclose(stated, new, atol=1e-6)
+    assert np.array_equal(affine_ops.from_canonical(turned.numpy(), aff), data)

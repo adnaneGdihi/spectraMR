@@ -2,8 +2,6 @@
 spectramr/core/metrics/no_reference_extended.py 2
 spectramr/core/metrics/nr_texture.py 4
 spectramr/core/metrics/srf_bound.py 6
-spectramr/infrastructure/physics/acquisition_codesign.py 2
-spectramr/infrastructure/physics/blind_motion_recon.py 4
 spectramr/infrastructure/physics/coil_sensitivity.py 1
 spectramr/infrastructure/physics/conformal_geometry.py 5
 spectramr/infrastructure/physics/dc_navigator.py 3
@@ -13,15 +11,9 @@ spectramr/infrastructure/physics/fft_ops.py 33
 spectramr/infrastructure/physics/fno_epg.py 2
 spectramr/infrastructure/physics/galois_unwrap.py 3
 spectramr/infrastructure/physics/helmholtz_hodge.py 6
-spectramr/infrastructure/physics/motion_correction.py 3
 spectramr/infrastructure/physics/motion_simulation.py 1
 spectramr/infrastructure/physics/qsm.py 9
 spectramr/infrastructure/physics/signal_models/spectroscopy.py 4
-spectramr/infrastructure/physics/vf_corrections.py 7
-spectramr/infrastructure/physics/vf_field_extraction.py 8
-spectramr/infrastructure/physics/vf_operators.py 4
-spectramr/infrastructure/physics/vf_operators_extended.py 4
-spectramr/infrastructure/sensors/adapters/respiratory.py 5
 spectramr/infrastructure/training/strategies/generative_refiner_strategy.py 4
 spectramr/infrastructure/training/strategies/physics_equivariant_ssl_strategy.py 4
 spectramr/infrastructure/training/strategies/pilot_strategy.py 1

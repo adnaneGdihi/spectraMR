@@ -68,6 +68,7 @@ def run_all_checks(self: Any, config: TrainingSettings) -> HealthCheckReport:
     report.results.append(self.check_noise_covariance_supplied(config))
     report.results.append(self.check_transform_names_are_registered(config))
     report.results.append(self.check_declared_keys_are_not_discarded(config))
+    report.results.extend(self.check_strategy_knobs_are_read(config))
     report.results.append(self.check_kspace_scale_domain_is_declared(config))
     report.results.append(self.check_m4raw_nex_target_mode_declared(config))
     report.results.append(self.check_slice_level_records_queue_shape(config))

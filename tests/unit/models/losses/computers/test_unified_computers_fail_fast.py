@@ -36,7 +36,7 @@ def _settings(**losses: object) -> TrainingSettings:
             "optimization": {},
             "logging": {},
             "losses": {
-                "output_domain": "image",
+                "policy": {"output_domain": "image"},
                 "image_losses": [{"name": "l1", "weight": 1.0}, {"name": "ssim", "weight": 0.1}],
                 "reconstruction": {"warmup_iterations": 0},
                 **losses,

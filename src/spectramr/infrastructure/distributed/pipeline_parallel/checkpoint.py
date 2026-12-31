@@ -18,27 +18,19 @@ from typing import Any
 import torch.distributed as dist
 
 from spectramr.core.module_utils import strip_wrapper_prefixes
+from spectramr.infrastructure.distributed.full_state import (
+    gather_model_state,
+    gather_optimizer_state,
+    scatter_model_state,
+    scatter_optimizer_state,
+)
 from spectramr.infrastructure.distributed.pipeline_parallel.module import (
     PipelinedGenerator,
     pipelined_of,
 )
+from spectramr.infrastructure.distributed.state_io import state_to_cpu
 
 __all__ = ["PipelineCheckpointAdapter", "PipelineStateIO"]
-
-
-def _options() -> Any:
-    from torch.distributed.checkpoint.state_dict import StateDictOptions
-
-    # No cpu_offload: its rank-0-only gather would leave every stage but the first empty.
-    return StateDictOptions(full_state_dict=True, cpu_offload=False)
-
-
-def _to_cpu(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {k: _to_cpu(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_to_cpu(v) for v in value]
-    return value.cpu() if hasattr(value, "cpu") else value
 
 
 def _gather_to_first(pipelined: PipelinedGenerator, local: Any) -> list[Any] | None:
@@ -57,9 +49,8 @@ class PipelineStateIO:
         pipelined = pipelined_of(model)
         if pipelined is None:
             return self.inner.model_state(model)
-        from torch.distributed.checkpoint.state_dict import get_model_state_dict
-
-        local = _to_cpu(get_model_state_dict(pipelined.stage, options=_options()))
+        # A gather to rank 0 alone would leave every stage but the first empty.
+        local = state_to_cpu(gather_model_state(pipelined.stage, first_rank_only=False))
         pieces = _gather_to_first(pipelined, local)
         return {k: v for piece in pieces for k, v in piece.items()} if pieces else {}
 
@@ -67,9 +58,9 @@ class PipelineStateIO:
         pipelined = pipelined_of(model)
         if pipelined is None:
             return self.inner.optimizer_state(model, optimizer)
-        from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
-
-        local = _to_cpu(get_optimizer_state_dict(pipelined.stage, optimizer, options=_options()))
+        local = state_to_cpu(
+            gather_optimizer_state(pipelined.stage, optimizer, first_rank_only=False)
+        )
         pieces = _gather_to_first(pipelined, local)
         if not pieces:
             return {}
@@ -86,23 +77,17 @@ class PipelineStateIO:
         pipelined = pipelined_of(model)
         if pipelined is None:
             return self.inner.load_model_state(model, state)
-        from torch.distributed.checkpoint.state_dict import set_model_state_dict
-
         state = strip_wrapper_prefixes(state)
         own = set(pipelined.stage.state_dict())
         missing = sorted(own - set(state))
         if missing:
             raise KeyError(f"checkpoint lacks this pipeline stage's keys {missing[:5]}.")
-        set_model_state_dict(
-            pipelined.stage, {k: v for k, v in state.items() if k in own}, options=_options()
-        )
+        scatter_model_state(pipelined.stage, {k: v for k, v in state.items() if k in own})
 
     def load_optimizer_state(self, model: Any, optimizer: Any, state: dict[str, Any]) -> None:
         pipelined = pipelined_of(model)
         if pipelined is None:
             return self.inner.load_optimizer_state(model, optimizer, state)
-        from torch.distributed.checkpoint.state_dict import set_optimizer_state_dict
-
         own = {name for name, _ in pipelined.stage.named_parameters()}
         groups = [
             {**group, "params": [p for p in group["params"] if p in own]}
@@ -110,7 +95,7 @@ class PipelineStateIO:
         ]
         mine = {"state": {k: v for k, v in state["state"].items() if k in own},
                 "param_groups": groups}  # fmt: skip
-        set_optimizer_state_dict(pipelined.stage, optimizer, mine, options=_options())
+        scatter_optimizer_state(pipelined.stage, optimizer, mine)
 
     @contextlib.contextmanager
     def swap_in(self, model: Any, shadow: Any) -> Generator[None]:

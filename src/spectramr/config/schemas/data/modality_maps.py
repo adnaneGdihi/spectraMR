@@ -4,10 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-QuantitativeMap = Literal["t1", "t2", "t2star", "r2star", "pd", "adc", "fa_dti", "chi", "b1"]
-#: Maps a fit reads beside its images, one value per voxel.
-QuantitativeInputMap = Literal["b1", "t1"]
-
+from .map_names import QuantitativeInputMap, QuantitativeMap
 
 AcquisitionMetadataSource = Literal[
     "bids_json",  # Sibling .json sidecars (BIDS-style)
@@ -35,9 +32,11 @@ class QuantitativeConfigSchema(BaseModel):
     Under ``units: physical`` the maps are served as the file stores them. The
     losses, metrics and fits read T1, T2 and T2* in ms, R2* in 1/ms, ADC in
     mm²/s, susceptibility (chi) and its input field map in ppm, B1 as achieved over
-    nominal flip angle, PD and FA unitless 0-1, so a file in another unit (vendor ADC
-    maps usually are, BIDS R2* maps are in 1/s and TB1 maps in percent) is converted
-    before it is indexed.
+    nominal flip angle, PD and FA unitless 0-1, CBF in ml/100g/min, arterial transit
+    time (att) in s, MTR and MTsat in percent, R1 in 1/s, the water line (shift) in ppm,
+    mtr_asym, amide and noe as fractions of S0, temperature change in degC with one
+    volume per frame. A file in another unit (vendor ADC maps usually are, BIDS R2* maps
+    are in 1/s and TB1 maps in percent) is converted before it is indexed.
     The dataset does NOT rescale to [-1, 1] — Bloch-aware losses need physical
     magnitudes.
 
@@ -92,8 +91,19 @@ class QuantitativeConfigSchema(BaseModel):
     input_maps: list[QuantitativeInputMap] = Field(
         default_factory=list,
         description="Measured maps handed to the fit beside the images: b1 (achieved over nominal "
-        "flip angle) and t1 (ms). Every record names each one's file under map_paths; a voxel "
-        "without a finite value is not fitted.",
+        "flip angle), t1 (ms), m0 (in the images' units), shift (the water line, ppm) and "
+        "drift_reference (nonzero where tissue is not heated, for the solver's drift_order). "
+        "Every record names each one's file under map_paths; a voxel without a finite value "
+        "reads 0, and without a finite shift is not valid.",
+    )
+    input_holds: Literal["magnitude", "signed", "complex"] = Field(
+        default="magnitude",
+        description="What the numbers of ``input_paths`` say of the signal. ``signed``: real "
+        "values with the signal's sign, such as ASL difference images, or magnitudes of a signal "
+        "that is never negative. ``complex``: magnitudes whose phase (rad) each record lists under "
+        "``phase_paths``, one file per input path; ``input`` then holds real and imaginary "
+        "channels in turn, twice as many as there are images. A fit that needs a sign or a phase "
+        "the images do not hold is refused.",
     )
     voxel_size_mm: tuple[float, float, float] | None = Field(
         default=None,
@@ -128,6 +138,21 @@ class QuantitativeConfigSchema(BaseModel):
         if abs(sum(v * v for v in self.field_direction) - 1.0) > 1e-3:
             raise ValueError(
                 f"quantitative.field_direction must be a unit vector: {self.field_direction}."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_input_holds(self) -> "QuantitativeConfigSchema":
+        """Only measured images have a sign or a phase to state."""
+        if self.input_holds != "magnitude" and (
+            not self.enabled
+            or self.input_source != "contrasts"
+            or self.units != "physical"
+            or "chi" in self.target_maps
+        ):
+            raise ValueError(
+                f"quantitative.input_holds: {self.input_holds} needs enabled: true, input_source: "
+                "contrasts and units: physical, and is not read for the target map chi."
             )
         return self
 
@@ -185,7 +210,7 @@ class PhaseContrastConfigSchema(BaseModel):
     repository "flow" overwhelmingly means rectified/normalising flow —
     ``training.flow`` is already taken by ``FlowConfig`` (an ODE sampler), and
     there are ``models/blocks/flow/``, ``flow_matching_losses.py``,
-    ``physics/rectified_flow.py`` and ``field_flow_strategy.py``. This block is
+    ``rectified_flow_strategy.py`` and ``field_flow_strategy.py``. This block is
     named for its physics, matching the registered ``phase_contrast`` signal model
     and ``PhaseContrastVelocityLoss``, so the two can never be confused.
 
@@ -227,10 +252,11 @@ class PhaseContrastConfigSchema(BaseModel):
         description="Velocity-encoding value (m/s). Sets phi = pi*v/venc, so "
         "|v| > venc phase-wraps. Must match the acquisition.",
     )
-    encoding_scheme: Literal["four_point_reference"] = Field(
+    encoding_scheme: Literal["four_point_reference", "two_point"] = Field(
         default="four_point_reference",
-        description="Velocity-encoding scheme, read by PhaseContrastFlowStrategy to "
-        "size its input (encodings) and output (directions) through "
+        description="Velocity-encoding scheme: a reference and three directions, or a "
+        "reference and one (two_point, served by dataset_type scanner_twin and read by "
+        "phase_contrast_recon). Sizes encodings and directions through "
         "flow_encoding.encoding_directions. A closed Literal, so 'hadamard' "
         "raises at config load rather than silently degrading (pitfall #9).",
     )

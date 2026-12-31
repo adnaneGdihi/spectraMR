@@ -61,9 +61,9 @@ class TestProgressiveDiscriminator:
 
 
 def test_registered_as_discriminator_component() -> None:
-    from spectramr.models.factories.model_factory import ModelFactory
+    from spectramr.models.construction.construct import construct_discriminator
 
-    disc = ModelFactory().create_discriminator(
+    disc = construct_discriminator(
         model_type="progressive_discriminator", in_channels=1, max_resolution=16, base_channels=8
     )
     assert isinstance(disc, ProgressiveDiscriminator)

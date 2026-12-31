@@ -10,8 +10,6 @@ Runs a minimal training loop with:
 This bypasses the full pipeline to avoid needing real data files.
 """
 import logging
-
-# Force colored output
 import os
 import sys
 import time
@@ -21,25 +19,26 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
 
-os.environ["FORCE_COLOR"] = "1"
-
-# --- Bootstrap the colored formatter on the root logger ---
-from spectramr.infrastructure.services.logging_service import ColoredConsoleFormatter
-
-_fmt = ColoredConsoleFormatter(use_color=True)
-_handler = logging.StreamHandler(sys.stderr)
-_handler.setFormatter(_fmt)
-_handler.setLevel(logging.DEBUG)
-
-root = logging.getLogger()
-root.handlers.clear()
-root.addHandler(_handler)
-root.setLevel(logging.INFO)
-
 logger = logging.getLogger("synthetic_test")
 
 
+def _force_colored_root_logger():
+    """Called from ``main`` only: pytest imports this file, and both changes are process-wide."""
+    os.environ["FORCE_COLOR"] = "1"
+    from spectramr.infrastructure.services.logging_service import ColoredConsoleFormatter
+
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(ColoredConsoleFormatter(use_color=True))
+    handler.setLevel(logging.DEBUG)
+
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+
+
 def main():
+    _force_colored_root_logger()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info(f"Device: {device}")
 
@@ -56,17 +55,16 @@ def main():
     # ── 2. Model ──────────────────────────────────────────────────────
     logger.info("Building model: standard_unet (2→2 channels)")
     try:
-        from spectramr.models.factories.model_factory import ModelFactory
-        factory = ModelFactory()
-        model = factory.create_generator(
-            model_type="standard_unet",
+        from spectramr.models.construction.construct import construct_generator
+        model = construct_generator(
+            "standard_unet",
             in_channels=2,
             out_channels=2,
         ).to(device)
         param_count = sum(p.numel() for p in model.parameters())
         logger.info(f"Model parameters: {param_count:,}")
     except Exception as e:
-        logger.warning(f"ModelFactory failed ({e}), using simple ConvNet fallback")
+        logger.warning(f"construct_generator failed ({e}), using simple ConvNet fallback")
         model = nn.Sequential(
             nn.Conv2d(2, 32, 3, padding=1),
             nn.ReLU(),

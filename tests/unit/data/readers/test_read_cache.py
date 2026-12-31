@@ -178,6 +178,7 @@ def _spy_extension(monkeypatch) -> list[tuple]:
         reader_cache_configure_items=lambda b, p: calls.append(("items", b, p)),
         reader_cache_configure_device_items=lambda b: calls.append(("device_items", b)),
         reader_cache_configure_readahead=lambda n: calls.append(("readahead", n)),
+        reader_cache_configure_memo=lambda b: calls.append(("headers", b)),
     )
     monkeypatch.setattr(read_cache.native_extension, "spectramr_io", fake)
     return calls
@@ -197,6 +198,22 @@ def test_declared_item_knobs_reach_the_extension_through_the_build_and_are_stamp
         "device_item_budget_mb": 8,
         "readahead_batches": 3,
     }
+
+
+def test_a_declared_header_budget_reaches_the_extension_and_is_stamped(monkeypatch) -> None:
+    calls = _spy_extension(monkeypatch)
+    stamp = apply_reader_cache(CachingPolicy(header_budget_mb=256), num_workers=2, plane=True)
+    assert calls == [("headers", 256 << 20)] and stamp["header_budget_mb"] == 256
+    assert "header_budget_mb" not in apply_reader_cache(CachingPolicy(), 2, plane=True)
+    assert len(calls) == 1
+    with pytest.raises(ValidationError, match="header_budget_mb"):
+        CachingPolicy(header_budget_mb=-1)
+
+
+def test_a_build_without_the_header_budget_is_refused_by_the_knob_that_needs_it(monkeypatch) -> None:
+    monkeypatch.setattr(read_cache.native_extension, "spectramr_io", SimpleNamespace(__name__="io"))
+    with pytest.raises(ImportError, match="reader_cache_configure_memo"):
+        resolve_reader_cache(CachingPolicy(header_budget_mb=8))
 
 
 def test_an_undeclared_item_tier_calls_nothing(monkeypatch) -> None:

@@ -292,3 +292,12 @@ def test_energy_epsilon_must_be_positive(bad):
 def test_unknown_hamiltonian_field_fails_at_load():
     with pytest.raises(ValueError, match="energy_eps"):
         HamiltonianAcquisitionConfig(energy_eps=1.0)
+
+
+@pytest.mark.parametrize("n", [16, 17])
+def test_a_sample_at_k_zero_fully_covers_the_dc_bin(generator, n):
+    """fft2c keeps DC at N // 2, so that is the bin a k = 0 sample must weight 1."""
+    strat = _build_strategy(_make_config(), generator)
+    w = strat._coverage_weight(torch.zeros(1, 1, 2), n, n)[0, 0]
+    assert w[n // 2, n // 2] == pytest.approx(1.0)
+    assert int(w.argmax()) == (n // 2) * n + n // 2

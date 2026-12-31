@@ -11,6 +11,18 @@ Enforces CLAUDE.md "Training-loop performance rules":
 
 These calls synchronise the GPU and kill throughput.
 
+The composed step engine (``strategies/engine/``) is per-step by construction
+(its parts keep no per-step state), so every function there is audited, under any
+name, except the body of ``__init__``/``__post_init__``; lambdas and nested
+defs written in those still count, because they run later.
+
+A strategy's ``_plan_step`` is a further root: it and every same-module function
+it calls or passes on (a term's helper) run in the step.
+
+Blind to: helpers a part calls outside ``engine/``, a term helper defined in
+another module, a banned method bound to a
+name first (``f = x.item; f()``), and ``getattr`` with a computed name.
+
 AST detection: the test walks into *method bodies* specifically — docstrings
 that mention ``.item()`` are not flagged (they don't generate call nodes).
 
@@ -30,7 +42,9 @@ from pathlib import Path
 
 import pytest
 
-from ._fitness_lib import parse_file, src_files
+from spectramr.infrastructure.training.strategies.loss_folding import STEP_HOOKS, STEP_PARTS
+
+from ._fitness_lib import _helper_closure, parse_file, qualified_functions, src_files
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -43,6 +57,8 @@ VIOLATIONS_FILE = Path(__file__).parent / "_known_violations.json"
 # The entry point of the per-step path. Everything the base strategy calls from
 # here, transitively, IS the training loop.
 STEP_ENTRY_POINT = "train_step"
+# They hand the step engine its inputs and loss terms; their closures run in the step.
+TERMS_HOOKS = (*STEP_HOOKS[1:], *STEP_PARTS)
 
 
 _BASE_SUPPORT = "base_support"
@@ -309,17 +325,48 @@ class _ImplicitSyncFinder(_SkipsDeferredBodies):
         self.generic_visit(node)
 
 
+def _empty_cache_names(tree: ast.Module) -> frozenset[str]:
+    """Bare names ``empty_cache`` is reachable under, wherever it is imported."""
+    return frozenset(
+        {"empty_cache"}
+        | {
+            a.asname
+            for n in ast.walk(tree)
+            if isinstance(n, ast.ImportFrom)
+            for a in n.names
+            if a.name == "empty_cache" and a.asname
+        }
+    )
+
+
 class _BannedCallFinder(_SkipsDeferredBodies):
     """Collect (attr_name, lineno) for banned calls inside a node."""
 
+    def __init__(
+        self, deferred: frozenset[int] = frozenset(), empty_cache: frozenset[str] = frozenset()
+    ) -> None:
+        super().__init__(deferred)
+        self.empty_cache = empty_cache
+
     def visit_Call(self, node: ast.Call) -> None:
-        # tensor.item(), tensor.cpu(), etc.
-        if isinstance(node.func, ast.Attribute):
-            if node.func.attr in BANNED_ATTRS:
-                self.found.append((node.func.attr + "()", node.lineno))
-            # torch.cuda.empty_cache()
-            if node.func.attr == "empty_cache":
-                self.found.append(("torch.cuda.empty_cache()", node.lineno))
+        f = node.func
+        name = None
+        if isinstance(f, ast.Attribute):  # tensor.item(), torch.cuda.empty_cache()
+            name = f.attr
+        elif isinstance(f, ast.Name) and f.id in self.empty_cache:
+            name = "empty_cache"
+        elif (  # getattr(tensor, "item")()
+            isinstance(f, ast.Call)
+            and isinstance(f.func, ast.Name)
+            and f.func.id == "getattr"
+            and len(f.args) > 1
+            and isinstance(f.args[1], ast.Constant)
+        ):
+            name = f.args[1].value
+        if name in BANNED_ATTRS:
+            self.found.append((f"{name}()", node.lineno))
+        elif name == "empty_cache":
+            self.found.append(("torch.cuda.empty_cache()", node.lineno))
         self.generic_visit(node)
 
 
@@ -389,6 +436,45 @@ def _functions_outermost(tree: ast.AST):
             yield from _functions_outermost(node)
 
 
+_CONSTRUCTORS = frozenset({"__init__", "__post_init__"})
+_CALLABLES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
+def _engine_modules(root: Path) -> frozenset[Path]:
+    return frozenset(src_files(root / "engine")) if (root / "engine").is_dir() else frozenset()
+
+
+def _engine_scopes(tree: ast.Module):
+    """``(name, nodes, deferred)`` for every body of an engine module that a step can run."""
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Lambda):
+            yield "<lambda>", [node.body], frozenset()
+        elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            stack.extend(reversed(list(ast.iter_child_nodes(node))))
+        elif node.name in _CONSTRUCTORS:
+            later = [n for n in ast.walk(node) if n is not node and isinstance(n, _CALLABLES)]
+            inner = {id(c) for n in later for c in ast.walk(n) if c is not n}
+            for n in (n for n in later if id(n) not in inner):
+                yield node.name, [n.body] if isinstance(n, ast.Lambda) else n.body, frozenset()
+        else:
+            yield node.name, node.body, _deferred_callables(node)
+
+
+def _term_functions(tree: ast.Module) -> list:
+    """The term hooks of each class plus the same-module functions they call or pass on."""
+    functions = qualified_functions(tree)
+    roots = [n for n in functions if n.rpartition(".")[2] in TERMS_HOOKS]
+    reached = _helper_closure(functions, roots, frozenset(), references=True)
+    return [functions[n] for n in reached]
+
+
+def _method_scopes(candidates: list):
+    for node in candidates:
+        yield node.name, node.body, _deferred_callables(node)
+
+
 def _scan_violations(root: Path | None = None) -> list[dict[str, str | int]]:
     """Return all training-loop discipline violations found via AST.
 
@@ -398,6 +484,7 @@ def _scan_violations(root: Path | None = None) -> list[dict[str, str | int]]:
     root = STRATEGIES_ROOT if root is None else root
     violations: list[dict[str, str | int]] = []
     stage_modules = _derive_loss_stage_modules(root)
+    engine_modules = _engine_modules(root)
     for py_file in src_files(root):
         try:
             # Real tree: keep the src-relative key the allow-list is written in.
@@ -408,32 +495,28 @@ def _scan_violations(root: Path | None = None) -> list[dict[str, str | int]]:
             tree = parse_file(py_file)
         except (OSError, SyntaxError):
             continue
-        if py_file in stage_modules:
-            candidates = list(_functions_outermost(tree))
+        if py_file in engine_modules:
+            scopes = _engine_scopes(tree)
+        elif py_file in stage_modules:
+            scopes = _method_scopes(list(_functions_outermost(tree)))
         else:
-            candidates = [
+            named = [
                 n
                 for n in ast.walk(tree)
                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and n.name in TARGET_METHODS
             ]
-        for node in candidates:
-            deferred = _deferred_callables(node)
-            finder = _BannedCallFinder(deferred)
+            scopes = _method_scopes(list(dict.fromkeys([*named, *_term_functions(tree)])))
+        aliases = _empty_cache_names(tree)
+        for name, body, deferred in scopes:
+            finder = _BannedCallFinder(deferred, aliases)
             implicit = _ImplicitSyncFinder(deferred)
             # Visit only the *body* of the method (not nested class defs)
-            for child in node.body:
+            for child in body:
                 finder.visit(child)
                 implicit.visit(child)
             for call, lineno in finder.found + implicit.found:
-                violations.append(
-                    {
-                        "file": rel,
-                        "method": node.name,
-                        "call": call,
-                        "line": lineno,
-                    }
-                )
+                violations.append({"file": rel, "method": name, "call": call, "line": lineno})
     return violations
 
 
@@ -874,6 +957,119 @@ class TestCallableBodiesCountOnlyWhenRun:
         assert self._calls(tmp_path, body) == ["tolist()"]
 
 
+def _plant_engine(tmp_path: Path, body: str, module: str = "parts.py") -> list[tuple[str, str]]:
+    (tmp_path / "engine").mkdir()
+    (tmp_path / "engine" / module).write_text(body, encoding="utf-8")
+    return [(v["method"], v["call"]) for v in _scan_violations(tmp_path)]
+
+
+def _part(method: str, body: str) -> str:
+    return f"class Part:\n    def {method}(self, x, xs):\n{body}"
+
+
+class TestTheStepEngineIsAudited:
+    """The composed engine runs every step under names the base call graph never reaches."""
+
+    @pytest.mark.architecture
+    @pytest.mark.parametrize(
+        "method",
+        ["prepare", "predict", "adapt", "report", "compute", "run", "__call__", "_add_terms"],
+    )
+    def test_each_step_method_is_audited(self, tmp_path, method) -> None:
+        body = _part(method, "        return x.item()\n")
+        assert _plant_engine(tmp_path, body) == [(method, "item()")]
+
+    @pytest.mark.architecture
+    @pytest.mark.parametrize(
+        ("expected", "statement"),
+        [
+            ("item()", "x.item()"),
+            ("cpu()", "x.cpu()"),
+            ("tolist()", "x.tolist()"),
+            ("numpy()", "x.numpy()"),
+            (_EMPTY_CACHE, _EMPTY_CACHE),
+            ("item()", "[t.item() for t in xs]"),
+            ("cpu()", "{k: v.cpu() for k, v in xs.items()}"),
+            ("item()", "sum(t.item() for t in xs)"),
+            ("item()", "(lambda: x.item())()"),
+            ("item()", 'self.log(f"{x.item():.6f}")'),
+            ("item()", 'getattr(x, "item")()'),
+            ("cpu()", 'getattr(x, "cpu")()'),
+        ],
+    )
+    def test_each_shape_is_caught(self, tmp_path, expected, statement) -> None:
+        body = _part("predict", f"        {statement}\n")
+        assert _plant_engine(tmp_path, body) == [("predict", expected)]
+
+    @pytest.mark.architecture
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "from torch.cuda import empty_cache\ndef run(x):\n    empty_cache()\n",
+            "from torch.cuda import empty_cache as ec\ndef run(x):\n    ec()\n",
+            "def run(x):\n    from torch.cuda import empty_cache as ec\n    ec()\n",
+            "import torch.cuda as tc\ndef run(x):\n    tc.empty_cache()\n",
+        ],
+    )
+    def test_an_imported_or_aliased_empty_cache_is_caught(self, tmp_path, source) -> None:
+        assert _plant_engine(tmp_path, source) == [("run", _EMPTY_CACHE)]
+
+    @pytest.mark.architecture
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            ("def helper(t):\n    return t.item()\n", ("helper", "item()")),
+            (_part("adapt", "        if x.any():\n            pass\n"), ("adapt", "if any()")),
+            (
+                _part("predict", "        def h():\n            return x.cpu()\n        h()\n"),
+                ("predict", "cpu()"),
+            ),
+            (
+                "class P:\n    def __init__(self):\n        self.f = lambda t: t.item()\n",
+                ("__init__", "item()"),
+            ),
+            (
+                "class P:\n    def __init__(self):\n        def f(t):\n            return t.cpu()\n"
+                "        self.f = f\n",
+                ("__init__", "cpu()"),
+            ),
+            ("class P:\n    f = lambda self, t: t.item()\n", ("<lambda>", "item()")),
+            (
+                "try:\n    pass\nexcept ImportError:\n    def run(x):\n        x.item()\n",
+                ("run", "item()"),
+            ),
+        ],
+    )
+    def test_helpers_and_deferred_homes_are_caught(self, tmp_path, source, expected) -> None:
+        assert _plant_engine(tmp_path, source) == [expected]
+
+    @pytest.mark.architecture
+    def test_a_new_engine_module_is_audited(self, tmp_path) -> None:
+        body = _part("compute", "        return x.item()\n")
+        assert _plant_engine(tmp_path, body, "later_parts.py") == [("compute", "item()")]
+
+    @pytest.mark.architecture
+    @pytest.mark.parametrize(
+        "source",
+        [
+            _part("predict", "        return x.detach().mean()\n"),
+            _part("report", '        """Never call .item() here."""\n'),
+            _part("adapt", '        self.save(extra={"t": lambda: x.tolist()})\n'),
+            _part("run", '        return getattr(x, "shape")\n'),
+            "class P:\n    def __init__(self, cfg):\n        self.w = cfg.item()\n",
+        ],
+    )
+    def test_compliant_engine_code_stays_green(self, tmp_path, source) -> None:
+        assert _plant_engine(tmp_path, source) == []
+
+    @pytest.mark.architecture
+    def test_the_real_engine_is_scanned_and_holds_one_recorded_sync(self) -> None:
+        stems = {p.stem for p in _engine_modules(STRATEGIES_ROOT)}
+        assert {"engine", "reconstruction_parts"} <= stems
+        found = [v for v in _scan_violations() if "strategies/engine/" in v["file"]]
+        assert [(v["method"], v["call"]) for v in found] == [("__call__", "item()")]
+
+
 _PLANT_STRATEGY = (
     "from spectramr.infrastructure.training.strategies.diffusion.losses_pass import Assembler\n"
     "class S:\n"
@@ -980,6 +1176,74 @@ class TestTheLossStagesAreAudited:
         recorded = sum(_allowance(k) for k in _load_known() if "strategies/diffusion/" in k["file"])
         assert len(found) == recorded == 3
         assert {v["file"].rsplit("/", 1)[1] for v in found} == {"losses_terms.py"}
+
+
+_TERMS = "class S:\n    def _plan_step(self, step):\n        "
+
+
+class TestTheTermHookIsAudited:
+    """Code reachable only through ``_plan_step`` runs in the step."""
+
+    @pytest.mark.architecture
+    @pytest.mark.parametrize(
+        ("body", "method"),
+        [
+            ('return (T("a", lambda x: x.item()),)\n', "_plan_step"),
+            ('return (T("a", self._a),)\n    def _a(self, x):\n        return x.item()\n', "_a"),
+            (
+                'return (T("a", lambda x: self._a(x)),)\n'
+                "    def _a(self, x):\n        return self._b(x)\n"
+                "    def _b(self, x):\n        return x.item()\n",
+                "_b",
+            ),
+            (
+                "p = functools.cache(self._a)\n        return (T('a', p),)\n"
+                "    def _a(self, x):\n        return x.item()\n",
+                "_a",
+            ),
+            ('return (T("a", helper),)\ndef helper(x):\n    return x.item()\n', "helper"),
+        ],
+        ids=["lambda", "method-reference", "through-a-call", "cached", "module-function"],
+    )
+    def test_a_sync_behind_a_term_is_caught(self, tmp_path, body, method) -> None:
+        found = _scan_violations(_plant_strategy(tmp_path, _TERMS + body))
+        assert [(v["method"], v["call"]) for v in found] == [(method, "item()")]
+
+    @pytest.mark.architecture
+    def test_a_sync_behind_an_inline_term_is_caught(self, tmp_path) -> None:
+        source = (
+            "class S:\n    def _own_terms(self):\n        part = shared_parts(self._a)\n"
+            "        return (T('a', part('a')),)\n    def _a(self, ctx):\n        return ctx.item()\n"
+        )
+        found = _scan_violations(_plant_strategy(tmp_path, source))
+        assert [(v["method"], v["call"]) for v in found] == [("_a", "item()")]
+
+    @pytest.mark.architecture
+    def test_a_helper_no_term_reaches_is_not_audited(self, tmp_path) -> None:
+        body = "return ()\n    def _setup(self):\n        return cfg.item()\n"
+        assert _scan_violations(_plant_strategy(tmp_path, _TERMS + body)) == []
+
+    @pytest.mark.architecture
+    @pytest.mark.parametrize(
+        ("body", "method"),
+        [
+            (
+                "def term(x):\n            return x.item()\n"
+                "        return step, (T('a', term),)\n",
+                "_plan_step",
+            ),
+            (
+                "return step, self._more()\n    def _more(self):\n"
+                "        return (T('a', lambda x: x.item()),)\n",
+                "_more",
+            ),
+        ],
+        ids=["nested-closure", "helper"],
+    )
+    def test_a_sync_behind_the_step_plan_is_caught(self, tmp_path, body, method) -> None:
+        source = "class S:\n    def _plan_step(self, step):\n        " + body
+        found = _scan_violations(_plant_strategy(tmp_path, source))
+        assert [(v["method"], v["call"]) for v in found] == [(method, "item()")]
 
 
 class TestTargetMethodDerivation:

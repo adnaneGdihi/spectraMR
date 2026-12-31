@@ -21,6 +21,7 @@ from spectramr.data.chain.stages import StagePlacement
 from spectramr.data.plane._native import native
 from spectramr.data.plane.compose import Compose
 from spectramr.data.plane.device_batch import collate_refusal
+from spectramr.data.plane.device_steps import is_torch_step
 
 logger = logging.getLogger(__name__)
 
@@ -64,10 +65,13 @@ def refused_stages(transforms: Sequence[Any]) -> list[str]:
     """The members no device chain runs, each once, in chain order; of a composite, its members."""
     out: list[str] = []
     for member in transforms:
+        if is_torch_step(member):
+            continue
         try:
             native.ChainCursor(Compose([member]), 0, 0, ["0"], [0])
         except NotImplementedError:
             nested = getattr(member, "transforms", None) or getattr(member, "transforms_dict", ())
+            # A torch step inside a composite has no device form there, so the composite is named.
             out += refused_stages(list(nested)) or [type(member).__name__]
     return list(dict.fromkeys(out))
 

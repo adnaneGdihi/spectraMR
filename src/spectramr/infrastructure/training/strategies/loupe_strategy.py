@@ -13,6 +13,7 @@ Pattern in MRI" (IPMI 2019, MRM 2020).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, ClassVar
 
@@ -21,7 +22,11 @@ from torch import nn
 
 from spectramr.core.rank_select import topk
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE, OwnedParameter
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.elementary import shared_loss
 
+from .engine import LossTerm
+from .engine.terms import ValueTerm
 from .line_undersampling import undersample_lines
 from .mixins.utils import pick_present
 from .reconstruction import ReconstructionTrainingStrategy
@@ -183,28 +188,12 @@ class LOUPEStrategy(ReconstructionTrainingStrategy):
         """Undersample ``image`` with the learned per-line mask in k-space."""
         return undersample_lines(image, mask_line)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Apply learned mask in k-space, then dispatch to recon losses + density penalty.
-
-        Signature matches the canonical keyword-only contract documented at
-        ``base.py::_compute_losses_impl``. The previous positional-``batch``
-        signature broke any call path that reached the parent (audit F1)
-        because the orchestrator forwards keyword args including ``input_batch=``.
-
-        The previous body called ``super()`` on the RAW input and never invoked
-        ``_ensure_mask`` / ``_gumbel_sigmoid_mask`` / ``_current_tau`` — so the
-        learned sampling mask was never created, sampled, or applied (the
-        learnable acquisition was dead). We now wire it: ensure + register the
-        logits, sample a soft mask, undersample the input in k-space, and feed
-        the masked input to the recon backbone.
-        """
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """Undersample the input with the learned mask and add the density penalty."""
+        input_batch = step.input_batch
+        batch = self._resolve_legacy_batch(input_batch, step.extras)
         masked_input = pick_present(batch if isinstance(batch, torch.Tensor) else None, input_batch)
         training = bool(self.generator_model.training)
         # The training step's one call_owned output; the mask and the density penalty share it.
@@ -227,37 +216,27 @@ class LOUPEStrategy(ReconstructionTrainingStrategy):
                 mask = self._eval_mask(logits.detach())
             masked_input = self._apply_learned_mask(masked_input, mask)
 
-        # Run base reconstruction forward + losses on the (now-undersampled) input.
-        base_losses = super()._compute_losses_impl(
-            input_batch=masked_input,
-            target_batch=target_batch,
-            epoch=epoch,
-            **kwargs,
-        )
-        if not self._adaptive_cfg.enabled:
-            return base_losses
-
-        if not training:
-            return base_losses
+        step, terms = super()._plan_step(replace(step, input_batch=masked_input))
+        if not self._adaptive_cfg.enabled or not training:
+            return step, terms
         self._steps_seen += 1
+        if self._mask_logits is None:
+            return step, terms
 
-        # Density penalty: pull sigmoid(logits) (expected sampling rate) toward
-        # the target acceleration. This is the only gradient signal that fights
-        # the recon loss's incentive to sample everything.
-        if self._mask_logits is not None:
-            if owned is None:
-                owned = self.call_owned("_mask_logits")
-            expected_rate = torch.sigmoid(owned).mean()
-            density_loss = (expected_rate - self._adaptive_cfg.target_rate).pow(2)
-            base_losses["loss_density_penalty"] = (
-                self._adaptive_cfg.density_penalty_lambda * density_loss
-            )
-            # Add to total loss key in convention used by base strategy.
-            for total_key in ("loss_total", "g_total_loss"):
-                if total_key in base_losses:
-                    base_losses[total_key] = (
-                        base_losses[total_key] + base_losses["loss_density_penalty"]
-                    )
-                    break
+        def expected_rate() -> torch.Tensor:
+            logits_now = self.call_owned("_mask_logits") if owned is None else owned
+            return torch.sigmoid(logits_now).mean()
 
-        return base_losses
+        return step, (*terms, self._density_term("loss_density_penalty", expected_rate))
+
+    def _density_term(self, name: str, rate: Callable[[], torch.Tensor]) -> ValueTerm:
+        """Pulls the expected sampling rate to the target.
+
+        It is the only gradient that fights the recon loss's incentive to sample everything.
+        """
+        cfg = self._adaptive_cfg
+        return ValueTerm(
+            name,
+            lambda _: shared_loss("sampling_density_penalty")(rate(), cfg.target_rate),
+            cfg.density_penalty_lambda,
+        )

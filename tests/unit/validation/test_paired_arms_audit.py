@@ -15,6 +15,8 @@ Three responsibilities under test:
 
 from __future__ import annotations
 
+import dataclasses
+
 from pathlib import Path
 from typing import Any
 
@@ -35,10 +37,14 @@ _ARM_B_REL = (
 )
 
 
-# The locus pair's treatment (#934): per-step proximal hard DC, and the multi-step cold
+# The locus pair's treatment (#934): the model's domain, per-step proximal hard DC, and the multi-step cold
 # sampler that only the k-space locus reads. Everything else must match.
 _LOCUS_TREATMENT = frozenset(
-    {"physics.data_consistency", "validation.sampling.enable_multistep_cold"}
+    {
+        "model.model_domain",
+        "physics.data_consistency",
+        "validation.sampling.enable_multistep_cold",
+    }
 )
 
 # Read only by Arm B's k-space generator; Arm A's image generator builds its own real
@@ -211,6 +217,14 @@ class TestArmDeclaringBothSpellingsIsRefused:
     the original 1e-4 overwrote it.
     """
 
+    @pytest.fixture(autouse=True)
+    def _a_folding_record(self, monkeypatch) -> None:
+        """No live record folds any more; the walker still has to handle one that does."""
+        from spectramr.config.schemas.renames import RENAMES
+
+        key = next(k for k, r in RENAMES.items() if r.legacy == "optimization.learning_rate")
+        monkeypatch.setitem(RENAMES, key, dataclasses.replace(RENAMES[key], posture="fold"))
+
     def test_disagreeing_duplicate_declarations_raise(self, tmp_path: Path) -> None:
         def mutate(b: dict) -> None:
             _set_lr(b, 1.0e-4)
@@ -294,6 +308,14 @@ class TestStagedRenamePathsAreNormalised:
     the period the migration is running.
     """
 
+    @pytest.fixture(autouse=True)
+    def _a_folding_record(self, monkeypatch) -> None:
+        """No live record folds any more; the walker still has to handle one that does."""
+        from spectramr.config.schemas.renames import RENAMES
+
+        key = next(k for k, r in RENAMES.items() if r.legacy == "optimization.learning_rate")
+        monkeypatch.setitem(RENAMES, key, dataclasses.replace(RENAMES[key], posture="fold"))
+
     @staticmethod
     def _walk(doc):
         from spectramr.infrastructure.validation.paired_arms_audit import (
@@ -363,7 +385,7 @@ class TestAllowListIsCanonical:
     def test_no_allowlist_entry_is_a_retired_path(self) -> None:
         from spectramr.config.schemas.renames import RENAMES
 
-        fold = {r.legacy: r.canonical for r in RENAMES.values() if r.posture == "fold"}
+        fold = {r.legacy: r.canonical for r in RENAMES.values()}
         stale = sorted(f"{p} -> {fold[p]}" for p in self._allow_paths() if p in fold)
         assert not stale, (
             "these allow-list paths are retired spellings, so `_walk` will never "
@@ -371,9 +393,9 @@ class TestAllowListIsCanonical:
         )
 
     def test_the_check_can_fire(self) -> None:
-        """Anti-vacuity: the fold table must be non-empty, or the test proves
+        """Anti-vacuity: the rename table must be non-empty, or the test proves
         nothing about any spelling."""
         from spectramr.config.schemas.renames import RENAMES
 
-        assert any(r.posture == "fold" for r in RENAMES.values())
+        assert RENAMES
         assert self._allow_paths(), "the allow-list is empty"

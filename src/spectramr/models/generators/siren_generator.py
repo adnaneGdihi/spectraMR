@@ -55,6 +55,9 @@ class SIRENGenerator(IGenerator, nn.Module):
     an internal coordinate grid.
     """
 
+    #: Read by ``_is_implicit_model``: the class name alone would swap the image for a grid.
+    takes_image_input = True
+
     def __init__(
         self,
         in_channels: int = 2,

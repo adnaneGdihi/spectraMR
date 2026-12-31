@@ -228,7 +228,12 @@ _ARMS = {
     "bloch_sb": "experiments/inprogress/frontier_2026/frontier_bloch_schrodinger_bridge.yaml",
     "pfode": "experiments/inprogress/frontier_2026/frontier_flow_matching_pfode.yaml",
 }
-_FIXED_IN_CORPUS = {"idea_1": 2}  # arm -> the out_channels it declared before its fix
+_FIXED_IN_CORPUS = {"idea_1": 2, "bloch_sb": 1}  # arm -> an out_channels its target chain contradicts
+_EXP73_ADAPTERS = types.SimpleNamespace(
+    pre_model=[],
+    pre_loss_target=[types.SimpleNamespace(name=n) for n in IFFT_MAG],
+    post_model=[],
+)
 _CHANNEL_CHECKS = {"domain_alignment", "adapter_chain_channel_resolution", CHECK}
 
 
@@ -249,18 +254,23 @@ def _errors(settings) -> set[tuple[str, str]]:
 @pytest.mark.parametrize("arm", sorted(_ARMS))
 def test_reproduced_arm_is_refused(arm: str) -> None:
     settings = _settings(arm)
+    if arm == "exp73":
+        # The arm now compares k-space with k-space; put its image-magnitude target back.
+        settings = settings.model_copy(update={"adapters": _EXP73_ADAPTERS})
     if arm in _FIXED_IN_CORPUS:
-        # The corpus arm now declares the folded width; put the defective width back.
+        # The corpus arm is consistent now; put a contradicting width in.
         broken = settings.model.model_copy(update={"out_channels": _FIXED_IN_CORPUS[arm]})
         settings = settings.model_copy(update={"model": broken})
     res = _run(settings)
     assert not res.passed and res.severity == "error", res.message
 
 
-@pytest.mark.parametrize("arm", ["exp73", "bloch_sb"])
+@pytest.mark.parametrize("arm", ["exp73"])
 def test_corrected_arm_passes_every_channel_check(arm: str) -> None:
     """``out_channels: 1`` is one owner fix; no other channel check may refuse it."""
     settings = _settings(arm)
+    if arm == "exp73":
+        settings = settings.model_copy(update={"adapters": _EXP73_ADAPTERS})
     fixed = settings.model_copy(
         update={"model": settings.model.model_copy(update={"out_channels": 1})}
     )
@@ -268,3 +278,27 @@ def test_corrected_arm_passes_every_channel_check(arm: str) -> None:
     assert any(name == CHECK for name, _ in before)
     assert not {name for name, _ in after} & _CHANNEL_CHECKS, after
     assert {name for name, _ in after} <= {name for name, _ in before}
+
+
+@pytest.mark.parametrize(
+    "arm",
+    [
+        "10_paradigms/exp_02_fourier_neural_operator",
+        "physics_driven/experiment_112_deep_unfolding",
+        "physics_driven/experiment_38_parallel_imaging_deep_sense",
+        "physics_driven/experiment_41_physics_informed_motion_networks_pimn",
+        "physics_driven/experiment_53_maxwell_regularized_pinn",
+        "physics_driven/experiment_54_neural_operator_reconstruction_fno",
+        "physics_driven/experiment_87_pinn_mri",
+        "transformers/experiment_73_causal_transformer",
+    ],
+)
+def test_the_arm_compares_its_output_with_a_target_of_its_width(arm: str) -> None:
+    """Each of these stopped at the first step with [DomainMismatch]."""
+    from spectramr.config.settings import TrainingSettings
+
+    path = _ROOT / "experiments/inprogress" / f"{arm}.yaml"
+    if not path.exists():
+        pytest.skip(f"{arm} is not in this tree")
+    errors = {name for name, _ in _errors(TrainingSettings.from_yaml(str(path)))}
+    assert not errors & _CHANNEL_CHECKS, errors

@@ -39,6 +39,7 @@ from spectramr.config.schemas.loss import LossConfigSchema
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.training.builders.loss_builder import LossBuilder
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from tests.utils.weight_table_stub import declared
 
 _BUILDER_LOGGER = "spectramr.infrastructure.training.builders.loss_builder"
 
@@ -162,11 +163,10 @@ def test_a_non_empty_stack_never_resolves_the_strategy() -> None:
         ("fmri_surface_strategies", "HRFManifoldDiffusionStrategy"),
         ("multi_echo_b0_fit_strategy", "MultiEchoB0FitStrategy"),
         ("jepa_strategy", "JEPAStrategy"),
-        ("beltrami_motion_cortical_strategies", "BeltramiMotionCorrectionStrategy"),
     ],
 )
 def test_self_contained_strategies_declare_their_objective(module: str, name: str) -> None:
-    """These compute their own loss and read no list entry; undeclared, 43 arms refused to build."""
+    """The builder makes nothing for these; undeclared, 43 arms refused to build."""
     import importlib
 
     from spectramr.infrastructure.training.strategies.loss_folding import (
@@ -178,4 +178,5 @@ def test_self_contained_strategies_declare_their_objective(module: str, name: st
     )
     assert declares_inline_objective(cls)
     builder = _builder_with_no_losses(f"{cls.__module__}.{cls.__qualname__}")
+    builder._config.losses = declared(**dict.fromkeys(cls.required_losses, 1.0))
     assert builder.validate() is builder

@@ -220,3 +220,13 @@ def local_shard(t: Any) -> Any:
     """
     to_local = getattr(t, "to_local", None)
     return (t if to_local is None else to_local()).detach()
+
+
+def refuse_shared_state(kind: str, name: str, component: object) -> None:
+    """Raise if ``component`` holds parameters or buffers, which sharing it would share."""
+    for attr in ("parameters", "buffers"):
+        members = getattr(component, attr, None)
+        if members is not None and any(True for _ in members()):
+            raise ValueError(
+                f"{kind} {name!r} holds {attr} and cannot be shared; build it once at its owner."
+            )

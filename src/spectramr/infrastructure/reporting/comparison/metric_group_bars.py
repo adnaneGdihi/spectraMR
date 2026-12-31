@@ -19,7 +19,9 @@ from matplotlib.patches import Patch
 from spectramr.core.metrics.metric_directions import resolve_direction
 from spectramr.core.metrics.reciprocal import is_reciprocal
 
+from ..legend import reserve_legend_space
 from ..metadata import RunMetadata
+from ..palette import MUTED
 from ..style import pretty_label
 from ._bars import GAP, arm_colours, decorate, draw_bar, grouped_positions, wrap_label
 from ._grid import new_grid, write_chunks
@@ -78,23 +80,23 @@ def _draw(chunk, rows, variants, omitted, phases):
                     )
         decorate(ax, positions, spans, layout, tick_labels=False, headers=False)
         ax.set_xticks([sum(spans[m]) / 2 for m in shown])
-        ax.set_xticklabels([wrap_label(pretty_label(m), 14) for m in shown], fontsize=6)
+        ax.set_xticklabels([wrap_label(pretty_label(m), 14) for m in shown])
         ax.set_ylabel("improvement (%)")
         ax.set_title(
-            "validation" if phase == "val" else "inference", fontsize="x-small", loc="left"
+            "validation" if phase == "val" else "inference", fontsize="small", loc="left"
         )
     fig.legend(
-        handles=[Patch(facecolor=colours[a], edgecolor="#555555", label=a) for a in variants],
+        handles=[Patch(facecolor=colours[a], edgecolor=MUTED, label=a) for a in variants],
         loc="lower center",
         ncol=min(len(variants), 6),
         frameon=False,
-        fontsize="x-small",
+        fontsize="small",
     )
     note = "improvement over the baseline; up = better by each metric's declared direction; whisker: bootstrap 95 % interval"
     if omitted:
         note += "; not drawn: " + ", ".join(f"{m} ({why})" for m, why in list(omitted.items())[:4])
-    fig.suptitle(note, fontsize="x-small")
-    fig.tight_layout(rect=(0, 0.07, 1, 0.94))
+    fig.suptitle(note, fontsize="small")
+    fig.tight_layout(rect=(0, reserve_legend_space(fig), 1, 1))
     return fig
 
 

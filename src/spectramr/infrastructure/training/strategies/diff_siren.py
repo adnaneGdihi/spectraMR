@@ -1,22 +1,32 @@
-from typing import ClassVar
+from collections.abc import Mapping
+from typing import Any, ClassVar
 
 import torch
 
 from spectramr.config.schemas.enums import LifecycleStage
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+    NamedTotal,
+    own_loss_computer,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term
+from spectramr.infrastructure.training.strategies.listed_loss_build import pair_term
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
-from spectramr.models.losses.cross_contrast_losses import LNCCLoss
+from spectramr.models.losses.elementary import shared_loss
 
-# Fixed constants, not knobs: no config schema field carries them, so a YAML key could
-# not reach them. The reconstruction term needs no factor; the computer weights it.
+# A fixed constant: no config schema field carries it.
 CURRICULUM_SWITCH_EPOCH = 10
-LAMBDA_PDE = 1e-3
-LAMBDA_LNCC = 0.1
 
 
-class DIFFSirenStrategy(BaseTrainingStrategy):
+class DIFFSirenStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """
     Distributed Implicit Fiducial Framework (DIFF) Curriculum Strategy.
 
@@ -39,6 +49,14 @@ class DIFFSirenStrategy(BaseTrainingStrategy):
     forwards_loss_components: ClassVar[bool] = True
     objective_needs_input_grad: ClassVar[bool] = True  # Laplacian of S w.r.t. coordinates
 
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "lncc": "image_losses",
+        "siren_laplacian_energy": "image_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"lncc"})
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = True
+
     def __init__(self, env=None, device=None, **kwargs):
         """Initialize DIFFSirenStrategy.
 
@@ -50,7 +68,6 @@ class DIFFSirenStrategy(BaseTrainingStrategy):
         super().__init__(env=env, device=device, **kwargs)
 
         self.curriculum_switch_epoch = CURRICULUM_SWITCH_EPOCH
-        self.lambda_pde = LAMBDA_PDE
 
         # Models
         self.model = self.env.generator
@@ -59,9 +76,6 @@ class DIFFSirenStrategy(BaseTrainingStrategy):
         self.loss_computer = UnifiedReconstructionLossComputer(
             config=self.config, device=self.device
         )
-
-        # Paradigm-specific losses (LNCC is cross-contrast, not standard reconstruction)
-        self.lncc = LNCCLoss(window_size=9)
 
         # Determine current stage (set in on_epoch_start)
         self.is_stage_2 = False
@@ -98,73 +112,35 @@ class DIFFSirenStrategy(BaseTrainingStrategy):
             0
         ][:, 1]
 
-        lap_sq = (laplace_real_x + laplace_real_y) ** 2 + (laplace_imag_x + laplace_imag_y) ** 2
-        return torch.mean(lap_sq)
-
-    def _compute_losses_impl(self, input_batch, target_batch, epoch, **kwargs):
-        """Compute DIFF-SIREN curriculum losses.
-
-        Reconstruction losses are delegated to UnifiedReconstructionLossComputer (SSOT).
-        Paradigm-specific losses (LNCC, PDE Laplacian) remain strategy-managed.
-
-        Args:
-            input_batch: Input tensor (undersampled k-space or image).
-            target_batch: Target tensor (fully-sampled image).
-            epoch: Current epoch for curriculum switching.
-            **kwargs: Additional arguments (batch dict, etc.).
-
-        Returns:
-            dict[str, torch.Tensor]: Loss dict with g_total_loss key.
-        """
-        losses = {}
-
-        # Check curriculum stage
-        if epoch >= self.curriculum_switch_epoch and not self.is_stage_2:
-            self.is_stage_2 = True
-
-        # Standard forward pass through model
-        pred = self.model(input_batch)
-        if isinstance(pred, tuple):
-            pred = pred[0]
-
-        # SSOT: Delegate reconstruction loss to loss_computer
-        env_losses = {}
-        if self.env and hasattr(self.env, "losses"):
-            env_losses = self.env.losses or {}
-
-        # Thread the live loop iteration (the loop passes ``iteration``, never
-        # ``step``, so ``kwargs.get("step", 0)`` froze any step-gated schedule
-        # at 0 — pitfall #16).
-        loss_output = self.loss_computer.compute(
-            pred=pred,
-            target=target_batch,
-            epoch=epoch,
-            iteration=resolve_loop_iteration(self),
-            losses_dict=env_losses,
+        return shared_loss("siren_laplacian_energy")(
+            laplace_real_x + laplace_real_y, laplace_imag_x + laplace_imag_y
         )
 
-        loss_recon = loss_output.total
-        losses.update(loss_output.components)
-        losses["loss_recon"] = loss_recon
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        if step.epoch >= self.curriculum_switch_epoch and not self.is_stage_2:
+            self.is_stage_2 = True
+        return PreparedInputs(step.input_batch, batch_context={"target": step.target_batch})
 
-        # Paradigm-specific: LNCC loss (cross-contrast, not standard
-        # reconstruction). No except-swallow: the earlier bare `except Exception:
-        # loss_lncc = 0` collapsed the arm's distinctive cross-contrast objective
-        # to a plain reconstruction on any error while smoke still PASSed
-        # (pitfalls #9/#16). Let a genuine failure surface.
-        loss_lncc = self.lncc(pred, target_batch)
-        losses["loss_lncc"] = loss_lncc * LAMBDA_LNCC
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        pred = self.model(prepared.model_input)
+        return Prediction(pred[0] if isinstance(pred, tuple) else pred)
 
-        # PDE regularization if SIREN module exists (paradigm-specific physics).
-        # Same rule: a failing SIREN Laplacian must raise, not vanish silently.
-        if hasattr(self.model, "siren"):
-            loss_pde = self._compute_laplacian_loss(self.model.siren)
-            losses["loss_pde"] = loss_pde * self.lambda_pde
+    def _step_computer(self, terms: tuple[LossTerm, ...]) -> tuple[Any, dict[str, Any]]:
+        computer, declared = own_loss_computer(self, terms)
+        return NamedTotal(computer, "loss_recon"), declared
 
-        # Total loss
-        g_total = loss_recon + losses["loss_lncc"]
-        if "loss_pde" in losses:
-            g_total = g_total + losses["loss_pde"]
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """LNCC and, for a model with a SIREN, its PDE residual, at their declared weights.
 
-        losses["g_total_loss"] = g_total
-        return losses
+        Neither is guarded: a failing term raises rather than collapsing the arm to a plain
+        reconstruction (pitfalls #9/#16).
+        """
+        lncc = pair_term(self, "loss_lncc", "lncc")
+        if not hasattr(self.model, "siren"):
+            return (lncc,)
+        pde = Term(
+            "loss_pde",
+            lambda ctx: self._compute_laplacian_loss(self.model.siren),
+            "siren_laplacian_energy",
+        )
+        return (lncc, *self._live(pde))

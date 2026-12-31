@@ -12,6 +12,7 @@ import pandas as pd
 
 from spectramr.infrastructure.reporting.legend import sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata
+from spectramr.infrastructure.reporting.palette import DENSITY
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
 from spectramr.infrastructure.reporting.style import (
     column_width,
@@ -36,7 +37,7 @@ def make(
     table = _frame.wide(slice_df)
     if table is None:
         return None
-    pair = _frame.pick_metrics(table, metrics, k=2)
+    pair = _frame.pick_metrics(table, metrics, k=2)[:2]
     if len(pair) < 2:
         return None
     x, y = pair
@@ -55,8 +56,8 @@ def make(
         if len(sub) < 3:
             ax.set_axis_off()
             continue
-        artist = ax.hexbin(sub[x], sub[y], gridsize=28, mincnt=1, cmap="viridis", linewidths=0)
-        ax.set_title(method, fontsize="x-small")
+        artist = ax.hexbin(sub[x], sub[y], gridsize=28, mincnt=1, cmap=DENSITY, linewidths=0)
+        ax.set_title(method, fontsize="small")
         ax.set_xlabel(pretty_label(x))
         if i == 0:
             ax.set_ylabel(pretty_label(y))
@@ -66,7 +67,7 @@ def make(
         return None
     cbar = fig.colorbar(artist, ax=axes[0].tolist(), shrink=0.8, pad=0.02, aspect=18)
     cbar.set_label("slices")
-    cbar.ax.yaxis.set_major_locator(plt.MaxNLocator(3))
+    cbar.ax.yaxis.set_major_locator(plt.MaxNLocator(3, integer=True))
     primary = _frame.save_plot(fig, out_path, formats=formats, dpi=dpi, metadata=metadata)
     plt.close(fig)
     return primary

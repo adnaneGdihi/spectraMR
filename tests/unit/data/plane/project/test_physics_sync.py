@@ -9,7 +9,7 @@ import torch
 
 import spectramr.data.plane.project as P
 from tests.unit.data.plane._frozen_twin import twin
-from tests.unit.data.plane.project._parity import assert_same, build, owner_tio
+from tests.unit.data.plane.project._parity import assert_same, build, owner_tio, recorded
 from tests.unit.data.plane.project._parity import plane as T
 
 owner = twin(__name__, "spectramr.data.transforms.physics_sync")
@@ -39,6 +39,8 @@ def test_the_kspace_is_the_owners(dtype, kspace_key):
     }
     kw = {"source_key": "input", "kspace_key": kspace_key}
     want = owner.PhysicsSynchronization(**kw)(build(owner_tio, entries))
+    if kspace_key == "fresh":  # else ``kspace`` is the output
+        entries = recorded(want, entries, "kspace")
     got = P.PhysicsSynchronization(**kw)(build(T, entries))
     double = dtype in (torch.complex128, torch.float64)
     tol = (1e-12 if double else 2e-6) * (

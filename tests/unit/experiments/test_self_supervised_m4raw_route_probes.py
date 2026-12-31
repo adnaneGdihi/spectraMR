@@ -16,7 +16,6 @@ from __future__ import annotations
 import pytest
 import torch
 
-
 H, W, ZERO_FILL = 48, 250, 50
 CENTER_FRACTION, ACCELERATION = 0.094, 4.0
 #: M4Raw T1/T2/FLAIR share one 256x256 grid (docs/CLUSTER_DATA_LAYOUT.md);
@@ -130,8 +129,8 @@ def test_the_maps_are_espirit_on_the_masked_input(maps_run) -> None:
 
 def test_the_validation_target_is_the_leave_one_out_mean(maps_run) -> None:
     """Of the repetitions registered onto the input (``nex_registration: translation``)."""
-    from spectramr.data.m4raw.nex import _average_reps
     from spectramr.data.m4raw_registration import estimate_shift
+    from spectramr.data.nex_averaging import reduce_reps as _average_reps
 
     _, val, reps = maps_run
     shifts = [(0.0, 0.0)] + [estimate_shift(reps[0], r) for r in reps[1:]]

@@ -66,12 +66,15 @@ def _stub_recon_loss() -> None:
     from spectramr.infrastructure.training.strategies.reconstruction import (
         ReconstructionTrainingStrategy,
     )
+    from tests.unit.infrastructure.training.strategies._shared_step_stub import (
+        shared_step_stub,
+    )
 
     def _loss(self, input_batch=None, target_batch=None, epoch=0, **_kw):
         pred = self.env.generator(input_batch)
         return {"g_total_loss": (pred - target_batch).abs().mean()}
 
-    ReconstructionTrainingStrategy._compute_losses_impl = _loss
+    ReconstructionTrainingStrategy._compute_losses_impl = shared_step_stub(_loss)
 
 
 def _build(which: str, config: MagicMock):
@@ -101,7 +104,7 @@ def _build(which: str, config: MagicMock):
         config.acquisition.codesign = CodesignConfig(enabled=True, field_of_view_m=0.2)
         config.undersampling.adaptive.mask_learning_rate = 1e-2
         config.data.sampling.patch_size = [8, 8]
-        config.data.nufft_backend = "torchkbnufft"  # the schema default; a mock is refused
+        config.data.nufft_backend = "native"  # the schema default; a mock is refused
     optimizer = torch.optim.SGD(model.parameters(), lr=1e-2)
     env = create_mock_training_env(config=config, device="cpu", generator=model, opt_g=optimizer)
     if which == "multi_param":
@@ -147,7 +150,7 @@ def _losses(which: str, strategy, rank: int) -> torch.Tensor:
             "multi_contrast_signal": torch.rand(2, 2, 8, 8),
         }
         out = strategy._compute_losses_impl(x, x, 0, batch=batch)
-        return out["loss_total"]
+        return out["g_total_loss"]
     out = strategy._compute_losses_impl(input_batch=x, target_batch=x * 0.5, epoch=0)
     return out["g_total_loss"]
 
@@ -168,7 +171,8 @@ def _step_once(rank: int, store: str, which: str, out_dir: str) -> None:
     dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=WORLD)
     try:
         _bootstrap_container(out_dir)
-        _stub_recon_loss()
+        if which not in ("multi_param", "spin_sde"):  # these compute their own losses
+            _stub_recon_loss()
         torch.manual_seed(0)  # identical initialisation on both ranks
         strategy = _build(which, _config())
         torch.manual_seed(100 + rank)  # rank-dependent data and noise

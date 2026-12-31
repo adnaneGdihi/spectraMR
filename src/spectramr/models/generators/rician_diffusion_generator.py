@@ -15,8 +15,8 @@ from torch import nn
 
 from spectramr.config.schemas.child_node import ChildNode
 from spectramr.models.child_slots import ChildSlot
+from spectramr.models.construction.child_builder import build_child
 from spectramr.models.diffusion.rician_diffusion import RicianDiffusion
-from spectramr.models.factories.child_builder import build_child
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -32,6 +32,12 @@ class RicianDiffusionGenerator(IGenerator, nn.Module):
             defaulted=frozenset({"in_channels", "out_channels"}), swept=False
         ),
     }
+
+    #: ``generate`` steps with the raw output as noise, so the strategy samples it instead.
+    needs_pixel_chain: ClassVar[bool] = True
+
+    #: The strategy draws its forward noise from ``self.diffusion.forward_noise``.
+    owns_forward_noise: ClassVar[bool] = True
 
     def __init__(
         self,

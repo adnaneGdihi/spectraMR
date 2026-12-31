@@ -73,3 +73,11 @@ def test_spatial_compares_tokens_not_pooled_features(stub_timm):
     assert torch.isfinite(spatial)
     # Per-token MSE bounds the MSE of the token means from above (Jensen).
     assert spatial > pooled
+
+
+def test_gray_projection_matches_the_rgb_projection_of_a_gray_image(stub_timm):
+    gray = DINOv2PerceptualLoss(use_pretrained=False).dino_model.patch_embed.proj
+    torch.manual_seed(0)
+    rgb = _StubViT().patch_embed.proj
+    x = torch.rand(1, 1, 28, 28)
+    assert torch.allclose(gray(x), rgb(x.expand(-1, 3, -1, -1)), atol=1e-5)  # ty: ignore[not-callable]

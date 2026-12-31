@@ -25,23 +25,43 @@ from typing import Any, ClassVar
 import torch
 
 from spectramr.config.schemas.enums import HeldOutLevelKind, LifecycleStage
+from spectramr.core.metrics.registry import shared_metric
+from spectramr.core.metrics.scalar_transfer import fuse_to_host
 from spectramr.data.batch_types import read_batch_field
 from spectramr.data.plane_spec.patch_plan import declared_patch_size
+from spectramr.infrastructure.physics.fft_ops import ifft2c
 from spectramr.infrastructure.physics.kinematic_forward import KinematicForwardOperator
 from spectramr.infrastructure.physics.virtual_fiducial import (
     MotionTrajectory,
     VirtualFiducial,
 )
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
 )
+from spectramr.infrastructure.training.utils.metric_data_range import (
+    physical_unit_slice_data_range,
+    registered_psnr,
+)
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 
 logger = logging.getLogger(__name__)
 
 
-class ConcreteTTOStrategy(BaseTrainingStrategy):
+class ConcreteTTOStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Zero-shot Test-Time Optimization strategy for motion correction.
 
     Freezes the HyperMambaUNet and optimizes only the motion trajectory θ̂(t)
@@ -64,7 +84,7 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
 
     capabilities = StrategyCapabilities(
         paradigm="test_time_optimization",
-        # val_psnr here is -10 log10 of the DC loss, not the registered psnr.
+        # val_psnr here scores agreement with the measured scan, not with a ground truth.
         emitted_metrics=frozenset({"max_translation_px", "max_rotation_deg", "val_psnr"}),
         lifecycle_stage=LifecycleStage.ADAPT,
         required_witnesses=("adapt_stage_declares_parent",),
@@ -78,7 +98,7 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
     # #183: the training step never scores train_* metrics; declare none.
     reports_train_metrics = False
 
-    # val_psnr is a DC-loss proxy; no metric transform is ever applied.
+    # val_psnr is a data-consistency proxy; no metric transform is ever applied.
     scores_output_transform = False
 
     # parallel_compat: Owns the motion trajectory and freezes the wrapped generator.
@@ -197,38 +217,44 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
         the quantity the trajectory :math:`\theta` should minimise
         regardless of the raw k-space scale.
         """
-        dc_error = predicted_kspace - measured_complex
-        measurement_energy = torch.mean(torch.abs(measured_complex) ** 2).clamp(min=1e-8)
-        return torch.mean(torch.abs(dc_error) ** 2) / measurement_energy
+        nmse = shared_metric("nmse", predicted_kspace.device)
+        return nmse(predicted_kspace, measured_complex)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute TTO losses (DC + TV) optimizing only θ̂.
+    def _plan_step(self, step: TrainingStepInput) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """One training step on θ̂ only: the trajectory restarts when the scan changes."""
+        self._begin_scan(step.batch, step.input_batch.shape[0])
+        return step, self._own_terms()
 
-        Steps:
-            1. Get current motion estimate θ̂
-            2. Corrupt fiducial with θ̂ → probe image for bridge
-            3. Forward through frozen HyperMambaUNet → x̂ (reconstructed image)
-            4. Apply forward model H_θ̂(x̂) → predicted k-space
-            5. DC loss: ||y_real - H_θ̂(x̂)||²
-            6. TV regularization on x̂
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """``lambda_dc`` x data consistency plus ``lambda_tv`` x total variation of x̂."""
 
-        Args:
-            input_batch: Real corrupted k-space from scanner [B, C, H, W].
-            target_batch: Same as input_batch (no ground truth in TTO).
-            epoch: TTO iteration index.
-            **kwargs: Additional kwargs.
+        def loss_dc(ctx: StepContext) -> torch.Tensor:
+            predicted_kspace, measured_complex = ctx.prediction.intermediates
+            return self._normalized_dc_loss(predicted_kspace, measured_complex)
 
-        Returns:
-            Loss dict with 'g_total_loss'.
-        """
-        self._begin_scan(kwargs.get("batch"), input_batch.shape[0])
-        return self._tto_losses(input_batch)
+        def loss_tv(ctx: StepContext) -> torch.Tensor:
+            # TV regularization: ||∇x̂||₁
+            pred = ctx.prediction.output
+            if pred.shape[-1] > 1 and pred.shape[-2] > 1:
+                return 2.0 * shared_loss("smoothness_loss")(pred)
+            return torch.tensor(0.0, device=self.device)
+
+        return (
+            Term("loss_dc", loss_dc, self._lambda_dc),
+            Term("loss_tv", loss_tv, self._lambda_tv),
+        )
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        return PreparedInputs(step.input_batch)
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        pred, predicted_kspace, measured_complex = self._forward_kspace(prepared.model_input)
+        return Prediction(pred, intermediates=[predicted_kspace, measured_complex])
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        return LossInputs(pred=prediction.output, target=None)  # zero-shot: no ground truth
 
     def _bounded_theta(self, batch_size: int) -> torch.Tensor:
         """The trajectory clamped to the declared ``max_translation`` (px) / ``max_rotation`` (rad)."""
@@ -254,7 +280,7 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
         if slice_idx is None:
             slices = [None] * len(subject)
         else:
-            slices = torch.as_tensor(slice_idx).flatten().tolist()
+            slices = [int(i) for i in fuse_to_host(list(torch.as_tensor(slice_idx).flatten()))]
         key = tuple(dict.fromkeys((str(a), str(b)) for a, b in zip(subject, slices, strict=True)))
         if len(subject) != count or len(key) != 1:
             raise ValueError(
@@ -270,7 +296,10 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
         if opt is not None:
             opt.state.pop(self.motion_traj.theta, None)
 
-    def _tto_losses(self, input_batch: torch.Tensor) -> dict[str, torch.Tensor]:
+    def _forward_kspace(
+        self, input_batch: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(x_hat, H_theta(x_hat), y)``: the reconstruction, its predicted and the measured k-space."""
         B = input_batch.shape[0]
 
         # 1. Current motion estimate
@@ -284,13 +313,28 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
             dim=1,
         ).squeeze(2)
 
+        # Measured k-space, and the motion-corrupted image it encodes: the frozen prior
+        # was trained on such images (motion_meta), never on k-space.
+        if not torch.is_complex(input_batch):
+            n_channels = input_batch.shape[1]
+            if n_channels >= 2 and n_channels % 2 == 0:
+                measured_complex = torch.complex(
+                    input_batch[:, 0::2, :, :], input_batch[:, 1::2, :, :]
+                )
+            else:
+                measured_complex = input_batch.to(torch.complex64)
+        else:
+            measured_complex = input_batch
+        corrupted_image = ifft2c(measured_complex)
+        corrupted_image = torch.cat([corrupted_image.real, corrupted_image.imag], dim=1)
+
         # 3. Forward through the (weight-frozen) HyperMambaUNet. The backbone
         # parameters have requires_grad=False, but grads still flow through the
         # theta_hat → fiducial → bridge path, so the forward must NOT be wrapped
         # in torch.no_grad() — otherwise θ̂ would receive no gradient.
         gen = self.generator_model
         pred = gen(
-            input_batch,
+            corrupted_image,
             corrupted_fiducial=corrupted_fiducial_real,
         )
 
@@ -298,7 +342,7 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
         if not torch.is_complex(pred):
             C = pred.shape[1]
             if C >= 2 and C % 2 == 0:
-                pred_complex = torch.complex(pred[:, 0::2, :, :], pred[:, 1::2, :, :])
+                pred_complex = torch.complex(pred[:, : C // 2], pred[:, C // 2 :])
             else:
                 pred_complex = pred.to(torch.complex64)
         else:
@@ -307,43 +351,14 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
         # 5. Apply forward model with estimated motion: H_θ̂(x̂)
         predicted_kspace = self.kinematic_op(pred_complex, theta_hat)
 
-        # Convert input to complex for comparison
-        if not torch.is_complex(input_batch):
-            C_in = input_batch.shape[1]
-            if C_in >= 2 and C_in % 2 == 0:
-                measured_complex = torch.complex(
-                    input_batch[:, 0::2, :, :], input_batch[:, 1::2, :, :]
-                )
-            else:
-                measured_complex = input_batch.to(torch.complex64)
-        else:
-            measured_complex = input_batch
+        return pred, predicted_kspace, measured_complex
 
-        # 6. DC loss: normalized data-consistency residual (see helper).
-        loss_dc = self._normalized_dc_loss(predicted_kspace, measured_complex)
-
-        # 7. TV regularization: ||∇x̂||₁
-        if pred.shape[-1] > 1 and pred.shape[-2] > 1:
-            tv_h = torch.abs(pred[:, :, 1:, :] - pred[:, :, :-1, :]).mean()
-            tv_w = torch.abs(pred[:, :, :, 1:] - pred[:, :, :, :-1]).mean()
-            loss_tv = tv_h + tv_w
-        else:
-            loss_tv = torch.tensor(0.0, device=self.device)
-
-        g_total_loss = self._lambda_dc * loss_dc + self._lambda_tv * loss_tv
-
-        # NOTE: do NOT emit ``max_translation`` / ``max_rotation_deg`` here.
-        # Those motion diagnostics read ``MotionTrajectory`` properties that are
-        # ``.item()``-backed (D2H GPU host-syncs) — building them every gen step
-        # in the hot loop violates the training-loop perf rule (no .item() in
-        # the loop). They are already reported once per epoch in
-        # ``validation_step`` (max_translation_px / max_rotation_deg), which is
-        # outside the hot path.
-        return {
-            "g_total_loss": g_total_loss,
-            "loss_dc": loss_dc.detach(),
-            "loss_tv": loss_tv.detach(),
-        }
+    def _tto_losses(self, input_batch: torch.Tensor) -> dict[str, torch.Tensor]:
+        """The step's losses without the scan bookkeeping, as the test-time fit calls them."""
+        # NOTE: ``max_translation`` / ``max_rotation_deg`` are deliberately not logged here: they are
+        # ``.item()``-backed, and ``validation_step`` reports them outside the hot path.
+        step = TrainingStepInput(input_batch=input_batch, target_batch=input_batch)
+        return self._step_engine(self._own_terms()).run(step).losses
 
     def _fit_scan_trajectory(self, input_data: torch.Tensor) -> None:
         """Test-time fit of a fresh trajectory to this scan: ``num_steps`` Adam steps at ``learning_rate``."""
@@ -372,11 +387,10 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
             batch_idx: Batch index.
 
         Returns:
-            Metrics dict including val_psnr proxy.
+            Motion diagnostics and val_psnr, image-space agreement with the measured scan.
         """
         val_batch = (input_batch, target_batch)
         batch_idx = kwargs.get("batch_idx", 0)
-        # Compute DC loss as a PSNR proxy (lower DC → higher quality)
         if isinstance(val_batch, (list, tuple)):
             input_data = val_batch[0]
         elif isinstance(val_batch, dict):
@@ -412,12 +426,13 @@ class ConcreteTTOStrategy(BaseTrainingStrategy):
                     batch=batch_data,
                 ),
             ):
-                losses = self._tto_losses(input_data)
+                _, predicted, measured = self._forward_kspace(input_data)
             with torch.no_grad():
                 self.motion_traj.theta.copy_(trained_theta)
-            # Use negative DC loss as PSNR proxy (monotonically increasing with quality)
-            dc_loss = float(losses.get("loss_dc", torch.tensor(1.0)))
-            dc_psnr = -10.0 * torch.log10(torch.tensor(dc_loss + 1e-10)).item()
+            # Consistency with the motion-corrupted measurement, not against a clean reference.
+            image, reference = ifft2c(predicted).abs(), ifft2c(measured).abs()
+            peaks = physical_unit_slice_data_range(reference)
+            dc_psnr = float(registered_psnr(self.config, image, reference, default_range=peaks))
 
         return {
             "max_translation_px": self.motion_traj.max_translation,

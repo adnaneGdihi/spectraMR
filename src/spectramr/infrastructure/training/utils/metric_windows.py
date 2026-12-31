@@ -22,6 +22,7 @@ from spectramr.core.metrics.diagnostic_columns import (
     timestep_bin_count,
     timestep_columns,
 )
+from spectramr.core.metrics.registry import shared_metric
 
 
 def per_sample_squared_error(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -40,9 +41,7 @@ def per_sample_squared_error(pred: torch.Tensor, target: torch.Tensor) -> torch.
 
 def per_latent_gaussian_kl(mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
     """KL(q || N(0, 1)) of each latent channel (dim 1), averaged over every other dim."""
-    mu32, lv32 = mu.detach().float(), logvar.detach().float()
-    kl = 0.5 * (mu32.square() + lv32.exp() - lv32 - 1.0)
-    return kl.transpose(0, 1).flatten(1).mean(dim=1)
+    return shared_metric("per_latent_gaussian_kl", mu.device)(mu, logvar)
 
 
 class TimestepBinnedError:

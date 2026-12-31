@@ -629,7 +629,7 @@ def test_qspace_strategy_reads_the_directions_key_the_data_layer_writes() -> Non
     ), "the dead 'bvecs' facade key is back in QSpaceDiffusionStrategy"
     # And a missing directions key now RAISES rather than silently returning base.
     impl_src = inspect.getsource(
-        qspace_diffusion_strategy.QSpaceDiffusionStrategy._compute_losses_impl
+        qspace_diffusion_strategy.QSpaceDiffusionStrategy._plan_step
     )
     assert "raise ValueError" in impl_src
 

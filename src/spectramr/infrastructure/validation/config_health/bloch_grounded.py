@@ -22,7 +22,7 @@ class BlochGroundedHealthChecks:
     # pitfall #10. Audit anchor: TODO/audit/smoke_audit_20260516.md §F8.
     # ──────────────────────────────────────────────────────────────────── #
 
-    _CYCLE_BLOCH_TRAINING_MODES = frozenset({"cycle_bloch"})
+    _CYCLE_BLOCH_TRAINING_MODES = frozenset({"cycle_bloch", "cycle_bloch_digital_twin"})
 
     def check_cycle_bloch_requires_discriminator(
         self,

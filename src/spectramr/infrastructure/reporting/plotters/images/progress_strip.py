@@ -81,9 +81,9 @@ def make(
         _mosaic.draw_tile(axes[0][j], t)
         _mosaic.draw_tile(axes[1][j], p)
         artist = _mosaic.draw_tile(axes[2][j], e, cmap=_mosaic.ERROR_CMAP, vmax=vmax)
-        axes[0][j].set_title(f"{step // 1000}k" if step >= 1000 else str(step), fontsize="x-small")
+        axes[0][j].set_title(f"{step // 1000}k" if step >= 1000 else str(step), fontsize="small")
     for row, name in enumerate(("target", "prediction", "|error|")):
-        axes[row][0].set_ylabel(name, fontsize="x-small")
+        axes[row][0].set_ylabel(name, fontsize="small")
     fig.colorbar(artist, ax=axes[2, :].tolist(), shrink=0.9, pad=0.01, aspect=12)
     primary = save_plot(fig, out_path, formats=formats, dpi=dpi, metadata=metadata)
     plt.close(fig)

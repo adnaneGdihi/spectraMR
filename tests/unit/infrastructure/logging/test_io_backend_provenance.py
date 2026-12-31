@@ -14,6 +14,7 @@ def test_block_has_every_field_and_is_json():
     block = mod.io_backend_provenance()
     for key in (
         "extension_version",
+        "extension_build",
         "compiled_features",
         "cpu_features",
         "mkl_provenance",

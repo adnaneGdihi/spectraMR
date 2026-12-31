@@ -1,4 +1,4 @@
-"""The plane NIfTI export writes: the refusals and messages and the files equal the digests of
+"""The NIfTI export writes: the refusals and messages and the files equal the digests of
 what ``data/nifti_export.py`` wrote through the retired Python writer (``owner_frozen.json``);
 the bytes inflate to nibabel's, bar the f32 quaternion (README rows 1, 2)."""
 
@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 import torch
 
+from spectramr.data import nifti_export as writers
 from spectramr.data.nifti_export import VoxelGeometry
-from spectramr.data.plane.writers import nifti_export as plane
 from tests.unit.data.plane.writers._frozen import digest, frozen
 from tests.utils.nibabel_oracle import nib
 
@@ -58,7 +58,7 @@ def observe_write(module, root, fn, suffix):
 @pytest.mark.parametrize("suffix", [".nii.gz", ".nii"])
 def test_files_equal_the_frozen_owner_files(tmp_path, fn, suffix):
     key = f"nifti_export[{fn},{suffix}]"
-    assert digest(observe_write(plane, tmp_path / "p", fn, suffix)) == frozen(key)
+    assert digest(observe_write(writers, tmp_path / "p", fn, suffix)) == frozen(key)
 
 
 REFUSALS = [
@@ -82,6 +82,6 @@ def observe_refusal(module, root, index):
 
 @pytest.mark.parametrize("index", range(len(REFUSALS)))
 def test_refusals_equal_the_frozen_owner_refusals(tmp_path, index):
-    got = observe_refusal(plane, tmp_path / "p", index)
+    got = observe_refusal(writers, tmp_path / "p", index)
     assert digest(got) == frozen(f"nifti_export_refusal[{index}]")
     assert not (tmp_path / "p").exists()

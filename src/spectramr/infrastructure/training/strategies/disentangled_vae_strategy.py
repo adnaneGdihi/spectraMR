@@ -16,9 +16,9 @@ from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.distributed.owned_modules import OWNED_CALL
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
-from spectramr.infrastructure.training.step_io import accepts_step_io
+from spectramr.infrastructure.training.step_io import TrainingStepInput, accepts_step_io
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.column_report import graded_metrics_report
 from spectramr.infrastructure.training.strategies.disentangled_diagnostics import expand_row_names
 from spectramr.infrastructure.training.strategies.disentangled_vae_physics import (
     SOURCE_FIELD_KEY,
@@ -27,6 +27,18 @@ from spectramr.infrastructure.training.strategies.disentangled_vae_physics impor
     PhysicsAxis,
     resolve_physics_axis,
 )
+from spectramr.infrastructure.training.strategies.engine import (
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
+    StepReporter,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+    declared_losses,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term, ValueTerm
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
 )
@@ -36,6 +48,7 @@ from spectramr.infrastructure.training.strategies.validation_windowing import (
 )
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
+from spectramr.models.losses.elementary import shared_loss
 from spectramr.models.losses.registry import create_loss
 
 logger = logging.getLogger(__name__)
@@ -49,7 +62,7 @@ _TISSUE_OUTPUT_MESSAGE = (
 )
 
 
-class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
+class DisentangledVAETrainingStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Disentangled VAE training strategy for cross-physics anatomy learning.
 
     Separates anatomical content (invariant across field strengths) from physics
@@ -227,39 +240,35 @@ class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
         # Paradigm-specific: anatomy consistency (latent-space MSE)
         self._anatomy_criterion = create_loss("l2", reduction=block.anatomy_reduction)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute disentangled VAE losses.
-
-        Args:
-            input_batch: Low-field image (source domain).
-            target_batch: High-field image (target domain).
-            epoch: Current epoch.
-            **kwargs: Additional context (e.g., 'batch' dict).
-        """
-        # 1. Unpack & Prepare Inputs
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """The source (input) and target field images, one row per sample."""
         # input_batch is already moved to device and prepared by BaseTrainingStrategy
-        # But we might need original batch keys if passed in kwargs
-        img_64 = input_batch
-        img_hf = target_batch
+        img_64 = step.input_batch
+        img_hf = step.target_batch
         if not self._physics.has_physics:
-            return self._single_field_losses(img_64, img_hf, epoch, **kwargs)
-
-        if img_hf is None:
+            if img_hf is None:
+                raise ValueError("physics_source=single_field needs a target image per row")
+        elif img_hf is None:
             if self._physics.source == "paired_field_stamps":
                 raise ValueError("physics_source=paired_field_stamps needs a target image per row")
             img_hf = img_64  # fixed_t1w_64mt_3t keeps its historical self-recon fallback
+        context = {"target": img_hf, "batch": step.extras.get("batch")}
+        return PreparedInputs(img_64, batch_context=context)
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """The self-reconstructions and the field swap; the single-field arm only reconstructs."""
+        img_64, img_hf = prepared.model_input, prepared.batch_context["target"]
+        if not self._physics.has_physics:
+            recon, mu, logvar = self.env.generator(img_64)
+            if isinstance(recon, dict):
+                raise TypeError(_TISSUE_OUTPUT_MESSAGE)
+            return Prediction(recon, intermediates=[mu, logvar])
 
         B = img_64.shape[0]
         device = img_64.device
 
         # 2. Physics vectors of the source (input) and target fields, one row per sample.
-        phys_64, phys_hf = self._physics.vectors(kwargs.get("batch"), B, device)
+        phys_64, phys_hf = self._physics.vectors(prepared.batch_context["batch"], B, device)
 
         # 3. Forward Pass
         # We assume generator handles (image, physics_vector) signature
@@ -290,49 +299,52 @@ class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
         if any(isinstance(out, dict) for out in (recon_64, recon_hf, synth_hf)):
             raise TypeError(_TISSUE_OUTPUT_MESSAGE)
 
-        # 4. Loss Calculation
+        intermediates = [recon_64, recon_hf, mu_64, logvar_64, mu_hf, logvar_hf]
+        return Prediction(synth_hf, intermediates=[*intermediates, z_anatomy_64, z_anatomy_hf])
 
-        # Loss components
-        losses = {}
-
-        # A. Reconstruction Loss — SSOT via loss_computer
-        env_losses = {}
-        if self.env and hasattr(self.env, "losses"):
-            env_losses = self.env.losses or {}
-
-        # Thread the live ``iteration`` so the computer's spatial-loss warm-up
-        # gate advances; without it the l1/perceptual terms stay at weight 0
-        # for the entire run (CLAUDE.md pitfall #16).
-        iteration = int(kwargs.get("iteration", 0) or 0)
-        recon_output_64 = self.loss_computer.compute(
-            pred=recon_64,
-            target=img_64,
-            epoch=epoch,
-            iteration=iteration,
-            losses_dict=env_losses,
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """Self-reconstruction and KL; with a physics axis also translation and anatomy."""
+        if not self._physics.has_physics:
+            return (
+                ValueTerm("l1_self", lambda ctx: self._recon_total(ctx, ctx.graded.pred, ctx.target)),
+                ValueTerm("kl", lambda ctx: self._kl_term(*ctx.prediction.intermediates, ctx.step.epoch)),
+            )
+        return (
+            ValueTerm("l1_self", self._self_reconstruction),
+            Term("l_trans", self._translation, self._term_weights["w_translation"]),
+            Term("l_anat", self._anatomy, self._term_weights["w_anatomy"]),
+            ValueTerm("kl", self._both_kl),
         )
-        recon_output_hf = self.loss_computer.compute(
-            pred=recon_hf,
-            target=img_hf,
-            epoch=epoch,
-            iteration=iteration,
-            losses_dict=env_losses,
-        )
-        loss_recon_self = recon_output_64.total + recon_output_hf.total
-        losses["l1_self"] = loss_recon_self
 
-        # B. Cross-Domain Loss — SSOT via loss_computer
+    def _recon_total(
+        self,
+        ctx: StepContext,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        losses: dict[str, Any] | None = None,
+    ) -> torch.Tensor:
+        """The reconstruction computer (SSOT) on one image pair."""
+        # The live ``iteration`` advances the computer's spatial-loss warm-up gate (pitfall #16).
+        return self.loss_computer.compute(
+            pred=pred,
+            target=target,
+            epoch=ctx.step.epoch,
+            iteration=ctx.step.iteration,
+            losses_dict=declared_losses(self) if losses is None else losses,
+        ).total
+
+    def _self_reconstruction(self, ctx: StepContext) -> torch.Tensor:
+        recon_64, recon_hf = ctx.prediction.intermediates[:2]
+        total_64 = self._recon_total(ctx, recon_64, ctx.prepared.model_input)
+        return total_64 + self._recon_total(ctx, recon_hf, ctx.target)
+
+    def _translation(self, ctx: StepContext) -> torch.Tensor:
+        """The 64 mT anatomy decoded with the target field's physics against the target."""
         # ``w_perceptual`` owns this term's perceptual weight; the computer must not add it too.
-        translation_losses = dict(env_losses)
+        translation_losses = declared_losses(self)
         perceptual_loss_fn = translation_losses.pop("perceptual", None)
-        trans_output = self.loss_computer.compute(
-            pred=synth_hf,
-            target=img_hf,
-            epoch=epoch,
-            iteration=iteration,
-            losses_dict=translation_losses,
-        )
-        loss_translation = trans_output.total
+        synth_hf, img_hf = ctx.graded.pred, ctx.target
+        loss_translation = self._recon_total(ctx, synth_hf, img_hf, translation_losses)
 
         # Perceptual Loss (if available in context)
         if perceptual_loss_fn:
@@ -340,48 +352,24 @@ class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
             if isinstance(p_loss, torch.Tensor):
                 p_loss = p_loss.mean()
             loss_translation = loss_translation + self._term_weights["w_perceptual"] * p_loss
-        losses["l_trans"] = loss_translation
+        return loss_translation
 
-        # C. Anatomy Consistency Loss (paradigm-specific latent-space metric)
-        loss_anatomy = self._anatomy_criterion(z_anatomy_64, z_anatomy_hf)
-        losses["l_anat"] = loss_anatomy
+    def _anatomy(self, ctx: StepContext) -> torch.Tensor:
+        """Anatomy consistency (paradigm-specific latent-space metric)."""
+        return self._anatomy_criterion(*ctx.prediction.intermediates[-2:])
 
-        # D. KL Divergence of both encodings, weighted once.
-        loss_kl = self._kl_term(mu_64, logvar_64, epoch) + self._kl_term(mu_hf, logvar_hf, epoch)
-        losses["kl"] = loss_kl
+    def _both_kl(self, ctx: StepContext) -> torch.Tensor:
+        """KL divergence of both encodings, weighted once."""
+        mu_64, logvar_64, mu_hf, logvar_hf = ctx.prediction.intermediates[2:6]
+        epoch = ctx.step.epoch
+        return self._kl_term(mu_64, logvar_64, epoch) + self._kl_term(mu_hf, logvar_hf, epoch)
 
-        # Total Loss
-        total_loss = (
-            loss_recon_self
-            + self._term_weights["w_translation"] * loss_translation
-            + self._term_weights["w_anatomy"] * loss_anatomy
-            + loss_kl
-        )
-
-        losses["g_total_loss"] = total_loss
-
-        # Populate reuse dict
-        self._loss_dict_reuse.clear()
-        self._loss_dict_reuse.update(losses)
-
-        # Compute training metrics (PSNR, SSIM) on the translation task.
-        # Live iteration (loop_state seam): the loop passes ``iteration=``,
-        # never ``step=``, so ``kwargs.get("step", 0)`` was a constant 0 and
-        # the interval throttle fired on every batch (pitfall #16).
-        current_step = resolve_loop_iteration(self)
-        train_metrics = self._compute_training_metrics(
-            pred=synth_hf,
-            target=img_hf,
-            config=self.config,
-            current_step=current_step,
-        )
-        self._loss_dict_reuse.update(train_metrics)
-
-        return self._loss_dict_reuse
+    def _step_reporters(self) -> tuple[StepReporter, ...]:
+        return (graded_metrics_report(self),)
 
     def _kl_term(self, mu: torch.Tensor, logvar: torch.Tensor, epoch: int) -> torch.Tensor:
         """Weighted KL of one ``(mu, logvar)`` pair, divided by the batch size."""
-        kl_raw = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp())
+        kl = shared_loss("kl")(mu.flatten(1), logvar.flatten(1))
         lambda_kl = self._live_loss_weight("kl")
         # A deterministic style code (use_vae false) has no posterior; its "KL" is an L2 on mu.
         if lambda_kl > 0 and not getattr(unwrap_model(self.env.generator), "use_vae", True):
@@ -389,39 +377,7 @@ class DisentangledVAETrainingStrategy(BaseTrainingStrategy):
                 f"KL weight {lambda_kl} declared on a deterministic latent "
                 "(model_kwargs.use_vae: false). Set use_vae: true, or losses.latent.lambda_kl: 0."
             )
-        return kl_raw * lambda_kl / mu.shape[0]
-
-    def _single_field_losses(
-        self, img: torch.Tensor, target: torch.Tensor | None, epoch: int, **kwargs: Any
-    ) -> dict[str, torch.Tensor]:
-        """``single_field``: self-reconstruction with an image-derived style and its KL."""
-        if target is None:
-            raise ValueError("physics_source=single_field needs a target image per row")
-        recon, mu, logvar = self.env.generator(img)
-        if isinstance(recon, dict):
-            raise TypeError(_TISSUE_OUTPUT_MESSAGE)
-        env_losses = (self.env.losses or {}) if self.env and hasattr(self.env, "losses") else {}
-        loss_recon = self.loss_computer.compute(
-            pred=recon,
-            target=target,
-            epoch=epoch,
-            iteration=int(kwargs.get("iteration", 0) or 0),
-            losses_dict=env_losses,
-        ).total
-        loss_kl = self._kl_term(mu, logvar, epoch)
-        self._loss_dict_reuse.clear()
-        self._loss_dict_reuse.update(
-            {"l1_self": loss_recon, "kl": loss_kl, "g_total_loss": loss_recon + loss_kl}
-        )
-        self._loss_dict_reuse.update(
-            self._compute_training_metrics(
-                pred=recon,
-                target=target,
-                config=self.config,
-                current_step=resolve_loop_iteration(self),
-            )
-        )
-        return self._loss_dict_reuse
+        return kl * lambda_kl
 
     #: Physics-axis source; ``_setup_strategy_specific_components`` resolves it from the config,
     #: and this class value is the schema default.

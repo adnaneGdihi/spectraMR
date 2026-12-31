@@ -1,6 +1,5 @@
 # String-literal dispatch chains (>=3 branches) outside registry homes
 src/spectramr/cli/commands/list_features.py::list_features  # 6 branches
-src/spectramr/config/config_builder.py::ConfigBuilder.save  # 3 branches
 src/spectramr/config/schemas/base.py::ParallelismConfigSchema._strategy_matches_subblocks  # 3 branches
 src/spectramr/config/schemas/data/identity_rules.py::check_split_strategy  # 3 branches
 src/spectramr/config/schemas/training/pipeline.py::ActionSchema.validate_action_fields  # 4 branches
@@ -15,7 +14,6 @@ src/spectramr/infrastructure/distributed/distributed_training.py::synchronize_ac
 src/spectramr/infrastructure/distributed/peft_inject.py::inject_peft  # 5 branches
 src/spectramr/infrastructure/evaluation/mrixfields_baselines/discovery.py::_ordered_field_pairs  # 3 branches
 src/spectramr/infrastructure/logging/__init__.py::__getattr__  # 4 branches
-src/spectramr/infrastructure/optimization/schedulers/phase_scheduler.py::PhaseScheduler.update_model_state  # 3 branches
 src/spectramr/infrastructure/orchestration/campaign_evaluator.py::CampaignEvaluator._load_test_samples  # 3 branches
 src/spectramr/infrastructure/physics/biophysics/bloch.py::BlochSimulator.forward  # 3 branches
 src/spectramr/infrastructure/physics/coil_sensitivity.py::create_synthetic_csm  # 3 branches
@@ -27,9 +25,7 @@ src/spectramr/infrastructure/physics/multi_acquisition.py::MultiAcquisitionSimul
 src/spectramr/infrastructure/physics/pinn.py::get_pde  # 3 branches
 src/spectramr/infrastructure/physics/sampling/timestep_inverse.py::timestep_for_acceleration  # 3 branches
 src/spectramr/infrastructure/physics/severity.py::shape_severity_ratio  # 3 branches
-src/spectramr/infrastructure/physics/trajectory_dispatch.py::get_trajectory  # 4 branches
 src/spectramr/infrastructure/training/builders/loss_builder.py::LossBuilder._build_list_based_losses  # 4 branches
-src/spectramr/infrastructure/training/gradient_stability.py::EnhancedLRScheduler.create  # 4 branches
 src/spectramr/infrastructure/training/loss_scheduler.py::LossScheduler.compute_schedule  # 3 branches
 src/spectramr/infrastructure/training/strategies/guided_sr_strategy.py::GuidedSuperResolutionStrategy._extract_reference  # 4 branches
 src/spectramr/infrastructure/training/strategies/mixins/metrics_mixin.py::MetricsMixin._metric_transform_views  # 3 branches

@@ -131,8 +131,8 @@ def test_zerorf_is_not_rectified_flow() -> None:
     assert zerorf is not MODEL_REGISTRY["rectified_flow"]["class"]
 
 
-# Agreement between MODEL_REGISTRY and the factory buckets, for every name, is owned by
-# tests/unit/models/factories/test_model_factory.py::TestModelRegistryIsTheOneTable.
+# That every registered name resolves to its own class under one role is owned by
+# tests/unit/models/construction/test_lookup.py.
 
 
 @pytest.mark.registry_contract
@@ -140,12 +140,12 @@ def test_refined_kan_unet_has_one_name() -> None:
     """kan_unet is the one name of RefinedKANUNet in both registries; the former names are gone."""
     import importlib
 
+    from spectramr.models.construction.lookup import generator_class
     from spectramr.models.diffusion.architectures.kan_unet import RefinedKANUNet
-    from spectramr.models.factories.model_factory import ModelFactory
 
     populate_model_registry()
     assert [n for n, e in MODEL_REGISTRY.items() if e["class"] is RefinedKANUNet] == ["kan_unet"]
-    assert ModelFactory()._registry.get_generator_class("kan_unet") is RefinedKANUNet
+    assert generator_class("kan_unet") is RefinedKANUNet
     for former in ("enhanced_kan_unet", "refined_kan_unet", "kan_diffusion"):
         assert former not in VALID_MODEL_TYPES
     variants = importlib.import_module("spectramr.models.generators.kan_variants")

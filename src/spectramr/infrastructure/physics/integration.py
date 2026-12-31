@@ -418,8 +418,8 @@ class BlochEquationSolver(nn.Module):
         """
         mx, my, mz = m_current[..., 0], m_current[..., 1], m_current[..., 2]
 
-        e1 = torch.exp(torch.tensor(-duration / self.t1, device=m_current.device))
-        e2 = torch.exp(torch.tensor(-duration / self.t2, device=m_current.device))
+        e1 = torch.exp(torch.as_tensor(-duration / self.t1, device=m_current.device))
+        e2 = torch.exp(torch.as_tensor(-duration / self.t2, device=m_current.device))
 
         # Mz recovery: Mz(t) = Mz(0)E1 + M0(1-E1) (Normalized M0=1)
         mz_new = mz * e1 + (1.0 - e1)
@@ -465,7 +465,7 @@ class BlochEquationSolver(nn.Module):
 
         # 2. Transverse Evolution to TE
         # T2 decay
-        e2_te = torch.exp(torch.tensor(-self.te / self.t2, device=m0.device))
+        e2_te = torch.exp(torch.as_tensor(-self.te / self.t2, device=m0.device))
         mx_te = mx_post * e2_te
         my_te = my_post * e2_te
 
@@ -531,50 +531,6 @@ class BlochEquationSolver(nn.Module):
         return torch.stack(signals, dim=0)
 
 
-class MRIReconstructionPipeline(nn.Module):
-    """Complete MRI reconstruction pipeline with physics integration."""
-
-    def __init__(
-        self,
-        operator: IForwardOperator,
-        dc_layer: OperatorProjectionDataConsistency,
-        coil_estimator: CoilSensitivityEstimator | None = None,
-    ):
-        super().__init__()
-        self.operator = operator
-        self.dc_layer = dc_layer
-        self.coil_estimator = coil_estimator
-
-    def forward(
-        self,
-        kspace: KSpace,
-        mask: Mask,
-        initial_image: Image | None = None,
-    ) -> Image:
-        """Run reconstruction pipeline.
-
-        Args:
-            kspace: Input k-space [B, C, H, W, 2]
-            mask: Sampling mask [B, H, W]
-            initial_image: Initial image estimate [B, H, W, 2] (optional)
-
-        Returns:
-            Reconstructed image [B, H, W, 2]"""
-        # Estimate coil sensitivities if needed
-        coil_sens = None
-        if self.coil_estimator is not None and kspace.shape[1] > 1:
-            coil_sens = self.coil_estimator(kspace)
-
-        # Initial reconstruction (zero-filled)
-        if initial_image is None:
-            initial_image = self.operator.adjoint(kspace, coil_sens)
-
-        # Apply data consistency
-        reconstructed = self.dc_layer(initial_image, kspace, mask, coil_sens)
-
-        return reconstructed
-
-
 # ``PhysicsInformedLoss`` moved to the canonical loss home at
 # ``spectramr.models.losses.physics_informed_integration_loss`` 2026-05-14
 # per ``TODO/backlog_ssot_and_layering_cleanup.md`` Phase 5. The
@@ -604,14 +560,6 @@ def create_physics_operator(operator_type: str = "fft2d", **kwargs) -> IForwardO
             else ""
         )
         raise ValueError(f"Unknown operator type: {operator_type}.{hint}") from exc
-
-
-def create_dc_layer(
-    operator: IForwardOperator,
-    lambda_dc: float = 1.0,
-) -> OperatorProjectionDataConsistency:
-    """Factory function for creating data consistency layers."""
-    return OperatorProjectionDataConsistency(operator, lambda_dc)
 
 
 def create_coil_estimator(
@@ -655,21 +603,3 @@ def load_coil_sensitivity_maps(path: str) -> torch.Tensor:
         coil_maps = torch.complex(coil_maps, torch.zeros_like(coil_maps))
 
     return coil_maps
-
-
-def validate_physics_consistency(
-    image: Image,
-    kspace: KSpace,
-    operator: IForwardOperator,
-    tolerance: float = 1e-6,
-) -> bool:
-    """Validate forward/adjoint operator consistency."""
-    # Forward: image -> k-space
-    kspace_pred = operator.forward(image)
-
-    # Adjoint: k-space -> image
-    image_pred = operator.adjoint(kspace_pred)
-
-    # Check consistency
-    diff = torch.abs(image - image_pred).mean()
-    return bool((diff < tolerance).item())

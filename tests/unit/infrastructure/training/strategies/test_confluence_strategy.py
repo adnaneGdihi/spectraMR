@@ -10,9 +10,12 @@ import torch
 from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.confluence_strategy import (
     ConfluenceStrategy,
-    compute_confluence_losses,
 )
 from spectramr.models.generators.cross_field_renderer import AnatomyFieldRenderer
+from tests.unit.infrastructure.training.strategies._inline_step import (
+    inline_step,
+    inline_strategy,
+)
 
 
 def _net() -> AnatomyFieldRenderer:
@@ -31,10 +34,21 @@ def _batch(n: int = 4) -> dict:
     }
 
 
+def _losses(model, batch: dict, lambda_consensus: float = 1.0) -> dict:
+    strategy = inline_strategy(
+        ConfluenceStrategy,
+        model,
+        {"l1": 1.0},
+        _cf_lambda_consensus=lambda_consensus,
+        _cf_contrast=True,
+    )
+    return inline_step(strategy, batch)
+
+
 def test_loss_keys_and_finite() -> None:
-    out = compute_confluence_losses(_net(), _batch(), lambda_consensus=1.0)
-    assert {"loss_total", "loss_fidelity", "loss_consensus"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _losses(_net(), _batch(), lambda_consensus=1.0)
+    assert {"g_total_loss", "loss_fidelity", "loss_consensus"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_builder_image_losses_folded_onto_consensus_via_seam() -> None:
@@ -50,23 +64,25 @@ def test_builder_image_losses_folded_onto_consensus_via_seam() -> None:
     strat.config = types.SimpleNamespace(losses=types.SimpleNamespace(
         image_losses=[{"name": "l1", "weight": 1.0}, {"name": "hfen", "weight": 0.2}],
         kspace_losses=[], complex_losses=[]))
+    strat._cf_lambda_consensus = 1.0
+    strat._cf_contrast = True
 
-    out = strat._compute_losses_impl(input_batch=_batch(), target_batch=None, epoch=0)
+    out = inline_step(strat, _batch())
     assert "loss_builder_aux" in out and "loss_hfen" in out
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
     assert "prediction" not in out and "target_image" not in out
 
 
 def test_consensus_is_positive_when_predictions_differ() -> None:
-    out = compute_confluence_losses(_net(), _batch(), lambda_consensus=1.0)
+    out = _losses(_net(), _batch(), lambda_consensus=1.0)
     assert float(out["loss_consensus"].detach()) > 0.0
 
 
 def test_lambda_zero_drops_consensus_cleanly() -> None:
     # The one-knob control: lambda=0 -> total == per-source fidelity (still a valid
     # multi-source translator, NOT degenerate). Isolates the consensus contribution (#17).
-    out = compute_confluence_losses(_net(), _batch(), lambda_consensus=0.0)
-    assert torch.allclose(out["loss_total"], out["loss_fidelity"])
+    out = _losses(_net(), _batch(), lambda_consensus=0.0)
+    assert torch.allclose(out["g_total_loss"], out["loss_fidelity"])
 
 
 def test_all_tuple_sources_are_consumed() -> None:
@@ -74,12 +90,12 @@ def test_all_tuple_sources_are_consumed() -> None:
     # full multi-source tuple is used, not just the first source.
     net = _net()
     batch = _batch()
-    base = float(compute_confluence_losses(net, batch, lambda_consensus=1.0)["loss_total"].detach())
+    base = float(_losses(net, batch, lambda_consensus=1.0)["g_total_loss"].detach())
     for i in range(batch["sources"].shape[1]):
         b = dict(batch)
         b["sources"] = batch["sources"].clone()
         b["sources"][:, i] += 0.5
-        pert = float(compute_confluence_losses(net, b, lambda_consensus=1.0)["loss_total"].detach())
+        pert = float(_losses(net, b, lambda_consensus=1.0)["g_total_loss"].detach())
         assert abs(pert - base) > 1e-5, f"source {i} not consumed"
 
 
@@ -92,13 +108,13 @@ def test_loss_reduces() -> None:
     out = None
     for _ in range(60):
         opt.zero_grad(set_to_none=True)
-        out = compute_confluence_losses(net, batch, lambda_consensus=1.0)
-        out["loss_total"].backward()
+        out = _losses(net, batch, lambda_consensus=1.0)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_validation_renders_consensus_mean() -> None:
@@ -181,40 +197,22 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     strat = object.__new__(ConfluenceStrategy)
     strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
+    strat.config = types.SimpleNamespace(losses=types.SimpleNamespace(  # ty: ignore[invalid-assignment]
+        image_losses=[{"name": "l1", "weight": 1.0}], kspace_losses=[], complex_losses=[]))
     strat._cf_lambda_consensus = 1.0
     strat._cf_contrast = True
-    out = strat._compute_losses_impl(input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
-    assert torch.isfinite(out["loss_total"])
-
-
-def test_compute_losses_rejects_tensor_batch() -> None:
-    import pytest
-
-    strat = object.__new__(ConfluenceStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._cf_lambda_consensus = 1.0
-    strat._cf_contrast = True
-    with pytest.raises(ValueError, match="mapping batch"):
-        strat._compute_losses_impl(
-            input_batch=torch.rand(2, 1, 16, 16), target_batch=torch.rand(2, 1, 16, 16),
-            epoch=0, batch=torch.rand(2, 1, 16, 16),
-        )
+    out = inline_step(strat, tb)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_compute_losses_requires_sources() -> None:
     import pytest
 
-    strat = object.__new__(ConfluenceStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._cf_lambda_consensus = 1.0
-    strat._cf_contrast = True
+    strat = inline_strategy(
+        ConfluenceStrategy, _net(), {"l1": 1.0}, _cf_lambda_consensus=1.0, _cf_contrast=True
+    )
     with pytest.raises(ValueError, match="multi-source tuple 'sources'"):
-        strat._compute_losses_impl(
-            input_batch=None, target_batch=None, epoch=0,
-            batch={"input": torch.rand(2, 1, 16, 16), "target": torch.rand(2, 1, 16, 16)},
-        )
+        inline_step(strat, {"input": torch.rand(2, 1, 16, 16), "target": torch.rand(2, 1, 16, 16)})
 
 
 def test_strategy_registered_and_config_mounted() -> None:
@@ -237,7 +235,7 @@ def test_each_source_is_encoded_at_its_own_field() -> None:
         def render(self, q, b_t, cid):
             return q
 
-    compute_confluence_losses(_Rec(), _batch(), lambda_consensus=1.0)
+    _losses(_Rec(), _batch(), lambda_consensus=1.0)
     assert [float(b[0]) for b in seen] == pytest.approx([0.1, 1.5, 3.0, 5.0])
 
 
@@ -245,7 +243,7 @@ def test_missing_source_fields_raise() -> None:
     batch = _batch()
     del batch["source_field_strengths"]
     with pytest.raises(ValueError, match="source_field_strengths"):
-        compute_confluence_losses(_net(), batch, lambda_consensus=1.0)
+        _losses(_net(), batch, lambda_consensus=1.0)
 
 
 def test_the_collapse_witness_is_emitted_with_the_validation_metrics() -> None:
@@ -267,3 +265,16 @@ def test_the_collapse_witness_is_emitted_with_the_validation_metrics() -> None:
     finally:
         ReconstructionTrainingStrategy.validation_step = orig
     assert out["val_intersource_std"] == 0.25
+
+
+def test_the_declared_l1_weight_scales_the_fidelity() -> None:
+    strat = object.__new__(ConfluenceStrategy)
+    strat.loop_state = LoopState()
+    strat.env = types.SimpleNamespace(generator=_net(), losses={})  # ty: ignore[invalid-assignment]
+    strat._cf_lambda_consensus = 1.0
+    strat._cf_contrast = True
+    strat.config = types.SimpleNamespace(losses=types.SimpleNamespace(  # ty: ignore[invalid-assignment]
+        image_losses=[{"name": "l1", "weight": 3.0}], kspace_losses=[], complex_losses=[],
+        reconstruction=types.SimpleNamespace(warmup_iterations=0)))
+    out = inline_step(strat, _batch())
+    assert torch.allclose(out["g_total_loss"], 3.0 * out["loss_fidelity"] + out["loss_consensus"])

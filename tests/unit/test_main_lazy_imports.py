@@ -6,8 +6,8 @@ module top-level (performance follow-up, 2026-06-19).
 module top, so ``from spectramr.main import _parse_value`` (and every other
 lightweight reach into the module — e.g. the ``ablation`` verb) paid the full
 cold-import cost: the "after the import line it waits for a whole minute"
-symptom. It is now imported lazily inside the two functions that use it
-(``__common_train_setup`` / ``experiment_command``).
+symptom. It is now imported lazily inside the function that uses it
+(``__common_train_setup``).
 
 This guard parses the source with :mod:`ast` (it never imports the module, so no
 torch is required) and pins the contract so a future refactor cannot quietly
@@ -49,13 +49,12 @@ def test_pipelines_not_imported_at_module_level():
 
 
 def test_run_training_pipeline_is_imported_lazily():
-    # The deferral must actually be present (not merely deleted): both call sites
-    # import it function-locally.
+    # The deferral must actually be present, not merely deleted.
     source = MAIN_PY.read_text()
     lazy = source.count("from spectramr.pipelines import run_training_pipeline")
-    assert lazy >= 2, (
+    assert lazy == 1, (
         "expected run_training_pipeline to be imported lazily in "
-        f"__common_train_setup and experiment_command, found {lazy} local import(s)"
+        f"__common_train_setup, found {lazy} local import(s)"
     )
 
 

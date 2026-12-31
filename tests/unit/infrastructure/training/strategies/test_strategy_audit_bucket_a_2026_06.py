@@ -33,13 +33,6 @@ def test_n2n_picks_two_distinct_repetitions() -> None:
         assert inp.mean().item() != tgt.mean().item()
 
 
-def test_standard_docstring_drops_unread_training_mode() -> None:
-    from spectramr.infrastructure.training.strategies.standard_strategy import (
-        StandardTrainingStrategy,
-    )
-
-    doc = StandardTrainingStrategy.__doc__ or ""
-    assert "`training.training_mode`: 'standard' or 'custom'" not in doc
 
 
 def test_meta_learning_docstring_names_the_one_home() -> None:
@@ -50,17 +43,6 @@ def test_meta_learning_docstring_names_the_one_home() -> None:
     doc = MetaLearningTrainingStrategy.__doc__ or ""
     assert "training.meta_learning" in doc
     assert "num_inner_steps`` (default 1)" in doc
-
-
-def test_synthetic_pathology_guards_missing_total_key() -> None:
-    from spectramr.infrastructure.training.strategies.synthetic_pathology_aug_strategy import (
-        SyntheticPathologyAugStrategy,
-    )
-
-    src = inspect.getsource(SyntheticPathologyAugStrategy)
-    # Both lesion-term folds now raise (for/else) if no total key is present.
-    assert src.count("would be silently dropped") >= 1
-    assert "raise KeyError" in src
 
 
 def test_sfc_conformal_missing_dc_inputs_raises_not_warns() -> None:

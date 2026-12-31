@@ -19,6 +19,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from spectramr.config.schemas.enums import Regime
+from spectramr.core.flow_masks import over_phases
 from spectramr.core.metrics.context import MetricContext, resolve_context
 from spectramr.core.metrics.outcome import MetricNotApplicableError, NotApplicableReason
 from spectramr.core.metrics.registry import register_metric
@@ -57,8 +58,14 @@ def _velocity_jacobian(velocity: Tensor, spacing_mm: Tensor) -> list[list[Tensor
     return rows
 
 
-def _plane_flow(velocity: Tensor, plane: Tensor) -> Tensor:
-    """Flow rate through a plane, ``[B, *extra]`` in mL/s (m/s x mm^2 = mL/s)."""
+def _plane_flow(velocity: Tensor, plane: Tensor, moving: bool) -> Tensor:
+    """Flow rate through a plane, ``[B, *extra]`` in mL/s (m/s x mm^2 = mL/s); ``moving``: through the
+    ``[n_dir, T, *spatial]`` plane of each heart phase."""
+    if moving:
+        grid = velocity.shape[3:]
+        plane = over_phases(plane, moving=True, frames=velocity.shape[2], grid=grid, name="plane")
+        v = velocity.flatten(start_dim=3)
+        return torch.einsum("bnts,nts->bt", v, plane.flatten(start_dim=2).to(v))
     rank = plane.ndim - 1
     v = velocity.flatten(start_dim=velocity.ndim - rank)
     return torch.einsum("bn...s,ns->b...", v, plane.flatten(start_dim=1).to(v))
@@ -80,6 +87,12 @@ def _divergence(
             NotApplicableReason.VELOCITY_DIRECTIONS_BELOW_SPATIAL_RANK,
             f"{velocity.shape[1]} encoded direction(s) over a rank-{rank} grid; "
             "divergence needs every in-grid component (through-plane data has one)",
+        )
+    if min(velocity.shape[-rank:]) < 2:
+        raise MetricNotApplicableError(
+            name,
+            NotApplicableReason.DEGENERATE_VELOCITY_FIELD,
+            f"one sample along an axis of the grid {tuple(velocity.shape[-rank:])} has no derivative",
         )
     return _velocity_jacobian(velocity[:, :rank], spacing), roi
 
@@ -166,8 +179,8 @@ class ConsistencyOfMass(nn.Module):  # type: ignore[misc]
     ) -> Tensor:
         ctx = resolve_context(context, kwargs)
         _require("mass_conservation", ctx, "inlet_mask", "outlet_mask")
-        q_in = _plane_flow(prediction, ctx.inlet_mask)
-        q_out = _plane_flow(prediction, ctx.outlet_mask)
+        q_in = _plane_flow(prediction, ctx.inlet_mask, ctx.flow_masks_move)
+        q_out = _plane_flow(prediction, ctx.outlet_mask, ctx.flow_masks_move)
         inflow = q_in.abs().sum()
         if inflow <= 0:
             raise MetricNotApplicableError(
@@ -197,8 +210,10 @@ class NetFlowError(nn.Module):  # type: ignore[misc]
     ) -> Tensor:
         ctx = resolve_context(context, kwargs)
         _require("net_flow_error", ctx, "inlet_mask")
-        q_pred = _plane_flow(prediction, ctx.inlet_mask).flatten(start_dim=1).mean(dim=1)
-        q_true = _plane_flow(target, ctx.inlet_mask).flatten(start_dim=1).mean(dim=1)
+        q_pred, q_true = (
+            _plane_flow(v, ctx.inlet_mask, ctx.flow_masks_move).flatten(start_dim=1).mean(dim=1)
+            for v in (prediction, target)
+        )
         return (q_pred - q_true).abs().mean()
 
 

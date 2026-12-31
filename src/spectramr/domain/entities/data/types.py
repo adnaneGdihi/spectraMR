@@ -10,7 +10,7 @@ This module enables strict type checking and better IDE support
 across the MRI reconstruction pipeline.
 """
 
-from typing import Protocol, TypedDict
+from typing import TypedDict
 
 import torch
 from torch.optim import Optimizer
@@ -41,16 +41,6 @@ class MRIBatchDict(TypedDict, total=False):
     slice_idx: int | None  # Slice number in 3D volume
 
 
-class ModelOutputDict(TypedDict, total=False):
-    """Model predictions with losses and metrics."""
-
-    logits: torch.Tensor  # Output predictions
-    loss: torch.Tensor  # Scalar loss value
-    losses: dict[str, torch.Tensor]  # Loss components {name: value}
-    metrics: dict[str, float]  # Aggregated metrics
-    uncertainty: torch.Tensor | None  # Aleatoric uncertainty estimate
-
-
 # ============================================================================
 # OPTIMIZER & SCHEDULER TYPES
 # ============================================================================
@@ -67,28 +57,9 @@ OptimizerType = _OptimizerType
 OptimizerOrTuple = Optimizer | tuple[Optimizer, ...] | dict[str, Optimizer]
 
 
-class OptimizerStateDict(TypedDict):
-    """Checkpoint state for optimizer persistence."""
-
-    optimizer_state: dict
-    scheduler_state: dict | None
-    epoch: int
-    step: int
-
-
 # ============================================================================
 # CONFIG PROTOCOLS (for runtime type checking without importing TrainingSettings)
 # ============================================================================
-
-
-class TrainingConfigProtocol(Protocol):
-    """Protocol defining minimal training config interface."""
-
-    training_mode: str
-    epochs: int
-    batch_size: int
-    learning_rate: float
-    device: str | torch.device
 
 
 # ============================================================================
@@ -104,11 +75,8 @@ __all__ = [
     "LossesDict",
     "MRIBatchDict",
     "MetricsDict",
-    "ModelOutputDict",
     "OptimizerOrTuple",
-    "OptimizerStateDict",
     "OptimizerType",
     "TensorDict",
     "TensorOrFloat",
-    "TrainingConfigProtocol",
 ]

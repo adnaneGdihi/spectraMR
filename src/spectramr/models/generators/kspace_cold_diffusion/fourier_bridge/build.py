@@ -2,7 +2,7 @@
 
 import logging
 
-from spectramr.models.factories.child_builder import build_child
+from spectramr.models.construction.child_builder import build_child
 from spectramr.models.generators.backbone_builders import (
     BackboneBuildContext,
     build_backbone,

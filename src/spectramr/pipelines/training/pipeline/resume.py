@@ -43,6 +43,7 @@ def resume_run(run: PipelineRun) -> Halt | None:
     # that can still tell you your checkpoints went missing.
     start_iteration = 0
     resumed_early_stopping: dict[str, Any] | None = None
+    resumed_condition_state: dict[str, Any] | None = None
     _resume_record: dict[str, Any] = {}
     # A declared parameter-free solver is graded, never trained or resumed.
     try:
@@ -119,6 +120,7 @@ def resume_run(run: PipelineRun) -> Halt | None:
                 )
                 start_iteration = resumed.step
                 resumed_early_stopping = resumed.early_stopping
+                resumed_condition_state = resumed.condition_controller
                 _resume_record = {
                     "declared": _resume_mode,
                     "resolved_checkpoint": _resume_path,
@@ -196,4 +198,5 @@ def resume_run(run: PipelineRun) -> Halt | None:
     run._parameter_free = _parameter_free
     run._resume_record = _resume_record
     run.resumed_early_stopping = resumed_early_stopping
+    run.resumed_condition_state = resumed_condition_state
     run.start_iteration = start_iteration

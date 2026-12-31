@@ -112,7 +112,7 @@ def _chosen_inference_part(monkeypatch, config: dict, has_ema: bool) -> str:
 
 
 def test_reader_1_inference_prefers_ema_when_present_unless_use_ema_false(monkeypatch) -> None:
-    _line_of("infrastructure/inference/base_inference_strategy.py", '.get("use_ema", True)', 290)
+    _line_of("infrastructure/inference/base_inference_strategy.py", '.get("use_ema", True)', 316)
     assert _chosen_inference_part(monkeypatch, {}, True) == "ema"
     assert _chosen_inference_part(monkeypatch, {"use_ema": False}, True) == "generator"
     assert _chosen_inference_part(monkeypatch, {}, False) == "generator"
@@ -122,7 +122,7 @@ def test_reader_2_transfer_init_always_reads_generator() -> None:
     _line_of(
         "infrastructure/training/builders/model_builder.py",
         'weights(ckpt_path, "generator", generator, policy="overlap")',
-        210,
+        230,
     )
 
 

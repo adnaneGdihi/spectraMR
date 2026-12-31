@@ -839,15 +839,25 @@ def test_declared_block_stamps_the_scoring_estimator() -> None:
             measurement_maps="metrics",
             divergence_projection={"weight_mm2": 100.0},
             test_time_optimization=None,
+            change_probe={"relative_change": 0.05},
         )
     )
     declared = build_snapshot_provenance(config)["declared"]
     assert declared["validation_scoring"] == {
         "coil_manifold_projection": True,
+        "coil_support_metrics": False,
         "measurement_maps": "metrics",
         "recorrupted_inference": {"samples": 5, "alpha": None, "angle_deg": None},
         "divergence_projection": {"weight_mm2": 100.0},
         "test_time_optimization": None,
+        "change_probe": {
+            "relative_change": 0.05,
+            "blob_sigma_px": 3.0,
+            "spacing_px": 24,
+            "foreground": 0.3,
+            "earlier_visit": "reconstructed",
+            "pair_difference": None,
+        },
     }
 
 
@@ -859,10 +869,12 @@ def test_the_scoring_stamp_records_an_absent_estimator_as_null() -> None:
     declared = build_snapshot_provenance(config)["declared"]
     assert declared["validation_scoring"] == {
         "coil_manifold_projection": False,
+        "coil_support_metrics": False,
         "measurement_maps": "off",
         "recorrupted_inference": None,
         "divergence_projection": None,
         "test_time_optimization": None,
+        "change_probe": None,
     }
 
 

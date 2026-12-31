@@ -18,7 +18,7 @@ BASE = {
     "model": {"model_type": "standard_unet", "in_channels": 1, "out_channels": 1},
     "training": {"training_mode": "reconstruction", "epochs": 1},
     "optimization": {"optimizer_type": "adam", "learning_rate": 0.001},
-    "logging": {"log_dir": "logs", "tensorboard_enabled": False},
+    "logging": {"log_dir": "logs"},
     "data": {
         "dataset_type": "synthetic",
         "loader": {"batch_size": 2, "num_workers": 4},

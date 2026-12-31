@@ -87,6 +87,10 @@ class TestTissueParameterDiffusion:
             f"got {backbone_in}."
         )
 
+    def test_the_strategy_samples_it_through_the_reverse_chain(self) -> None:
+        """``generate`` is one forward pass at a zero time code training never uses."""
+        assert TissueParameterDiffusion.needs_pixel_chain is True
+
 
 class TestCorruptionOperators:
     def test_hoult_scaling(self) -> None:

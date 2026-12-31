@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from spectramr.infrastructure.training.strategies.spin_sde_strategy import SpinSDEStrategy
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 
 
 def _bare(n_steps: int = 32, dt: float = 1e-3, echo_times=None) -> SpinSDEStrategy:
@@ -50,8 +51,7 @@ def test_diffusion_prior_is_learnable() -> None:
     src = inspect.getsource(SpinSDEStrategy)
     # The prior uses the learnable parameter through its owned-module holder, and the
     # parameter is registered on the optimizer in __init__.
-    assert "diffusion.pow(2)" in src
-    assert 'self.call_owned("diffusion")' in src
+    assert 'self.call_owned("diffusion").pow(2)' in src
     assert "torch.nn.Parameter" in src
     assert "add_param_group" in src
 
@@ -160,7 +160,7 @@ def test_diffusion_is_an_owned_module_with_an_unchanged_checkpoint_key(monkeypat
         "multi_contrast_signal": torch.rand(1, 2, 4, 4),
     }
     s.lambda_consistency = 0.0  # consistency with lambda > 0 raises: see the excitation test
-    s._compute_losses_impl(x, x, 0, batch=batch)["loss_total"].backward()
+    s._compute_losses_impl(x, x, 0, batch=batch)["g_total_loss"].backward()
     assert sorted(calls) == ["_log_sigmas", "diffusion"]  # one DDP forward each per step
     assert s.diffusion.grad is not None
 
@@ -170,7 +170,7 @@ def _stub_parent(monkeypatch, cls_path: str) -> None:
 
     mod, name = cls_path.rsplit(".", 1)
     parent = getattr(importlib.import_module(mod), name)
-    monkeypatch.setattr(parent, "_compute_losses_impl", lambda self, **kw: {"loss_total": torch.zeros(())})
+    monkeypatch.setattr(parent, "_compute_losses_impl", shared_step_stub(lambda self, **kw: {"loss_total": torch.zeros(())}))
 
 
 def test_spin_sde_prior_only_when_consistency_is_off(monkeypatch) -> None:

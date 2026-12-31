@@ -16,10 +16,12 @@ import types
 
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.pretraining import (
     MAEPretrainingStrategy,
 )
 from spectramr.models.losses.computers.base import LossOutput
+from tests.utils.weight_table_stub import weight_table
 
 
 class _RecordingComputer:
@@ -43,6 +45,8 @@ def _kspace_mae_config():
 
 def test_kspace_mae_loss_targets_clean_image_not_corruption():
     s = object.__new__(MAEPretrainingStrategy)
+    s.loop_state = LoopState()
+    s._loss_weight_table = weight_table({})
     rec = _RecordingComputer()
     clean = torch.randn(1, 1, 16, 16)
 

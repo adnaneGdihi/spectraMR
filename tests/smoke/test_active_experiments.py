@@ -12,13 +12,10 @@ NOTE: These tests do NOT run actual training - they validate config structure on
 import glob
 import importlib
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
-import torch
 
 from tests.utils.config_load_baseline import corpus_params
-
 
 # A ``mock_dependencies`` fixture used to live here. It mocked ``torchkbnuf`` --
 # a module that does not exist under that name and that nothing in the tree
@@ -55,48 +52,6 @@ CONFIG_FILES = glob.glob(str(CONFIG_DIR / "*.yaml"))
 CONFIG_PARAMS = corpus_params(CONFIG_FILES)
 
 
-class DummyModel(torch.nn.Module):
-    """Dummy model with trainable parameters for smoke testing."""
-
-    def __init__(self, **kwargs):
-        super().__init__()
-        self.model_type = "dummy"
-        self.dummy_param = torch.nn.Parameter(torch.tensor([0.0]))
-
-    def forward(self, x, **kwargs):
-        return x
-
-
-@pytest.fixture(scope="session", autouse=True)
-def mock_model_registry():
-    """Patch ModelRegistry to return DummyModel for unregistered types."""
-    from spectramr.models.factories.model_factory import ModelRegistry
-
-    original_get = ModelRegistry.get_generator_class
-    original_has = ModelRegistry.has_generator
-
-    # Models that may not have real implementations or require external deps
-    # Note: rectified_flow and consistency_model are now implemented
-    DUMMY_MODELS = ["mamba", "kspace_cold_diffusion", "nesvor", "neural_ode"]
-
-    def patched_get(self, name: str):
-        cls = original_get(self, name)
-        if cls is None or isinstance(cls, MagicMock) or name in DUMMY_MODELS:
-            return DummyModel
-        return cls
-
-    def patched_has(self, name: str):
-        if name in DUMMY_MODELS:
-            return True
-        return original_has(self, name)
-
-    ModelRegistry.get_generator_class = patched_get
-    ModelRegistry.has_generator = patched_has
-    yield
-    ModelRegistry.get_generator_class = original_get
-    ModelRegistry.has_generator = original_has
-
-
 @pytest.mark.parametrize("config_path", CONFIG_PARAMS)
 def test_config_loads_successfully(config_path):
     """Test that config files load without Pydantic validation errors."""
@@ -119,32 +74,12 @@ def test_config_loads_successfully(config_path):
 
 
 @pytest.mark.parametrize("config_path", CONFIG_PARAMS)
-def test_model_type_registered(config_path, mock_model_registry):
-    """Test that model types are registered (or can be mocked)."""
-    from spectramr.models.factories.model_factory import ModelFactory
+def test_model_type_registered(config_path):
+    """The generator an arm names is registered."""
+    from spectramr.models.construction.lookup import generator_class
 
-    settings = get_settings_class().from_yaml(config_path)
-    model_type = settings.model.model_type
-
-    print(f"\n[SMOKE] Checking model type: {model_type}")
-
-    # Create factory and check registration
-    factory = ModelFactory()
-
-    # With our mock, all model types should be "available"
-    assert factory._registry.has_generator(model_type) or model_type in [
-        "mamba",
-        "kspace_cold_diffusion",
-        "nesvor",
-        "rectified_flow",
-        "consistency_model",
-        "neural_ode",
-        "MambaReconstruction",
-        "b0_estimator",
-        "disentangled_vae",
-    ], f"Model type '{model_type}' is not registered"
-
-    print(f"  ✓ Model type '{model_type}' is available")
+    model_type = get_settings_class().from_yaml(config_path).model.model_type
+    assert generator_class(model_type) is not None, f"Model type '{model_type}' is not registered"
 
 
 @pytest.mark.parametrize("config_path", CONFIG_PARAMS)

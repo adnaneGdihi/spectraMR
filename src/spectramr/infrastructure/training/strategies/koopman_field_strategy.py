@@ -14,66 +14,23 @@ from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.physics.koopman_operator import koopman_numerical_abscissa
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.elementary import shared_loss
 
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
+from .engine.terms import Term, graded_loss
 from .reconstruction import ReconstructionTrainingStrategy
 
 # Below this relative output spread, a monitor is treated as a degenerate collapse.
 _COLLAPSE_EPS = 1e-3
 
 
-def compute_koopman_field_loss(
-    model: Any,
-    batch: dict[str, Any],
-    *,
-    lambda_l1: float = 1.0,
-    lambda_recon: float = 0.5,
-    lambda_stability: float = 0.0,
-) -> dict[str, torch.Tensor]:
-    """L1 on the field-propagated prediction + autoencoder consistency (dtau=0).
-
-    When ``lambda_stability > 0`` and the model carries a linear generator ``A``
-    (the semigroup arm), an operator-stability penalty ``relu(mu2(A))`` is added, where
-    ``mu2(A)=lambda_max(0.5(A+A^T))`` is the DIFFERENTIABLE numerical abscissa that upper-bounds
-    the spectral abscissa — driving the continuous semigroup ``exp(dtau*A)`` toward
-    non-expansive. The nonlinear ablation (``model.generator is None``) has no operator to
-    stabilise, so the term is structurally skipped there.
-    """
-    x = batch["input"]
-    y = batch["target"]
-    b_s = batch["field_strength"].reshape(-1).float()
-    b_t = batch["field_strength_target"].reshape(-1).float()
-    # One encoder pass serves both images: the translation, and the dtau=0 reconstruction.
-    pred, recon = model(
-        x, field_strength=b_s, field_strength_target=b_t, extra_fields=[(b_s, b_s)]
-    )
-    loss_l1 = F.l1_loss(pred, y)
-    # dtau=0 -> exp(0*A)=I -> decode(encode(x_s)). A consistency regulariser that pushes phi,psi
-    # toward APPROXIMATE invertibility (zero recon loss structurally penalises a lossy bottleneck:
-    # a non-injective phi cannot have a deterministic psi reconstruct every x), not a hard guarantee.
-    loss_recon = F.l1_loss(recon, x)
-    total = lambda_l1 * loss_l1 + lambda_recon * loss_recon
-    out = {
-        "loss_total": total,
-        "loss_l1": loss_l1,
-        "loss_recon": loss_recon,
-        # Grad-carrying pair for the loss-SSOT seam (popped in _compute_losses_impl):
-        # sharpen the field-propagated prediction, not the identity-recon term.
-        "prediction": pred,
-        "target_image": y,
-    }
-    inner = unwrap_model(model)  # a DDP wrapper hides the matrix
-    if lambda_stability > 0.0 and inner.use_koopman_semigroup:
-        loss_stability = torch.relu(koopman_numerical_abscissa(inner.generator))
-        out["loss_stability"] = loss_stability
-        out["loss_total"] = out["loss_total"] + lambda_stability * loss_stability
-    return out
-
-
-class KoopmanFieldStrategy(ReconstructionTrainingStrategy):
+class KoopmanFieldStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train the continuous Koopman cross-field propagator (B-3.10)."""
 
     reads_raw_batch_target = True
@@ -82,7 +39,7 @@ class KoopmanFieldStrategy(ReconstructionTrainingStrategy):
         ReconstructionTrainingStrategy.capabilities, paradigm="koopman_field", workflows=None
     )
 
-    #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
+    #: The step engine folds the other declared image entries.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
@@ -98,50 +55,61 @@ class KoopmanFieldStrategy(ReconstructionTrainingStrategy):
                 f"init spectral_abscissa={abscissa}"
             )
         cfg = getattr(self.config.training, "koopman_field", None)
-        self._kf_lambda_l1 = self._declared_inline_l1_weight()
+        lambda_l1 = self._declared_inline_l1_weight()
         self._kf_lambda_recon = float(getattr(cfg, "lambda_recon", 0.5)) if cfg is not None else 0.5
         self._kf_lambda_stability = (
             float(getattr(cfg, "lambda_stability", 0.0)) if cfg is not None else 0.0
         )
         if getattr(self, "logging_service", None):
             self.logging_service.log_info(
-                f"[B-3.10] loss weights: lambda_l1={self._kf_lambda_l1}, "
+                f"[B-3.10] loss weights: lambda_l1={lambda_l1}, "
                 f"lambda_recon={self._kf_lambda_recon}, "
                 f"lambda_stability={self._kf_lambda_stability} "
                 "(relu(numerical-abscissa(A)); semigroup arm only)"
             )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "KoopmanFieldStrategy requires a mapping batch (dict/TrainingBatch) from the "
-                f"mrixfields dataset; got {type(batch)!r}."
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        own: list[LossTerm] = [
+            Term("loss_l1", graded_loss("l1"), "l1"),
+            Term("loss_recon", self._consistency_loss, self._kf_lambda_recon),
+        ]
+        inner: Any = unwrap_model(self.env.generator)  # a DDP wrapper hides the matrix
+        # The nonlinear ablation has no operator to stabilise.
+        if self._kf_lambda_stability > 0.0 and inner.use_koopman_semigroup:
+            own.append(
+                Term(
+                    "loss_stability",
+                    lambda _: shared_loss("one_sided_hinge")(
+                        koopman_numerical_abscissa(inner.generator)
+                    ),
+                    self._kf_lambda_stability,
+                )
             )
-        out = compute_koopman_field_loss(
-            self.env.generator,
-            batch,
-            lambda_l1=self._live_loss_weight("l1"),
-            lambda_recon=getattr(self, "_kf_lambda_recon", 0.5),
-            lambda_stability=getattr(self, "_kf_lambda_stability", 0.0),
+        return tuple(own)
+
+    @staticmethod
+    def _consistency_loss(ctx: StepContext) -> torch.Tensor:
+        """``psi(phi(x)) ~ x``: ``dtau = 0`` is the identity, so this only asks for a faithful code."""
+        return shared_loss("l1")(ctx.prediction.intermediates[0], ctx.prepared.model_input)
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
+        b_s = batch["field_strength"].reshape(-1).float()
+        b_t = batch["field_strength_target"].reshape(-1).float()
+        return PreparedInputs(
+            model_input=batch["input"],
+            forward_kwargs={
+                "field_strength": b_s,
+                "field_strength_target": b_t,
+                "extra_fields": [(b_s, b_s)],
+            },
+            batch_context={"target": batch["target"]},
         )
-        # Loss-SSOT seam: fold declarative image losses (hfen/ms_ssim) onto the inline
-        # objective; the inline l1 is skipped by the seam (no double-count).
-        pred = out.pop("prediction", None)
-        target_image = out.pop("target_image", None)
-        if pred is not None and target_image is not None:
-            aux = self._apply_builder_image_losses(pred, target_image, out)
-            if aux is not None:
-                out["loss_total"] = out["loss_total"] + aux
-            self._last_prediction = pred
-            self._last_target = target_image
-        return out
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """One encoder pass serves the translation and the ``dtau = 0`` reconstruction."""
+        pred, recon = self.env.generator(prepared.model_input, **prepared.forward_kwargs)
+        return Prediction(output=pred, intermediates=[recon])
 
     def validation_step(
         self,
@@ -205,9 +173,9 @@ class KoopmanFieldStrategy(ReconstructionTrainingStrategy):
                     field_strength=_full(0.1),
                     field_strength_target=_full(7.0),
                 )
-            denom = o1.abs().mean().clamp_min(1e-8)
-            f_sens = float(((o1 - o2).abs().mean() / denom).detach())
-            i_sens = float(((o1 - oi).abs().mean() / denom).detach())
+            change = shared_metric("relative_output_change", o1.device)
+            f_sens = float(change(o2, o1).detach())
+            i_sens = float(change(oi, o1).detach())
             out["val_field_sensitivity"] = f_sens
             out["val_input_sensitivity"] = i_sens
             if i_sens < _COLLAPSE_EPS and getattr(self, "logging_service", None):

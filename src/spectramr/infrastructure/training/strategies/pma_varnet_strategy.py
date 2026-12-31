@@ -14,7 +14,19 @@ import torch
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.physics.fft_ops import fft2c
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.simulator_builder import (
     acquired_kwargs,
@@ -23,7 +35,7 @@ from spectramr.infrastructure.training.strategies.simulator_builder import (
 )
 from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
 from spectramr.models.capabilities import StrategyCapabilities
-from spectramr.models.losses.m4_losses import PMAGlobalLoss
+from spectramr.models.losses.registry import create_loss
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +58,7 @@ def cartesian_maps(mask: torch.Tensor | None, im_size: tuple[int, int]) -> dict[
     }
 
 
-class ConcretePMAVarNetStrategy(BaseTrainingStrategy):
+class ConcretePMAVarNetStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Training strategy for the unrolled PMA-VarNet architecture.
 
     Leverages the Digital Twin Simulator to generate physical corruptions,
@@ -56,6 +68,9 @@ class ConcretePMAVarNetStrategy(BaseTrainingStrategy):
     validation_skips_input_preparation = (
         "validation corrupts the loaded target through the twin, as training does; the loaded input never reaches the model"
     )
+
+    #: The twin's k-space of the target is the input, so the loader-width guards do not apply.
+    synthesises_model_input: ClassVar[bool] = True
 
     capabilities = StrategyCapabilities(
         paradigm="pma_varnet",
@@ -105,29 +120,34 @@ class ConcretePMAVarNetStrategy(BaseTrainingStrategy):
             )
 
         # Create the comprehensive PMA-VarNet explicit loss
-        self.pma_loss = PMAGlobalLoss(
-            lambda_l1=l_l1,
-            lambda_ssim=l_ssim,
-            lambda_marker=l_marker,
+        self.pma_loss = create_loss(
+            "pma_global", lambda_l1=l_l1, lambda_ssim=l_ssim, lambda_marker=l_marker
         ).to(self.device)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute unrolled cascade losses for PMA-VarNet.
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        def pma_global(ctx: StepContext) -> torch.Tensor:
+            """The global M4 objective.
 
-        Args:
-            input_batch: Not used, target is cleanly corrupted natively.
-            target_batch: Clean multi-contrast anatomy [B, C, H, W].
-            epoch: Current training epoch.
+            The marker term pins the marker region to the target the L1 term uses, so the two
+            terms never disagree on it (#2381).
+            """
+            for lam, term in _PMA_TERMS:
+                setattr(self.pma_loss, lam, self._live_loss_weight(term))
+            return self.pma_loss(
+                prediction=ctx.graded.pred,
+                target=ctx.target,
+                marker_mask=ctx.prepared.batch_context["marker_mask"],
+                marker_prior=ctx.target,
+            )
 
-        Returns:
-            Dictionary with `g_total_loss` and individual components.
+        return (Term("loss_pma_global", pma_global, 1.0),)
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """Corrupt the clean multi-contrast target ``[B, C, H, W]`` through the twin.
+
+        The loaded input is not used; the VarNet's measurement is the twin's k-space.
         """
+        target_batch = step.target_batch
         B, C, H, W = target_batch.shape
 
         # Complex cast if real-stacked [B, 2, H, W] representing 1 contrast
@@ -147,7 +167,7 @@ class ConcretePMAVarNetStrategy(BaseTrainingStrategy):
         # 1. Run Digital Twin Simulator
         with torch.no_grad():
             corrupted_complex, _marker_prior, _joint_clean = self.simulator(
-                target_complex, **acquired_kwargs(kwargs.get("batch"), target_complex)
+                target_complex, **acquired_kwargs(step.batch, target_complex)
             )
             # The simulator returns (corrupted_image, marker_prior, joint_clean);
             # the binary marker ROI mask is a separate attribute (as in
@@ -180,28 +200,23 @@ class ConcretePMAVarNetStrategy(BaseTrainingStrategy):
         # the network gets no B0 input.
         maps_dict = cartesian_maps(self.simulator.last_undersampling_mask, (H, W))
 
-        # 4. Execute VarNet K-Cascades
-        reconstructed = self.generator_model(x=y_meas, y_meas=y_meas, maps_dict=maps_dict)
-
-        joint_clean, _ = self.simulator.embedder(target_complex)
-
-        # 5. Evaluate the global M4 Objective. The marker term pins the marker region to the
-        # target the L1 term uses, so the two terms never disagree on it (#2381).
-        for lam, term in _PMA_TERMS:
-            setattr(self.pma_loss, lam, self._live_loss_weight(term))
-        total_loss = self.pma_loss(
-            prediction=reconstructed,
-            target=joint_clean,
-            marker_mask=marker_mask,
-            marker_prior=joint_clean,
+        return PreparedInputs(
+            y_meas,
+            {"y_meas": y_meas, "maps_dict": maps_dict},
+            {"target_complex": target_complex, "marker_mask": marker_mask},
         )
 
-        self._last_prediction = reconstructed.detach()
-        self._last_target = joint_clean
-        return {
-            "g_total_loss": total_loss,
-            "loss_pma_global": total_loss.detach(),
-        }
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        # 4. Execute VarNet K-Cascades
+        return Prediction(
+            self.generator_model(x=prepared.model_input, **prepared.forward_kwargs)
+        )
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        joint_clean, _ = self.simulator.embedder(prepared.batch_context["target_complex"])
+        return LossInputs(pred=prediction.output, target=joint_clean)
 
     def _compute_metrics_impl(
         self,
@@ -245,12 +260,15 @@ class ConcretePMAVarNetStrategy(BaseTrainingStrategy):
             ),
             fixed_validation_draws(self.device, batch_idx),
         ):
-            out = self._compute_losses_impl(input_batch, target_batch, epoch=0)
+            # The batch carries the acquired extent, which training hands the twin too.
+            out = self._compute_losses_impl(input_batch, target_batch, epoch=0, batch=val_batch)
         # The arms select on ``val_psnr``; grade the reconstruction against the
         # objective's own target (anatomy plus corner fiducials), on magnitudes,
         # through the registry metrics computer (#1774).
         computer = self._get_validation_metrics_computer(self.config)
-        computed = computer.compute(self._last_prediction.abs(), self._last_target.abs())
+        computed = computer.compute(
+            self._last_prediction.detach().abs(), self._last_target.abs()
+        )
         out.update({f"val_{name}": value for name, value in computed.items()})
         return out
 

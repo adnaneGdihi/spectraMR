@@ -18,6 +18,7 @@ from spectramr.core.metrics.metric_directions import resolve_direction
 from spectramr.core.metrics.reciprocal import is_reciprocal
 
 from ..metadata import RunMetadata, stamp_figure, write_sidecar
+from ..palette import MUTED, REFERENCE
 from ..plotters._stats import bootstrap_ci
 from ..style import colour_for, column_width, pretty_label, save_figure, use_default_style
 
@@ -85,7 +86,7 @@ def make(
             ax.hlines(y, lo, hi, color=colour, lw=1.6)
         ax.plot(mean, y, "o", color=colour, mec="black", mew=0.4, ms=5, zorder=4)
     for k, (name, value) in enumerate(ladder.references.items()):
-        ax.axvline(value, color="#777777", ls=":", lw=0.9)
+        ax.axvline(value, color=REFERENCE, ls=":", lw=0.9)
         ax.annotate(
             name,
             (value, 1.0),
@@ -94,17 +95,17 @@ def make(
             textcoords="offset points",
             fontsize=5,
             va="top",
-            color="#555555",
+            color=MUTED,
         )
     ax.set_yticks(range(len(order)))
-    ax.set_yticklabels(order, fontsize=6)
+    ax.set_yticklabels(order)
     ax.invert_yaxis()
     arrow = "" if higher is None else (" ↑" if higher else " ↓")
     ax.set_xlabel(pretty_label(ladder.metric) + arrow)
     fig.suptitle(
-        f"{phase}: mean and bootstrap 95 % interval over subjects; best first", fontsize="x-small"
+        f"{phase}: mean and bootstrap 95 % interval over subjects; best first", fontsize="small"
     )
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.tight_layout()
     if metadata is not None:
         stamp_figure(fig, metadata)
     out_path = Path(out_path)

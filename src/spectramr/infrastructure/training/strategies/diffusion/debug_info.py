@@ -5,6 +5,7 @@ import logging
 import torch
 
 from spectramr.core.curriculum import DEFAULT_MAX_ITERATIONS
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.training.strategies.diffusion.metric_merge import (
     unmeasured_change_ratio,
@@ -140,9 +141,10 @@ def _compute_and_log_debug_info(
             pred_input_diff = float("nan")
             input_target_diff = float("nan")
         else:
-            pred_target_diff = (hr_fakes_for_loss - target_for_loss).abs().mean().item()
-            pred_input_diff = (hr_fakes_for_loss - mi_aligned_sliced).abs().mean().item()
-            input_target_diff = (mi_aligned_sliced - target_for_loss).abs().mean().item()
+            mae = shared_metric("mae", hr_fakes_for_loss.device)
+            pred_target_diff = mae(*torch.broadcast_tensors(hr_fakes_for_loss, target_for_loss)).item()
+            pred_input_diff = mae(*torch.broadcast_tensors(hr_fakes_for_loss, mi_aligned_sliced)).item()
+            input_target_diff = mae(*torch.broadcast_tensors(mi_aligned_sliced, target_for_loss)).item()
 
         self.logging_service.log_debug(
             f"  [Identity Check] pred-target diff={pred_target_diff:.6f}, "

@@ -81,7 +81,7 @@ def test_fsdp_refuses_sharded_validation() -> None:
     refuse_sharded_validation("fsdp", None, shard_across_ranks=False)
 
     cfg: dict[str, Any] = {
-        "data": {"train_path": "/tmp/train", "val_path": "/tmp/val", "loader": {"batch_size": 2}},
+        "data": {"loader": {"batch_size": 2}},
         "optimization": {"optimizer": {"learning_rate": 1e-4}},
         "logging": {},
         "model": {"model_type": "unet"},

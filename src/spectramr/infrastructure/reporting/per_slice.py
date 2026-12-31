@@ -141,7 +141,7 @@ def _refuse_unpairable(frame: pd.DataFrame, source: Path) -> None:
             )
 
 
-def _canonical_index(frame: pd.DataFrame) -> pd.MultiIndex:
+def canonical_index(frame: pd.DataFrame) -> pd.MultiIndex:
     """String identity columns, with ``3.0`` and ``3`` read as the same slice."""
     slice_index = pd.to_numeric(frame["slice_index"], errors="coerce")
     as_int = slice_index.dropna().astype(np.int64).astype(str)
@@ -171,7 +171,7 @@ def read_pass(files: list[Path], best_iteration: int | None = None) -> SlicePass
     if iteration is None:
         raise ValueError(f"{files[0]}: no row carries a numeric iteration")
     one = frame[frame["step"] == iteration].copy()
-    one.index = _canonical_index(one)
+    one.index = canonical_index(one)
     kept = one[~one.index.duplicated(keep="last")]
     metrics = [c for c in kept.columns if c not in _NOT_METRICS and c != "step"]
     return SlicePass(

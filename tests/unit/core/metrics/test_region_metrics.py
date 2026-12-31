@@ -78,3 +78,27 @@ def test_banding_region_mse_shape_mismatch_raises():
     metric = get_metric("banding_region_mse")
     with pytest.raises(ValueError, match="same shape"):
         metric(torch.zeros(1, 1, 4, 4), torch.zeros(1, 1, 2, 2))
+
+
+def test_lesion_region_scores_are_per_sample_and_empty_for_a_healthy_one():
+    from spectramr.core.metrics.region_metrics import lesion_region_scores
+
+    target = torch.full((2, 1, 4, 4), 2.0)
+    pred = target.clone()
+    pred[0, :, :2, :2] = 3.0
+    pred[1] = 0.0
+    mask = torch.zeros(2, 1, 4, 4)
+    mask[0, :, :2, :2] = 1.0
+    scores = lesion_region_scores(pred, target, mask, scale=torch.tensor([10.0, 10.0]))
+    assert scores["lesion_nmse"][0].item() == pytest.approx(0.25)
+    assert scores["lesion_mean_prediction"][0].item() == pytest.approx(30.0)
+    assert scores["lesion_mean_target"][0].item() == pytest.approx(20.0)
+    assert all(torch.isnan(v[1]) for v in scores.values())
+
+
+def test_lesion_region_scores_refuse_a_mask_of_another_shape():
+    from spectramr.core.metrics.region_metrics import lesion_region_scores
+
+    image = torch.zeros(1, 1, 4, 4)
+    with pytest.raises(ValueError, match="lesion_mask"):
+        lesion_region_scores(image, image, torch.zeros(1, 1, 2, 2))

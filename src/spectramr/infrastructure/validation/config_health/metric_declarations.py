@@ -78,6 +78,17 @@ class MetricDeclarationHealthChecks:
         unknown = [
             ("metrics.compute", n) for n in metrics_compute if not MetricsRegistry.is_registered(n)
         ]
+        restricted = [n for n in declared if MetricsRegistry.is_strategy_only(n)]
+        if restricted:
+            return HealthCheckResult(
+                passed=False,
+                check_name="metric_names_are_registered",
+                message=f"strategy-only metric(s) cannot be declared in a config: {restricted}.",
+                severity="error",
+                category="metrics_misconfiguration",
+                yaml_keys=["metrics.compute", "validation.scoring.compute"],
+                fix_hint="Remove them; the strategy that owns each one reports it itself.",
+            )
         strategy_name = None
         if scoring_compute:
             emitted, universal, strategy_name = validation_owners_for(config)

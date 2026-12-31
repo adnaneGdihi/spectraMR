@@ -27,6 +27,18 @@ def _isolated_rules() -> Iterator[None]:
         cm._RULES[:] = saved
 
 
+@pytest.fixture(autouse=True)
+def _data_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The arm's manifest is not on every machine; its refusal (exit 2) would hide compat's."""
+    from spectramr.cli.commands import audit_plane
+    from spectramr.infrastructure.validation.config_health_checker import HealthCheckResult
+
+    accepted = HealthCheckResult(
+        passed=True, check_name="plane_preflight", message="stubbed", severity="info"
+    )
+    monkeypatch.setattr(audit_plane, "plane_preflight_result", lambda _cfg: accepted)
+
+
 def _args() -> argparse.Namespace:
     return argparse.Namespace(
         json=True, probe=False, strict=False, device="cpu",

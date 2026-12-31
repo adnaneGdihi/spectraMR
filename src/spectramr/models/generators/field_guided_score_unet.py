@@ -9,7 +9,8 @@ source-field image (always-on translation condition, concatenated to ``x_t``).
 The distinctive piece (vs vanilla conditional diffusion) is **classifier-free
 guidance on the continuous field**: the field enters via :class:`FieldFiLMBlock`
 (field + timestep embedding -> per-channel gamma/beta), and a **learned NULL-field
-FiLM** is substituted per-sample when the field is dropped. Training drops the field
+FiLM**, which keeps the timestep and contrast, is substituted per-sample when the field
+is dropped. Training drops the field
 with probability ``guidance_prob``; sampling combines the field-conditional and
 null-field scores with ``guidance_scale``. The field is therefore a genuine, non-inert
 conditioning channel (anti-facade, pitfall #16): with the null path learned
@@ -30,21 +31,10 @@ from spectramr.models.blocks.contrast_conditioning import (
     build_contrast_sequence,
     contrast_sequence_dim,
 )
+from spectramr.models.blocks.double_conv import gn_double_conv
 from spectramr.models.blocks.embeddings import SinusoidalPositionEmbedding
 from spectramr.models.blocks.field_film_modulation import FieldFiLMBlock
 from spectramr.models.registry import register_model
-
-
-def _conv_block(cin: int, cout: int) -> nn.Sequential:
-    g = min(8, cout)
-    return nn.Sequential(
-        nn.Conv2d(cin, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-        nn.Conv2d(cout, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-    )
 
 
 @register_model(
@@ -80,20 +70,19 @@ class FieldGuidedScoreUNet(nn.Module):
             nn.Linear(time_embedding_dim, time_embedding_dim),
             nn.SiLU(),
         )
-        self.body_in = _conv_block(in_channels + self.cond_channels, width)
+        self.body_in = gn_double_conv(in_channels + self.cond_channels, width)
         # FiLM conditions on (continuous field, timestep embedding), plus a contrast
         # one-hot appended to the timestep vector when contrast conditioning is on.
         seq_dim = contrast_sequence_dim(
             time_embedding_dim, self.num_contrasts, self.use_contrast_conditioning
         )
         self.film = FieldFiLMBlock(num_channels=width, sequence_dim=seq_dim)
-        # Learned NULL-field FiLM: substituted when the field is dropped (CFG).
-        # gamma~1 / beta~0 at init so the null path starts as the identity (matches
-        # FieldFiLMBlock's identity init).
+        # Learned NULL-field FiLM: offsets the field-zeroed FiLM of (timestep, contrast)
+        # when the field is dropped (CFG). Identity at init, like FieldFiLMBlock.
         self.null_gamma = nn.Parameter(torch.ones(width))
         self.null_beta = nn.Parameter(torch.zeros(width))
         self.body_out = nn.Sequential(
-            _conv_block(width, width),
+            gn_double_conv(width, width),
             nn.Conv2d(width, out_channels, 1),
         )
 
@@ -147,8 +136,11 @@ class FieldGuidedScoreUNet(nn.Module):
         gamma, beta = self.film(b, seq)  # [B, width]
         if field_cond is not None:
             m = field_cond.reshape(-1, 1).to(gamma.dtype)  # 1=field, 0=null
-            gamma = m * gamma + (1.0 - m) * self.null_gamma.unsqueeze(0)
-            beta = m * beta + (1.0 - m) * self.null_beta.unsqueeze(0)
+            # The null drops the field ONLY: a timestep-blind null eps would make the CFG
+            # difference amplify the noise level and contrast along with the field.
+            gamma_0, beta_0 = self.film(torch.zeros_like(b), seq)
+            gamma = m * gamma + (1.0 - m) * (gamma_0 + self.null_gamma - 1.0)
+            beta = m * beta + (1.0 - m) * (beta_0 + self.null_beta)
 
         h = self.body_in(inp)
         view = (h.shape[0], h.shape[1], 1, 1)

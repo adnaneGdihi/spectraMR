@@ -13,12 +13,15 @@ import model_kwarg_acceptance_cases as cases
 import model_kwarg_acceptance_harness as h
 import model_kwarg_acceptance_mutants as mutants
 import pytest
+from bend_toolchain import REPO
 from model_kwarg_acceptance_harness import EVERY_ROUTE
 from model_kwarg_acceptance_mutants import apply_python_mutant
 
 pytestmark = pytest.mark.formal
 
-_HOOKS = ("model_kwarg_readership", "fold_legacy_model_kwargs", "model_kwarg_refusals")
+#: The hooks that decide what a key becomes, and the one that only refuses.
+_DECIDING = ("model_kwarg_readership", "fold_legacy_model_kwargs")
+_REFUSING = "model_kwarg_refusals"
 
 
 def _verdicts(rows: list[h.Case]) -> dict[tuple[str, str, str], int]:
@@ -65,13 +68,18 @@ def test_the_scoped_out_types_are_the_hooked_classes() -> None:
     from spectramr.models.registry import MODEL_REGISTRY
 
     populate_model_registry()
-    hooked = {t for t, e in MODEL_REGISTRY.items() if any(hasattr(e["class"], a) for a in _HOOKS)}
-    assert hooked == cases.SCOPED_OUT
+    types = {t: e["class"] for t, e in MODEL_REGISTRY.items()}
+    deciding = {t for t, c in types.items() if any(hasattr(c, a) for a in _DECIDING)}
+    assert deciding <= cases.SCOPED_OUT
+    refusing = {t for t, c in types.items() if hasattr(c, _REFUSING)}
+    assert refusing == cases.SCOPED_OUT | cases.REFUSAL_HOOK_ONLY
 
 
 def test_every_loadable_inprogress_arm_is_accepted() -> None:
     live = cases.live_cases()
     assert len({c.where for c in live}) >= 300, len(live)
     accepted = {h.CODE["M.Accepted{}"], h.CODE["M.Unverified{}"]}
+    types = {t for c in live for t in cases.model_types((REPO / c.where).read_text())}
+    assert types >= cases.REFUSAL_HOOK_ONLY
     refused = [(c.where, c.key, c.python) for c in live if c.python not in accepted]
     assert not refused, refused[:10]

@@ -19,6 +19,8 @@ import pytest
 
 from spectramr.infrastructure.builders.leaf.model_builders import GeneratorBuilder
 
+_LEAF = "spectramr.infrastructure.builders.leaf.model_builders"
+
 
 def _config(**model_fields):
     """A stand-in config whose ``model`` block exposes ``model_fields``.
@@ -47,18 +49,14 @@ def _config(**model_fields):
 
 @pytest.fixture
 def captured_call():
-    """Capture the kwargs `create_generator` is called with."""
+    """Capture the kwargs `construct_generator` is called with."""
     seen = {}
 
-    def _create_generator(**kwargs):
+    def _create_generator(_model_type, **kwargs):
         seen.update(kwargs)
         return MagicMock()
 
-    factory = MagicMock()
-    factory.create_generator.side_effect = _create_generator
-    with patch(
-        "spectramr.models.factories.model_factory.get_model_factory", return_value=factory
-    ):
+    with patch(f"{_LEAF}.construct_generator", side_effect=_create_generator):
         yield seen
 
 
@@ -116,12 +114,8 @@ class TestWithCheckpointReadsTheRunStatePart:
 
     @staticmethod
     def _factory(module):
-        factory = MagicMock()
-        factory.create_generator.return_value = module
-        factory.create_discriminator.return_value = module
-        return patch(
-            "spectramr.models.factories.model_factory.get_model_factory", return_value=factory
-        )
+        built = MagicMock(return_value=module)
+        return patch.multiple(_LEAF, construct_generator=built, construct_discriminator=built)
 
     @staticmethod
     def _run_state(tmp_path):

@@ -5,8 +5,7 @@ EPI geometric distortion:
 
 1. **B0 inhomogeneity** — static field offset map (Hz).
 2. **Gradient nonlinearity** — vendor-supplied displacement
-   field (typically polynomial, see
-   :class:`spectramr.infrastructure.physics.vf_corrections.GNLUnwarpingOperator`).
+   field (typically polynomial).
 3. **Maxwell concomitant gradient** — quadratic field offset
    that becomes geometrically dominant at ULF (see
    :mod:`spectramr.infrastructure.physics.maxwell_concomitant`).

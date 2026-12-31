@@ -22,6 +22,7 @@ from spectramr.infrastructure.training.strategies.mixins.validation_context impo
     flatten_like,
     heldout_presence,
     heldout_repetitions,
+    unread_repetition,
 )
 from spectramr.infrastructure.training.strategies.mixins.validation_measurement import (
     coil_maps,
@@ -213,6 +214,7 @@ class TestComputeContextMetrics:
             ValidationMetricsConfig.from_dict({"metrics": ["rep_cross_error"]})
         )
         _, prediction, batch, _ = self._args()
+        batch["heldout_a"] = as_interleaved(_complex(2, 4, 6, 10, seed=7))
         args = (computer, ("rep_cross_error",), prediction, prediction, prediction, batch)
         kspace_model = types.SimpleNamespace(input_type="kspace", output_type="kspace")
         out = compute_context_metrics(*args, kspace_model, lambda x: x, signal_domain="kspace")
@@ -233,6 +235,7 @@ class TestComputeContextMetrics:
             ValidationMetricsConfig.from_dict({"metrics": ["rep_cross_error"]})
         )
         _, prediction, batch, _ = self._args()
+        batch["heldout_a"] = as_interleaved(_complex(2, 4, 6, 10, seed=7))
         loaded = as_interleaved(_complex(2, 4, 6, 10, seed=6))
         prepared = torch.rand(2, 1, 6, 10)  # what an image model is fed after kspace_to_image
         model = types.SimpleNamespace(input_type="kspace", output_type="kspace")
@@ -243,6 +246,13 @@ class TestComputeContextMetrics:
             *args, lambda x: x, signal_domain="kspace", loaded_input=loaded
         )
         assert "val_rep_cross_error" in out
+
+    def test_a_two_repetition_group_has_no_heldout_repetition(self) -> None:
+        batch = {"heldout_a": torch.ones(2, 8, 6, 10), "heldout_b_present": torch.tensor([True, False])}
+        with pytest.raises(ValueError, match="2-repetition"):
+            unread_repetition(batch, torch.zeros(2, 8, 6, 10))
+        batch["heldout_b_present"] = torch.tensor([True, True])
+        assert torch.equal(unread_repetition(batch, torch.zeros(2, 8, 6, 10)), batch["heldout_a"])
 
     def test_pred_alt_equal_to_the_prediction_raises(self) -> None:
         """Planted: a forward that returns the same tensor for both repetitions."""

@@ -56,7 +56,7 @@ def initialise(self) -> None:
     except AttributeError as e:
         raise ConfigurationError(
             "Missing required config: training.diffusion.num_timesteps. "
-            "See schema: src/config/schemas/training/diffusion.py"
+            "See schema: DiffusionTrainingConfigSchema in config/schemas/training/base.py"
         ) from e
 
     try:
@@ -68,12 +68,12 @@ def initialise(self) -> None:
     except AttributeError as e:
         raise ConfigurationError(
             "Missing required config: training.diffusion.noise_schedule. "
-            "See schema: src/config/schemas/training/diffusion.py"
+            "See schema: DiffusionTrainingConfigSchema in config/schemas/training/base.py"
         ) from e
 
     # Initialize diffusion parameters using mixin.
     # beta_start/beta_end are forwarded explicitly: they are schema fields
-    # (training/diffusion.py) with a beta_end > beta_start validator, but
+    # (DiffusionTrainingConfigSchema) with a beta_end > beta_start validator, but
     # nothing passed them through, so DiffusionScheduler silently used its
     # own 1e-4..0.02 defaults and the declared range was inert (pitfall #15).
     self.initialize_diffusion_parameters(

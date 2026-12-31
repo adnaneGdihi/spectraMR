@@ -30,6 +30,26 @@ def test_two_fields_give_different_outputs() -> None:
     assert (y[0] - y[1]).abs().max() > 1e-4
 
 
+def test_the_first_forward_stays_near_the_template_generator() -> None:
+    torch.manual_seed(0)
+    gen = _gen()
+    x = torch.rand(1, 1, 16, 16)
+    template = gen.base(x)
+    delta = gen(x, field_strength=3.0) - template
+    assert delta.abs().max() < 0.2 * template.abs().max()
+
+
+def test_one_optimizer_step_moves_generated_weights_like_ordinary_ones() -> None:
+    torch.manual_seed(0)
+    gen = _gen()
+    b0, lr = torch.tensor([3.0]), 1e-3
+    before = gen.hyper_network(b0).detach()
+    opt = torch.optim.Adam(gen.parameters(), lr=lr)
+    gen(torch.rand(1, 1, 16, 16), field_strength=b0).sum().backward()
+    opt.step()
+    assert (gen.hyper_network(b0).detach() - before).abs().max() < 10 * lr
+
+
 def test_missing_field_raises() -> None:
     with pytest.raises(ValueError, match="requires field_strength"):
         _gen()(torch.randn(1, 1, 16, 16))

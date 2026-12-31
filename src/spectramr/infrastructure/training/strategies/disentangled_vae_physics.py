@@ -15,6 +15,7 @@ import torch
 
 from spectramr.config.schemas.training.disentangled_vae import DisentangledVAEConfig, PhysicsSource
 from spectramr.core.metrics.disentanglement import DisentanglementAccumulator, cosine_distance
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.physics.acquisition_registry import AcquisitionRegistry
 
@@ -154,15 +155,17 @@ class FieldSwapReadings:
         self._acc.add(pairs(*content), pairs(*physics), labels, both_groups)
         rendered_tgt, rendered_src, target, cycled = swap
         self._cycle.append(cosine_distance(cycled, content[0]))
-        self._swap_err += float((rendered_tgt - target).pow(2).sum())
-        self._keep_err += float((rendered_src - target).pow(2).sum())
+        squared_error = shared_metric("sum_squared_error", target.device)
+        self._swap_err += float(squared_error(rendered_tgt, target))
+        self._keep_err += float(squared_error(rendered_src, target))
 
     def summary(self) -> dict[str, float]:
         if self._acc.n_rows == 0:
             return {}
         out = self._acc.probes(include_style=False, label_name="field")
         out["val_swap_content_distance"] = sum(self._cycle) / len(self._cycle)
-        out["val_field_swap_error_ratio"] = self._swap_err / max(self._keep_err, 1e-12)
+        ratio = shared_metric("floored_quotient", torch.device("cpu"))
+        out["val_field_swap_error_ratio"] = ratio(self._swap_err, self._keep_err)
         return out
 
 

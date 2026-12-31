@@ -20,14 +20,18 @@ Wired components:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
 from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.blocks.spgr_signal import spgr_signal, spin_echo_signal
 
+from .engine import LossTerm
+from .listed_loss_build import pair_term
 from .multi_param_mapping_strategy import OneShotMultiParameterStrategy
 
 
@@ -38,8 +42,12 @@ class BlochBottleneckStrategy(OneShotMultiParameterStrategy):
         OneShotMultiParameterStrategy.capabilities, paradigm="bloch_bottleneck", workflows=None
     )
 
-    lambda_decode: float = 0.5
-    lambda_identity: float = 0.1
+
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "bloch_decoding": "image_losses",
+        "bloch_identity": "image_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"bloch_decoding", "bloch_identity"})
 
     def _decode(
         self,
@@ -58,56 +66,24 @@ class BlochBottleneckStrategy(OneShotMultiParameterStrategy):
             return spgr_signal(M0, T1, T2_star, TR, TE, alpha)
         return spin_echo_signal(M0, T1, T2, TR, TE)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
-        # See TODO/audit/smoke_audit_20260516.md §F6.
-        base = super()._compute_losses_impl(
-            input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
-        )
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        params = read_batch_field(batch, "predicted_params")
-        target = read_batch_field(batch, "target_contrast")
-        target_seq = read_batch_field(batch, "target_sequence")
-        absent = [
-            n
-            for n, v in (
-                ("predicted_params", params),
-                ("target_contrast", target),
-                ("target_sequence", target_seq),
-            )
-            if v is None
-        ]
+    def _plan_step(self, step: TrainingStepInput) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        step, terms = super()._plan_step(step)
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
+        fields = ("predicted_params", "target_contrast", "target_sequence")
+        params, target, target_seq = (read_batch_field(batch, name) for name in fields)
+        absent = [n for n, v in zip(fields, (params, target, target_seq), strict=True) if v is None]
         if absent:
             raise ValueError(
                 f"bloch_bottleneck requires batch fields {absent}; no data producer emits them, "
                 "so the decode and identity terms would be silently skipped."
             )
 
-        decoded = self._decode(params, target_seq)
-        decode_l = self.lambda_decode * (decoded - target).abs().mean()
-        base["loss_bloch_decode"] = decode_l
+        def decoded(name: str, column: str, seq: Any, contrast: Any) -> LossTerm:
+            return pair_term(self, column, name, lambda _: (self._decode(params, seq), contrast))
 
-        identity_l = (
-            base.new_zeros(())
-            if hasattr(base, "new_zeros")
-            else torch.zeros((), device=decoded.device)
-        )
-        identity_l = torch.zeros((), device=decoded.device)
+        terms = (*terms, decoded("bloch_decoding", "loss_bloch_decode", target_seq, target))
         src_seq = read_batch_field(batch, "source_sequence")
         src = read_batch_field(batch, "source_contrast")
         if src is not None and src_seq is not None:
-            decoded_src = self._decode(params, src_seq)
-            identity_l = self.lambda_identity * (decoded_src - src).abs().mean()
-            base["loss_bloch_identity"] = identity_l
-
-        for total_key in ("loss_total", "g_total_loss"):
-            if total_key in base:
-                base[total_key] = base[total_key] + decode_l + identity_l
-                break
-        return base
+            terms = (*terms, decoded("bloch_identity", "loss_bloch_identity", src_seq, src))
+        return step, terms

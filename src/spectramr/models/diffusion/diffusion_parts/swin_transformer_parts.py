@@ -2,6 +2,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.models.blocks.swin_windows import window_partition_padded
+
 
 class EnhancedLayerNorm(nn.Module):
     """Enhanced Layer Normalization with configurable strategies for Swin Transformer models.
@@ -62,41 +64,6 @@ class EnhancedLayerNorm(nn.Module):
             output = layer_fn(normalized)
             return x + self.norm_post(output)
         raise ValueError(f"Unknown normalization strategy: {self.strategy}")
-
-
-def window_partition(x, window_size):
-    """Partition input tensor into non-overlapping windows with padding info.
-
-    Args:
-        x: (B, H, W, C)
-        window_size: Window size
-
-    Returns:
-        windows: (num_windows*B, window_size, window_size, C)
-        padding_info: dict with padding information
-
-    """
-    B, H, W, C = x.shape
-    pad_h = (window_size - H % window_size) % window_size
-    pad_w = (window_size - W % window_size) % window_size
-
-    # Store original dimensions for reverse operation
-    padding_info = {"original_H": H, "original_W": W, "pad_h": pad_h, "pad_w": pad_w}
-
-    if pad_h > 0 or pad_w > 0:
-        x = torch.nn.functional.pad(x, (0, 0, 0, pad_w, 0, pad_h))
-        _, H, W, _ = x.shape
-    # Always reshape into window grid before permuting
-    x = x.view(
-        B,
-        H // window_size,
-        window_size,
-        W // window_size,
-        window_size,
-        C,
-    )
-    windows = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(-1, window_size, window_size, C)
-    return windows, padding_info
 
 
 def window_reverse(windows, window_size, H, W, padding_info=None):
@@ -342,7 +309,7 @@ class SwinTransformerBlock(nn.Module):
                     img_mask[:, h, w, :] = cnt
                     cnt += 1
 
-            mask_windows, mask_padding_info = window_partition(
+            mask_windows, _ = window_partition_padded(
                 img_mask,
                 self.window_size,
             )
@@ -377,7 +344,7 @@ class SwinTransformerBlock(nn.Module):
             shifted_x = x
 
         # Partition windows
-        x_windows, x_padding_info = window_partition(shifted_x, self.window_size)
+        x_windows, x_padding_info = window_partition_padded(shifted_x, self.window_size)
         x_windows = x_windows.view(-1, self.window_size * self.window_size, C)
 
         # W-MSA/SW-MSA

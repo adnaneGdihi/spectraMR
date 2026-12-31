@@ -4,12 +4,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.infrastructure.physics.multi_physics_bloch import MultiPhysicsBlochLayer
 from spectramr.models.closed_kwargs import closed_kwargs_params
+from spectramr.models.generators.bloch_parameter_bottleneck import bloch_layer_metadata
 from spectramr.models.generators.protocols import IGeneratorProtocol
 from spectramr.models.registry import register_model
 
 
-@register_model(name="hybrid_qmap_generator", training_mode="reconstruction")
+@register_model(
+    name="hybrid_qmap_generator",
+    training_mode="reconstruction",
+    supports_contrast_conditioning=True,
+)
 class HybridQMapGenerator(nn.Module, IGeneratorProtocol):
     """
     Hybrid Quantitative Parameter Map Generator.
@@ -21,15 +27,21 @@ class HybridQMapGenerator(nn.Module, IGeneratorProtocol):
     1. Grid Encoder (CNN): Extracts a spatial feature volume from weighted MRI inputs.
     2. Coordinate Sampler: Interpolates features at arbitrary (x, y) continuous coordinates.
     3. Decoder MLP: Maps sampled features + coordinates to physical parameters (T1, T2, PD, B0, B1).
+    4. Bloch layer: ``forward`` renders (PD, T1, T2) at the scan's acquisition parameters, the
+       weighted image the losses grade. ``predict_parameters`` returns the maps. A magnitude
+       image carries no B0 or B1 signal here, so those two maps are untrained by an image loss.
     """
 
     kwargs_params: ClassVar[type] = closed_kwargs_params("HybridQMapKwargs", ("in_channels",))
 
-    def __init__(self, input_dim: int = 1, feature_dim: int = 64, **kwargs: Any):
+    def __init__(
+        self, input_dim: int = 1, feature_dim: int = 64, out_channels: int = 1, **kwargs: Any
+    ):
         """
         Args:
             input_dim: Number of input channels (e.g., 2 for complex or 1 for magnitude).
             feature_dim: Dimension of the latent feature grid.
+            out_channels: Must be 1, the rendered magnitude image.
             **kwargs: Absorbed for factory compatibility. Recognised aliases:
                 ``in_channels`` (canonical v6.0 name) overrides ``input_dim``.
         """
@@ -40,6 +52,11 @@ class HybridQMapGenerator(nn.Module, IGeneratorProtocol):
                 f"hybrid_qmap_generator does not run test-time optimisation, so {tto} "
                 "would be dropped; declare validation.scoring.test_time_optimization on a "
                 "bloch_parameter_bottleneck arm instead."
+            )
+        if out_channels != 1:
+            raise ValueError(
+                "hybrid_qmap_generator renders one magnitude image; "
+                f"got out_channels={out_channels}."
             )
         super().__init__()
         # Accept the canonical v6.0 `in_channels` kwarg as alias for input_dim
@@ -74,11 +91,48 @@ class HybridQMapGenerator(nn.Module, IGeneratorProtocol):
             nn.Linear(64, 5),  # Outputs: T1, T2, PD, B0, B1
         )
 
+        self.bloch = MultiPhysicsBlochLayer(learnable_flip_angle=False)
+        self.last_tissue_params: dict[str, torch.Tensor] | None = None
+        self.last_acquisition_params: dict[str, Any] | None = None
+
     def forward(
+        self,
+        images: torch.Tensor,
+        query_coords: torch.Tensor | None = None,
+        acquisition_params: dict[str, Any] | None = None,
+        contrast_idx: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """The image the predicted maps give at ``acquisition_params``.
+
+        Args:
+            images: (B, C, H, W) weighted images.
+            query_coords: As in :meth:`predict_parameters`.
+            acquisition_params: TE/TR/TI (ms) and ``contrast_type``, scalar or per sample.
+            contrast_idx: Accepted for the contrast-conditioning interface; the render reads
+                the acquisition parameters.
+
+        Returns:
+            ``(B, 1, H, W)``, or ``(B, 1, N)`` for ``N`` off-grid query points.
+        """
+        if acquisition_params is None:
+            raise ValueError(
+                "hybrid_qmap_generator renders its maps through the Bloch layer and needs "
+                "acquisition_params (TE/TR/TI/contrast_type); declare data.multi_contrast with "
+                "acquisition_params, or call predict_parameters() for the maps."
+            )
+        t1, t2, pd, _, _ = self.predict_parameters(images, query_coords)
+        params = {"rho": pd, "t1": t1, "t2": t2}
+        meta = bloch_layer_metadata(acquisition_params)
+        self.last_tissue_params, self.last_acquisition_params = params, meta
+        if t1.dim() == 4:
+            return self.bloch(tissue_params=params, metadata=meta)
+        planes = {k: v.unsqueeze(2) for k, v in params.items()}
+        return self.bloch(tissue_params=planes, metadata=meta).squeeze(2)
+
+    def predict_parameters(
         self, images: torch.Tensor, query_coords: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Forward pass for hybrid physics prediction.
+        """Predict the tissue and field maps.
 
         Args:
             images: (B, C, H, W) Input weighted MRI images.
@@ -130,8 +184,8 @@ class HybridQMapGenerator(nn.Module, IGeneratorProtocol):
         t1 = (torch.sigmoid(raw_out[..., 0]) * 3000.0 + 10.0).unsqueeze(1)
         # T2: Range [1, 501] ms
         t2 = (torch.sigmoid(raw_out[..., 1]) * 500.0 + 1.0).unsqueeze(1)
-        # PD: Strict positivity using softplus
-        pd = (F.softplus(raw_out[..., 2]) * 10.0).unsqueeze(1)
+        # PD: [0, 1], the Bloch layer's range
+        pd = torch.sigmoid(raw_out[..., 2]).unsqueeze(1)
         # B0: Range [-200, 200] Hz
         b0 = (torch.tanh(raw_out[..., 3]) * 200.0).unsqueeze(1)
         # B1: Range [0.5, 1.5]
@@ -151,9 +205,8 @@ class HybridQMapGenerator(nn.Module, IGeneratorProtocol):
     def name(self) -> str:
         return "hybrid_qmap_generator"
 
-    def generate(self, z: torch.Tensor, **kwargs: Any) -> tuple[torch.Tensor, ...]:
-        query_coords = kwargs.get("query_coords")
-        return self.forward(z, query_coords=query_coords)
+    def generate(self, z: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        return self.forward(z, **kwargs)
 
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
         return (input_shape[0], 1, input_shape[2], input_shape[3])

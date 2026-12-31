@@ -19,7 +19,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
-from spectramr.config.schemas.data.constants import is_paired_nifti_dataset_type
 from spectramr.data.index.hint_partition import hint_partition
 from spectramr.data.index.index_cache import Built, Memo, copy_into, index_key
 from spectramr.data.index.manifest_source import manifest_source
@@ -32,6 +31,7 @@ from spectramr.data.index.paired_partition import (
     is_config_owned,
     paired_population,
     partition_paired_records,
+    reads_paired_manifest,
 )
 from spectramr.data.splits.declared_subjects import naming_for, with_declared_subjects
 from spectramr.data.splits.resolve import identity_column, split_by_strategy, subject_column
@@ -128,7 +128,7 @@ class ManifestLoader:
                 source is declared.
             ValueError: the crate or the route refuses the declared split.
         """
-        paired = is_paired_nifti_dataset_type(data.dataset_type)
+        paired = reads_paired_manifest(data)
         two = not paired and bool(data.source.validation_index_path)
         derived = None if site_split is None else site_split.derived_few_shot_seed
         key = index_key(data, seed, derived, paired=paired, two=two)

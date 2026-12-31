@@ -2,11 +2,17 @@
 
 import torch
 
+from spectramr.infrastructure.distributed.running_statistics import share_running_statistics
 from spectramr.pipelines.training.validation.capture_state import escalate_capture_misses
 from spectramr.pipelines.training.validation.collectives import reduce_validation_pass
+from spectramr.pipelines.training.validation.condition_scores import (
+    begin_condition_scores,
+    publish_condition_scores,
+)
 from spectramr.pipelines.training.validation.group_worst import inject_worst_group_loss
 from spectramr.pipelines.training.validation.images import log_validation_images
 from spectramr.pipelines.training.validation.loop import run_validation_batches
+from spectramr.pipelines.training.validation.real import REAL_VAL_SPLIT, run_real_validation
 from spectramr.pipelines.training.validation.rng_fork import validation_rng_fork
 from spectramr.pipelines.training.validation.setup import prepare_validation
 from spectramr.pipelines.training.validation.step_call import make_validation_call
@@ -16,6 +22,8 @@ from spectramr.pipelines.training.validation.summary import summarise_validation
 def _run_validation(pipeline, *args, **kwargs):
     """Run one validation pass (``_run_validation_pass``) without consuming the training RNG stream."""
     with validation_rng_fork(getattr(pipeline, "device", None)):
+        # First, so the run's own pass leaves the last state in the strategy and the controller.
+        run_real_validation(_run_validation_pass, pipeline, *args, **kwargs)
         return _run_validation_pass(pipeline, *args, **kwargs)
 
 
@@ -66,6 +74,10 @@ def _run_validation_pass(
         split,
     )
     _validation_call = make_validation_call(vp, strategy)
+    begin_condition_scores(strategy)
+    share_running_statistics(
+        getattr(pipeline, "generator", None), getattr(pipeline.config, "parallel", None)
+    )
     (
         val_count,
         val_samples,
@@ -107,6 +119,9 @@ def _run_validation_pass(
     )
 
     if val_samples > 0:
+        publish_condition_scores(
+            strategy, pipeline, split, val_accum, val_finite, val_seen, val_samples
+        )
         avg_metrics = summarise_validation(
             pipeline,
             strategy,
@@ -121,6 +136,7 @@ def _run_validation_pass(
             val_count,
             val_samples,
             batch_counts,
+            label=REAL_VAL_SPLIT if split == REAL_VAL_SPLIT else "Validation",
         )
         escalate_capture_misses(strategy, logging_service, vp.capture_images, visual_samples)
         log_validation_images(

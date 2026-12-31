@@ -27,7 +27,6 @@ size :math:`n_{\rm cal}` give the per-volume certificate
 Exports:
 
 * :func:`kl_isotropic_gaussian` — :math:`\mathrm{KL}(\mathcal{N}(\mu,\sigma^2 I)\|\mathcal{N}(0,\sigma_0^2 I))`.
-* :func:`mcallester_bound` — closed-form McAllester PAC-Bayes upper bound.
 * :func:`pac_bayes_bernstein_bound` — Tolstikhin-Seldin Bernstein refinement.
 * :class:`PACBayesCertificate` — registered per-batch metric that returns
   the Bernstein bound on per-image MSE in ``[0, loss_bound]``.
@@ -44,7 +43,6 @@ from spectramr.core.metrics.registry import register_metric
 __all__ = [
     "PACBayesCertificate",
     "kl_isotropic_gaussian",
-    "mcallester_bound",
     "pac_bayes_bernstein_bound",
 ]
 
@@ -79,39 +77,6 @@ def kl_isotropic_gaussian(
     mean_term = posterior_mean.pow(2) / prior_var
     kl_per_dim = 0.5 * (var_ratio + mean_term - 1.0 - (posterior_log_var - log_prior_var))
     return kl_per_dim.sum()
-
-
-def mcallester_bound(
-    empirical_risk: float,
-    kl_divergence: float,
-    n_samples: int,
-    delta: float = 0.05,
-) -> float:
-    r"""Closed-form McAllester PAC-Bayes upper bound.
-
-    .. math::
-
-        \mathcal{R}(Q) \le \hat L(Q) + \sqrt{\frac{\mathrm{KL}+\log(2\sqrt m/\delta)}{2m}}.
-
-    Args:
-        empirical_risk: :math:`\hat L(Q)` average bounded loss
-            (e.g. clipped NMSE in :math:`[0,1]`).
-        kl_divergence: :math:`\mathrm{KL}(Q\|P)\ge 0`.
-        n_samples: Training-set size :math:`m`.
-        delta: Confidence level (default 5%).
-
-    Returns:
-        Upper bound on the expected test risk.
-    """
-    if n_samples <= 0:
-        raise ValueError("n_samples must be positive.")
-    if not 0 < delta < 1:
-        raise ValueError("delta must lie in (0, 1).")
-    if kl_divergence < 0:
-        raise ValueError("kl_divergence must be non-negative.")
-    log_term = math.log(2 * math.sqrt(n_samples) / delta)
-    slack = math.sqrt((kl_divergence + log_term) / (2 * n_samples))
-    return empirical_risk + slack
 
 
 def pac_bayes_bernstein_bound(

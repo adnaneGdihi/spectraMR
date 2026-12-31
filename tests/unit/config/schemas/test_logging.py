@@ -191,10 +191,10 @@ def test_schema_is_frozen() -> None:
         cfg.silent = True
 
 
-def test_extra_fields_silently_ignored() -> None:
-    """Unknown legacy fields don't raise (``extra='ignore'``)."""
-    cfg = LoggingConfigSchema(legacy_field="anything")
-    assert cfg.identity.experiment == "default_experiment"
+def test_an_unknown_key_is_refused_and_a_dead_one_dropped() -> None:
+    assert LoggingConfigSchema(enable_wandb=True).identity.experiment == "default_experiment"
+    with pytest.raises(ValidationError, match="no setting 'legacy_field'"):
+        LoggingConfigSchema(legacy_field="anything")
 
 
 # ---------------------------------------------------------------------------

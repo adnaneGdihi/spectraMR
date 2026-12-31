@@ -85,12 +85,6 @@ def _load_marker_basis_factors(
     return basis.to(device), gram_inv.to(device)
 
 
-def _load_marker_basis(path: str | Path, device: torch.device) -> torch.Tensor:
-    """Back-compat helper: return the basis tensor."""
-    basis, _ = _load_marker_basis_factors(path, device)
-    return basis
-
-
 def _projector_for_basis(path: str | Path, device: torch.device) -> torch.Tensor:
     r"""Materialise the dense projector :math:`P_M = M (M^H M)^{-1} M^H`.
 
@@ -161,7 +155,6 @@ def vf_residual_score(
 
 
 __all__ = [
-    "_load_marker_basis",
     "_load_marker_basis_factors",
     "_projector_for_basis",
     "marker_basis_condition_number",

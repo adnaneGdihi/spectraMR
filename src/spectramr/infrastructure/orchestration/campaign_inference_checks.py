@@ -115,6 +115,15 @@ def _override_defect(checkpoint: Path, overrides: list[str]) -> str | None:
 _NEVER_FINISHED = ("pending", "failed", "cancelled", "timeout", "conversion_pending")
 
 
+def summary_reports_finished(summary: object) -> bool:
+    """Whether a parsed ``run_summary.json`` reports success without a wall-clock yield."""
+    return (
+        isinstance(summary, dict)
+        and summary.get("success") is True
+        and not summary.get("wall_clock_yield")
+    )
+
+
 def _unfinished(status: str, run_dir: Path) -> str | None:
     """Why the arm cannot be graded yet, or ``None``.
 
@@ -132,6 +141,6 @@ def _unfinished(status: str, run_dir: Path) -> str | None:
         return (
             f"arm status is {status!r} and {run_dir.name}/run_summary.json is missing or unreadable"
         )
-    if summary.get("success") is True and not summary.get("wall_clock_yield"):
+    if summary_reports_finished(summary):
         return None
     return f"arm status is {status!r} and its run_summary.json does not report a finished run"

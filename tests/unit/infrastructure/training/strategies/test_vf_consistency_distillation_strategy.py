@@ -28,6 +28,7 @@ from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.vf_consistency_distillation_strategy import (
     VFConsistencyDistillationStrategy,
 )
+from tests.utils.weight_table_stub import declared
 
 
 class _TinyGenerator(nn.Module):
@@ -52,6 +53,7 @@ def _make_strategy(beta0: float = 0.5, im_size: tuple[int, int] = (16, 16)):
     """
     strat = object.__new__(VFConsistencyDistillationStrategy)
     strat.loop_state = LoopState()
+    strat.config = SimpleNamespace(losses=declared(consistency_matching=1.0, noise_gated_anchor_l1=1.0))
     gen = _TinyGenerator()
     strat.env = SimpleNamespace(generator=gen)
     strat.device = torch.device("cpu")
@@ -77,7 +79,7 @@ def _batch(im_size: tuple[int, int] = (16, 16)):
 def test_loss_dict_has_three_scalar_keys():
     strat, _ = _make_strategy(beta0=0.5)
     losses = strat._compute_losses_impl(target_batch=_batch()["target"])
-    for key in ("loss_total", "loss_consistency", "loss_vf_anchor"):
+    for key in ("g_total_loss", "loss_consistency", "loss_vf_anchor"):
         assert key in losses, f"missing {key}"
         t = losses[key]
         assert isinstance(t, torch.Tensor)
@@ -142,7 +144,7 @@ def test_vf_marker_follows_the_image_size():
     strat._compute_losses_impl(target_batch=_batch((16, 16))["target"])
     assert strat._vf_marker is first
     losses = strat._compute_losses_impl(target_batch=_batch((16, 24))["target"])
-    assert torch.isfinite(losses["loss_total"])
+    assert torch.isfinite(losses["g_total_loss"])
     assert strat._vf_marker.shape[-2:] == strat._vf_mask.shape[-2:] == (16, 24)
 
 
@@ -151,7 +153,7 @@ def test_beta0_zero_drops_anchor_term():
     losses = strat._compute_losses_impl(target_batch=_batch()["target"])
     assert losses["loss_vf_anchor"].item() == 0.0
     # loss_total reduces to the consistency term (plain consistency distillation).
-    assert torch.allclose(losses["loss_total"], losses["loss_consistency"])
+    assert torch.allclose(losses["g_total_loss"], losses["loss_consistency"])
 
 
 def test_sample_returns_same_shape_in_few_steps():
@@ -348,8 +350,8 @@ class TestForwardDispatchIsIntrospectedNotSwallowed:
 
         losses = strat._compute_losses_impl(target_batch=_batch()["target"])
 
-        assert torch.isfinite(losses["loss_total"])
-        assert losses["loss_total"].requires_grad
+        assert torch.isfinite(losses["g_total_loss"])
+        assert losses["g_total_loss"].requires_grad
 
     def test_sample_resolves_the_signature_once_not_once_per_refinement_step(self):
         # `_generator_accepts_time` runs `inspect.signature` and is uncached --
@@ -417,14 +419,7 @@ def test_the_ema_teacher_copies_the_inner_module_of_a_wrapper() -> None:
 
 
 def _image_cfg(weight: float) -> SimpleNamespace:
-    entry = SimpleNamespace(name="l1", weight=weight, enabled=True, role="target")
-    return SimpleNamespace(
-        losses=SimpleNamespace(
-            image_losses=[entry],
-            # past warm-up: l1 is warm-up gated by default and the fold obeys the gate
-            reconstruction=SimpleNamespace(warmup_iterations=0, warmup_losses=None),
-        )
-    )
+    return SimpleNamespace(losses=declared(l1=weight, consistency_matching=1.0, noise_gated_anchor_l1=1.0))
 
 
 class _RecordingLoss:
@@ -446,7 +441,7 @@ def test_declared_image_loss_is_folded_onto_the_student_clean_estimate():
     off, _ = _make_strategy(beta0=0.5)
     off.config = _image_cfg(weight)
     off.env.losses = {}
-    loss_off = off._compute_losses_impl(input_batch=batch, target_batch=batch["target"])["loss_total"]
+    loss_off = off._compute_losses_impl(input_batch=batch, target_batch=batch["target"])["g_total_loss"]
 
     torch.manual_seed(3)
     on, _ = _make_strategy(beta0=0.5)
@@ -458,4 +453,42 @@ def test_declared_image_loss_is_folded_onto_the_student_clean_estimate():
     assert "loss_l1" in out
     ((pred, target),) = l1.calls
     assert torch.equal(target, batch["target"]), "the clean estimate is compared with x0"
-    assert torch.allclose(out["loss_total"] - loss_off, weight * (pred - target).abs().mean())
+    assert torch.allclose(out["g_total_loss"] - loss_off, weight * (pred - target).abs().mean())
+
+
+def test_a_constant_network_does_not_satisfy_consistency():
+    """At the zero-noise knot the target is the clean sample itself, not the teacher's output."""
+    strat, gen = _make_strategy(beta0=0.0)
+    strat.num_consistency_steps = 1  # the only teacher knot is t = 0
+    for p in gen.parameters():
+        nn.init.zeros_(p)
+    x0 = _batch()["target"]
+    losses = strat._compute_losses_impl(target_batch=x0)
+    assert torch.allclose(losses["loss_consistency"], x0.square().mean())
+
+
+def test_the_marker_is_part_of_the_state_so_a_perfect_student_has_no_anchor_loss():
+    """The anchor asked for a lattice that no input carried, so it fought the reconstruction."""
+    strat, _ = _make_strategy(beta0=1.0)
+    target = torch.randn(2, 1, 16, 16)
+    marker = strat._marker(target)
+    assert marker.abs().sum() > 0
+
+    class _Perfect(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.offset = nn.Parameter(torch.zeros(()))
+
+        def forward(self, x, t=None):
+            return target + marker + self.offset
+
+    strat.env = SimpleNamespace(generator=_Perfect())
+    losses = strat._compute_losses_impl(target_batch=target)
+    assert losses["loss_vf_anchor"].item() == pytest.approx(0.0, abs=1e-6)
+
+    # An estimate without the marker is penalised, and validation returns the image alone.
+    strat.env.generator.offset.data.fill_(0.5)
+    assert strat._compute_losses_impl(target_batch=target)["loss_vf_anchor"].item() > 0.0
+    strat.env.generator.offset.data.zero_()
+    out = strat._generate_validation_prediction(target, target, None, None, {"batch_idx": 0})
+    assert torch.allclose(out, target, atol=1e-5)

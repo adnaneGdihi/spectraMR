@@ -36,10 +36,8 @@ from spectramr.infrastructure.physics.conformal_geometry import (
     enforce_beltrami_constraint,
 )
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
-from spectramr.infrastructure.training.strategies.cortical_conformal_recon_steps import (
-    cortical_conformal_losses,
-)
 from spectramr.infrastructure.training.strategies.cortical_flatten import (
     flatten_pair_to_disk,
 )
@@ -50,6 +48,19 @@ from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
 )
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
+from spectramr.models.losses.standard_losses import mean_squared_gradient
+
+from .engine import (
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
+)
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term, graded_loss
+from .fmri_surface_steps import conformal_curvature, flattened_inputs
 
 
 def _warp_with_phi(image: torch.Tensor, phi: torch.Tensor) -> torch.Tensor:
@@ -66,10 +77,11 @@ def _warp_with_phi(image: torch.Tensor, phi: torch.Tensor) -> torch.Tensor:
 
 
 
-class BeltramiMotionCorrectionStrategy(BaseTrainingStrategy):
+class BeltramiMotionCorrectionStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Motion correction with a Beltrami-parameterised displacement.
 
-    A small head predicts an unconstrained complex tensor
+    The generator reads the full-resolution moving image; a small head maps the
+    image plus the generator's feature to an unconstrained complex tensor
     :math:`\\tilde\\mu` per sample, projected to the Beltrami ball by
     :func:`enforce_beltrami_constraint`. The Linear Beltrami Solver
     recovers :math:`\\varphi(z)`, which warps the moving image to a
@@ -86,10 +98,10 @@ class BeltramiMotionCorrectionStrategy(BaseTrainingStrategy):
         "infer does not load."
     )
 
-    # Computes its own objective and reads no `losses:` block, so an empty builder stack
-    # is the design (LossBuilder.validate) and any declared image loss is a decoy.
+    # The declared image losses grade the warped image against the fixed one.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
-    folds_image_losses: ClassVar[bool | None] = False
+    folds_image_losses: ClassVar[bool | None] = True
+    folded_total_column: ClassVar[str | None] = "beltrami_motion_residual"
 
     # parallel_compat: mu_head is an owned module, DDP-wrapped and run via call_owned.
     parallel_compat = frozenset({"replicated"})
@@ -114,8 +126,8 @@ class BeltramiMotionCorrectionStrategy(BaseTrainingStrategy):
         )
         if self.device is not None:
             self.mu_head = self.mu_head.to(self.device)
-        # The mu-head is the strategy's only learnable component: register it for
-        # DDP, then put its parameters on opt_g so it actually trains.
+        # Owned by the strategy: register it for DDP, then put its parameters on opt_g
+        # so it trains with the generator.
         self.register_owned_module("mu_head", self.mu_head)
         opt = getattr(self.env, "opt_g", None)
         if opt is not None:
@@ -130,28 +142,31 @@ class BeltramiMotionCorrectionStrategy(BaseTrainingStrategy):
         gs = self.grid_size
         moving = F.interpolate(input_batch, size=(gs, gs), mode="bilinear", align_corners=False)
         fixed = F.interpolate(target_batch, size=(gs, gs), mode="bilinear", align_corners=False)
-        raw = self.call_owned("mu_head", moving)
+        feature = self.generator_model(input_batch)
+        feature = F.interpolate(feature, size=(gs, gs), mode="bilinear", align_corners=False)
+        raw = self.call_owned("mu_head", moving + feature)
         mu = enforce_beltrami_constraint(torch.complex(raw[:, 0], raw[:, 1]), k_max=self.k_max)
         phi = self.solver(mu).phi
         return _warp_with_phi(moving, phi), fixed, mu, phi
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch
-        warped, fixed, mu, _ = self._warp_to_fixed(input_batch, target_batch)
-        residual = F.l1_loss(warped, fixed)
-        smooth = (mu.diff(dim=-1).abs().pow(2).mean() + mu.diff(dim=-2).abs().pow(2).mean()) * 0.5
-        total = residual + self.lambda_smooth * smooth
-        return {
-            "g_total_loss": total,
-            "beltrami_motion_residual": residual.detach(),
-            "beltrami_smoothness": smooth.detach(),
-        }
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        warped, fixed, mu, _ = self._warp_to_fixed(
+            prepared.model_input, prepared.batch_context["target"]
+        )
+        return Prediction(warped, intermediates=[fixed, mu])
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        return LossInputs(pred=prediction.output, target=prediction.intermediates[0])
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            Term("beltrami_smoothness", self._smoothness, self.lambda_smooth),
+        )
+
+    def _smoothness(self, ctx: StepContext) -> torch.Tensor:
+        return 0.5 * mean_squared_gradient(ctx.prediction.intermediates[1])
 
     @torch.no_grad()
     def validation_step(
@@ -172,11 +187,11 @@ class BeltramiMotionCorrectionStrategy(BaseTrainingStrategy):
         warped_full = _warp_with_phi(input_batch, torch.complex(field[:, 0], field[:, 1]))
         computer = self._get_validation_metrics_computer(self.config)
         metrics = {f"val_{name}": value for name, value in computer.compute(warped_full, target_batch).items()}
-        metrics["val_beltrami_motion_residual"] = F.l1_loss(warped, fixed)
+        metrics["val_beltrami_motion_residual"] = shared_loss("l1")(warped, fixed)
         return metrics
 
 
-class CorticalConformalReconStrategy(BaseTrainingStrategy):
+class CorticalConformalReconStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Reconstruction in conformally-flattened cortical coordinates.
 
     The conformal flattening operator :math:`\\Phi_{\\text{cort}}`
@@ -234,14 +249,14 @@ class CorticalConformalReconStrategy(BaseTrainingStrategy):
         )
         return super().validation_step(x_disk, y_disk, **kwargs)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        return cortical_conformal_losses(self, input_batch, target_batch, epoch, **kwargs)
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        return flattened_inputs(step, type(self).__name__)
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            Term("cortical_recon", graded_loss("l1"), "l1"),
+            Term("cortical_conformal_curvature", conformal_curvature, self.lambda_curv),
+        )
 
 
 __all__ = [

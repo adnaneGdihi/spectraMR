@@ -11,7 +11,11 @@ from __future__ import annotations
 import pytest
 from bend_toolchain import BEND_ROOT, assert_agrees, assert_covers, bend_bool
 
-from spectramr.infrastructure.physics.sampling import MaskType, create_kspace_accelerator
+from spectramr.infrastructure.physics.sampling import (
+    MaskType,
+    create_kspace_accelerator,
+    family_required_kwargs,
+)
 from spectramr.infrastructure.physics.sampling_registry import SamplingPatternRegistry as S
 from spectramr.infrastructure.training.utils import kspace_masks
 from spectramr.infrastructure.training.utils.kspace_masks import KSpaceMaskGenerator
@@ -29,8 +33,14 @@ NAME_ID = {n: i for i, n in enumerate(NAMES)}
 TWO_FAMILIES = {"gaussian": "variable_density"}
 
 
+#: What a family refuses to be built without (a mask file, read only at the draw): the subject
+#: here is the name, so both sides declare it.
+NEEDS = {n: dict.fromkeys(family_required_kwargs(n), "mask.npy") for n in S.list_canonical()}
+
+
 def _cls(name: str) -> str:
-    return type(create_kspace_accelerator(name, num_timesteps=T).accelerator).__qualname__
+    built = create_kspace_accelerator(name, num_timesteps=T, **NEEDS[name])
+    return type(built.accelerator).__qualname__
 
 
 CLASSES = sorted({_cls(c) for c in S.list_canonical()})
@@ -40,7 +50,7 @@ CLASS_ID = {c: i for i, c in enumerate(CLASSES)}
 def _accel(name: str) -> str | None:
     """The class the accelerator path builds for ``name``, or None when it refuses."""
     try:
-        acc = KSpaceMaskGenerator(num_timesteps=T)._get_accelerator(name)
+        acc = KSpaceMaskGenerator(num_timesteps=T, pattern_overrides=NEEDS)._get_accelerator(name)
     except (ValueError, KeyError):
         return None
     return type(acc.accelerator).__qualname__

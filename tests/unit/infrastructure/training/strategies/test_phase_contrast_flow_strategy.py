@@ -9,6 +9,7 @@ the objective, not a smoke check.
 from __future__ import annotations
 
 import types
+from typing import Any
 
 import pytest
 import torch
@@ -19,6 +20,7 @@ from spectramr.infrastructure.training.strategies.phase_contrast_flow_strategy i
     decode_velocity_four_point,
     encode_velocity_four_point,
 )
+from tests.utils.weight_table_stub import weight_table
 
 _VENC = 1.0
 
@@ -67,12 +69,12 @@ def _strategy(**overrides: object) -> PhaseContrastFlowStrategy:
         "through_plane_flux_conservation": "_lambda_flux",
         "velocity_unwrap_consistency": "_lambda_unwrap",
     }
-    strat._live_loss_weight = lambda name: weights[names[name]]
     for key, value in overrides.items():
         if key in weights:
             weights[key] = value
         else:
             setattr(strat, key, value)
+    strat._loss_weight_table = weight_table({n: weights[k] for n, k in names.items()})
     return strat
 
 
@@ -226,6 +228,7 @@ def test_builder_image_losses_folded_via_seam() -> None:
         kspace_losses=[],
         complex_losses=[],
     )
+    strat._loss_weight_table = weight_table({"phase_contrast_velocity": 1.0, "through_plane_flux_conservation": 0.0, "velocity_unwrap_consistency": 0.0, "l1": 1.0, "hfen": 0.2})
 
     out = strat._compute_losses_impl(input_batch=_batch())
     assert "loss_builder_aux" in out and "loss_hfen" in out
@@ -498,3 +501,25 @@ def test_velocity_entry_cannot_override_venc_and_unknown_kwarg_raises() -> None:
         _flow_for(venc=2.0)
     with pytest.raises(Exception, match="bogus"):
         _flow_for(bogus=1)
+
+
+def test_a_condition_probe_sees_velocities_and_not_coils() -> None:
+    velocity, seen = _velocity(), {}
+    phases = encode_velocity_four_point(velocity, _VENC)
+    strategy: Any = _strategy()
+    strategy._observe_condition(velocity, phases, velocity, {}, 0)  # nothing attached
+    strategy._condition_probe = types.SimpleNamespace(observe=lambda **row: seen.update(row))
+    strategy._observe_condition(velocity, phases, velocity, {}, 0)
+    assert seen["maps"] == {} and seen["batch_index"] == 0  # compared as they are
+    torch.testing.assert_close(seen["input_batch"], velocity)
+
+
+def test_a_scheme_without_three_components_is_refused() -> None:
+    pc = types.SimpleNamespace(
+        enabled=True, venc=1.0, voxel_area=1.0, through_plane_axis="z",
+        flux_conservation=False, encoding_scheme="two_point",
+    )  # fmt: skip
+    config = types.SimpleNamespace(data=types.SimpleNamespace(phase_contrast=pc))
+    strategy = _strategy(_verify_strategy_config=lambda: None, config=config)
+    with pytest.raises(ValueError, match="phase_contrast_recon"):
+        strategy._setup_strategy_specific_components()

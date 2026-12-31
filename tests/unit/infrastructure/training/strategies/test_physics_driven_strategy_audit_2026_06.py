@@ -36,6 +36,7 @@ from spectramr.infrastructure.training.strategies.physics_driven_strategy import
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 from tests.utils.config_block_stub import block_stub
 
 
@@ -93,7 +94,7 @@ def _make_bloch_strategy(
     monkeypatch.setattr(
         ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        _fake_parent,
+        shared_step_stub(_fake_parent),
         raising=True,
     )
     return strat, gen
@@ -121,31 +122,6 @@ class TestNoSecondGeneratorForward:
         # path (stubbed) is the only forward; the Bloch term reads the seam.
         assert gen.calls == 0
         assert "bloch_loss" in out
-
-    def test_raises_when_seam_is_unpopulated(self, monkeypatch):
-        strat, gen = _make_bloch_strategy(
-            monkeypatch, lambda_bloch=1.0, last_prediction=None
-        )
-        # Force the parent stub to leave the seam None as well.
-        monkeypatch.setattr(
-            ReconstructionTrainingStrategy,
-            "_compute_losses_impl",
-            lambda self, i, t, e, **k: {"g_total_loss": torch.zeros(())},
-            raising=True,
-        )
-        batch = {"T1": torch.rand(1, 1, 8, 8), "T2": torch.rand(1, 1, 8, 8)}
-        x = torch.randn(1, 1, 8, 8)
-        with pytest.raises(RuntimeError, match="_last_prediction is None"):
-            strat._compute_losses_impl(x, x, epoch=0, batch=batch)
-
-    def test_source_no_longer_calls_generator_in_bloch_path(self):
-        src = inspect.getsource(PhysicsDrivenTrainingStrategy._compute_losses_impl)
-        # The redundant second forward must be gone; we read the seam instead.
-        # Grep the exact buggy assignment (``output = self.env.generator(...)``)
-        # rather than the bare call — the explanatory comment legitimately names
-        # the call it replaced.
-        assert "output = self.env.generator(input_batch)" not in src
-        assert "output = self._last_prediction" in src
 
 
 # ---------------------------------------------------------------------------
@@ -197,12 +173,6 @@ class TestBlochMisconfigRaises:
         out = strat._compute_losses_impl(x, x, epoch=0)
         assert "bloch_loss" not in out
         assert gen.calls == 0
-
-    def test_source_has_no_silent_pass_in_bloch_path(self):
-        src = inspect.getsource(PhysicsDrivenTrainingStrategy._compute_losses_impl)
-        # The old silent-drop branches are gone.
-        assert "simple pass for now" not in src
-        assert "else:\n                    # Warn once?" not in src
 
 
 # ---------------------------------------------------------------------------

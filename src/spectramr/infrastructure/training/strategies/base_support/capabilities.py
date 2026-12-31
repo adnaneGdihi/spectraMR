@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from spectramr.config.schemas.enums import HeldOutLevelKind
+from spectramr.infrastructure.solver_seats.build import declares_seats
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
 
 
@@ -101,9 +102,10 @@ def builds_own_model_input_for(cls, config: Any) -> bool:
 
     A classmethod so the audit reads the answer the train step acts on without
     building the strategy; a strategy whose answer depends on its configuration
-    overrides this.
+    overrides this. Solvers around the network (``physics.solvers``) build its input from
+    the batch's k-space, whatever the strategy.
     """
-    return cls.synthesises_model_input
+    return cls.synthesises_model_input or declares_seats(config)
 
 
 def reaches_base_width_guard(cls) -> bool:
@@ -152,8 +154,14 @@ def standalone_infer_blocker(cls, config: object) -> str | None:
 
     A strategy that builds the network input in its own step (``A^H y`` from a
     mask, a measurement and coil maps) names it here; ``infer`` has no such
-    builder and would feed the raw file to the model.
+    builder and would feed the raw file to the model. Neither has it what the solvers of
+    ``physics.solvers`` read.
     """
+    if declares_seats(config):
+        return (
+            "the solvers of physics.solvers read the batch's mask, coil maps or arrays, and infer "
+            "hands the model the file alone; score the arm with train --validate-only"
+        )
     return None
 
 

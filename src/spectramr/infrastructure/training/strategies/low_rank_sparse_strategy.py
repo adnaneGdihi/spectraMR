@@ -25,14 +25,18 @@ Loss = parent recon fidelity
 
 from __future__ import annotations
 
+import functools
 from typing import Any, ClassVar
 
 import torch
 
 from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
-from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 
+from .engine import LossTerm
+from .engine.terms import PredictionTerm
 from .reconstruction import ReconstructionTrainingStrategy
 
 
@@ -105,13 +109,9 @@ class LowRankSparseStrategy(ReconstructionTrainingStrategy):
 
     def _svt(self, X: torch.Tensor, tau: float) -> tuple[torch.Tensor, torch.Tensor]:
         """Singular-value soft-threshold.  Returns (L, sum_svs_thresholded)."""
-        try:
-            U, S, Vh = torch.linalg.svd(X, full_matrices=False)
-        except RuntimeError:
-            return X, X.new_tensor(0.0)
-        S_thresh = torch.relu(S - tau)
-        L = U @ torch.diag_embed(S_thresh) @ Vh
-        return L, S_thresh.sum()
+        u, s, vh = torch.linalg.svd(X, full_matrices=False)
+        s_thresh = torch.relu(s - tau)
+        return u @ torch.diag_embed(s_thresh) @ vh, s_thresh.sum()
 
     @staticmethod
     def _soft_threshold(x: torch.Tensor, tau: float) -> torch.Tensor:
@@ -133,71 +133,40 @@ class LowRankSparseStrategy(ReconstructionTrainingStrategy):
         L, sv_sum = self._svt(X, self.tau_low_rank)
         residual = X - L
         S = self._soft_threshold(residual, self.tau_sparse)
-        consistency = (X - L - S).pow(2).mean()
+        gap = X - L - S
+        consistency = shared_loss("l2")(gap, gap.new_zeros(()).expand_as(gap))
         return {
             "L": L.view_as(frames),
             "S": S.view_as(frames),
-            "nuclear": sv_sum / (B * T),
-            "sparse": S.abs().mean(),
+            "nuclear": shared_loss("mean_nuclear_norm")(sv_sum, n_frames=B * T),
+            "sparse": shared_loss("l1")(S, S.new_zeros(()).expand_as(S)),
             "consistency": consistency,
         }
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
-        # See TODO/audit/smoke_audit_20260516.md §F6.
-        base = super()._compute_losses_impl(
-            input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """The three weighted RPCA penalties of the step's graded prediction."""
+        penalties = functools.cache(self._penalties)  # one SVD per step
+        step, terms = super()._plan_step(step)
+        return step, (
+            *terms,
+            PredictionTerm("loss_nuclear", lambda x: penalties(x)[0], self.lambda_nuclear),
+            PredictionTerm("loss_sparse", lambda x: penalties(x)[1], self.lambda_sparse),
+            PredictionTerm(
+                "loss_ls_consistency", lambda x: penalties(x)[2], self.lambda_consistency
+            ),
         )
 
-        # RPCA decomposition runs on the *generator output* — the temporal
-        # stack X in X = L + S. The previous implementation keyed off
-        # ``batch.get("prediction")``, a key the parent never writes, so the
-        # decomposition (the entire point of this paradigm) silently never
-        # ran. Re-run the generator on the resolved input to obtain X.
-        gen = getattr(self.env, "generator", None)
-        if gen is None:
-            # The L+S split is the paradigm contract; a missing generator is a
-            # misconfiguration, not an optional knob — fail loudly (no silent
-            # no-op, pitfall #9).
-            raise RuntimeError(
-                "LowRankSparseStrategy requires a generator (self.env.generator) "
-                "to produce the prediction stack for RPCA decomposition; none found."
+    def _penalties(
+        self, pred: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # X in X = L + S is the stack the reconstruction loss just graded: a second forward
+        # would skip the mask and measurement the step hands the generator.
+        if pred.dim() < 4 or pred.shape[1] < 2:
+            raise ValueError(
+                "low_rank_sparse decomposes a [B, T, H, W] prediction stack with T >= 2; got "
+                f"{tuple(pred.shape)}."
             )
-
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        # The prepared input_batch is what the model sees; the raw batch is the legacy fallback.
-        if isinstance(input_batch, torch.Tensor):
-            gen_input = input_batch
-        elif batch is None or isinstance(batch, torch.Tensor):
-            gen_input = batch
-        else:
-            gen_input = read_batch_field(batch, "input")
-        if gen_input is None:
-            raise ValueError("low_rank_sparse needs the batch 'input' to decompose the prediction.")
-
-        pred = gen(gen_input)
-        if isinstance(pred, tuple):
-            pred = pred[0]
-        if pred is None or pred.dim() < 4:
-            return base
-
         comps = self._decompose(pred)
-        nuclear_l = self.lambda_nuclear * comps["nuclear"]
-        sparse_l = self.lambda_sparse * comps["sparse"]
-        consist_l = self.lambda_consistency * comps["consistency"]
-
-        base["loss_nuclear"] = nuclear_l
-        base["loss_sparse"] = sparse_l
-        base["loss_ls_consistency"] = consist_l
-
-        for total_key in ("loss_total", "g_total_loss"):
-            if total_key in base:
-                base[total_key] = base[total_key] + nuclear_l + sparse_l + consist_l
-                break
-        return base
+        return comps["nuclear"], comps["sparse"], comps["consistency"]

@@ -29,19 +29,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.models.blocks.double_conv import gn_double_conv
 from spectramr.models.registry import register_model
-
-
-def _conv_block(cin: int, cout: int) -> nn.Sequential:
-    g = min(8, cout)
-    return nn.Sequential(
-        nn.Conv2d(cin, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-        nn.Conv2d(cout, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-    )
 
 
 @register_model(name="monotone_field_ordered_generator", training_mode="monotone_field")
@@ -76,7 +65,7 @@ class MonotoneFieldOrderedGenerator(nn.Module):
             )
         self.n_bases = int(num_bases)
         self.enforce_monotone = bool(enforce_monotone)
-        self.encoder = _conv_block(in_channels, width)
+        self.encoder = gn_double_conv(in_channels, width)
         self.base_head = nn.Conv2d(width, out_channels, 1)
         self.coef_head = nn.Conv2d(width, self.n_bases, 1)
         anchors = torch.linspace(tau_min, tau_max, self.n_bases)

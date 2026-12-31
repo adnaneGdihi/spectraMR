@@ -17,6 +17,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from spectramr.core.metrics.registry import shared_metric  # noqa: E402
+from spectramr.infrastructure.physics.fft_ops import ifft2c  # noqa: E402
+from spectramr.infrastructure.training.loop_state import LoopState  # noqa: E402
 from spectramr.infrastructure.training.strategies.tto_strategy import (  # noqa: E402
     ConcreteTTOStrategy,
 )
@@ -142,6 +145,7 @@ def _make_tto_strategy(img_size: tuple[int, int] = (16, 16)) -> ConcreteTTOStrat
     strat._tto_lr, strat._tto_steps = 1e-2, 3
     strat._max_translation, strat._max_rotation = 5.0, 0.05
     strat._scan_key_now = None
+    strat.loop_state = LoopState()
     return strat
 
 
@@ -235,6 +239,25 @@ def test_validation_step_still_reports_motion_diagnostics() -> None:
     )
 
 
+def test_val_psnr_is_scored_in_image_space(monkeypatch) -> None:
+    """Per-sample image PSNR at the measured peak; the k-space score of the same pair differs."""
+    strat = _make_tto_strategy()
+    torch.manual_seed(3)
+    measured = torch.randn(1, 1, 16, 16, dtype=torch.complex64) * 40.0
+    predicted = measured + 5.0 * torch.randn(1, 1, 16, 16, dtype=torch.complex64)
+    monkeypatch.setattr(strat, "_fit_scan_trajectory", lambda x: None)
+    monkeypatch.setattr(strat, "_forward_kspace", lambda x: (x, predicted, measured))
+
+    value = strat.validation_step(_make_kspace_input(), _make_kspace_input())["val_psnr"]
+
+    image, reference = ifft2c(predicted).abs(), ifft2c(measured).abs()
+    mse = (image - reference).pow(2).mean()
+    expected = 10.0 * torch.log10(reference.max() ** 2 / mse)
+    k_space = shared_metric("psnr", "cpu")(predicted, measured, domain="kspace")
+    assert value == pytest.approx(float(expected), abs=1e-4)
+    assert abs(value - float(k_space)) > 0.5
+
+
 def test_trajectory_resets_when_the_scan_changes_and_survives_within_a_scan() -> None:
     strat = _make_tto_strategy()
     inp = _make_kspace_input()
@@ -311,3 +334,21 @@ def test_dc_loss_vanishes_for_the_true_image_and_the_true_motion(
     with torch.no_grad():
         strat.motion_traj.theta.zero_()
     assert float(strat._tto_losses(torch.cat([y.real, y.imag], dim=1))["loss_dc"]) > 0.5
+
+
+def test_the_frozen_prior_reads_the_corrupted_image_not_its_kspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from spectramr.infrastructure.physics.fft_ops import fft2c
+
+    strat, seen = _make_tto_strategy(), []
+
+    def record(x, corrupted_fiducial):
+        seen.append(x)
+        return x
+
+    monkeypatch.setattr(strat.env, "generator", record)
+    image = torch.randn(1, 1, 16, 16, dtype=torch.complex64)
+    y = fft2c(image)
+    strat._tto_losses(torch.cat([y.real, y.imag], dim=1))
+    assert torch.allclose(seen[0], torch.cat([image.real, image.imag], dim=1), atol=1e-5)

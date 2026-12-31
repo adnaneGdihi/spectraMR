@@ -26,6 +26,7 @@ from spectramr.config.schemas.enums import TwinDomain
 from spectramr.config.schemas.enums import TwinSeverityAxis as Axis
 from spectramr.config.schemas.held_out import NOMINAL_TWIN_LEVEL
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.distributed.pass_gather import gather_over_data_ranks
 from spectramr.infrastructure.physics.digital_twin.provider import TwinProvider, in_plane_size
 from spectramr.infrastructure.physics.digital_twin.simulator import DigitalTwinSimulator
 from spectramr.infrastructure.physics.measurement_corruption import (
@@ -250,18 +251,11 @@ def agree_across_ranks(error: BaseException | None, adapter: Any) -> None:
     Each rank peeks its own validation shard, so a refusal or an input layout can differ by
     rank; deciding collectively keeps every rank on the same side of the next collective.
     """
-    import torch.distributed as dist
-
     local = (
         None if error is None else f"{type(error).__name__}: {error}",
         None if adapter is None else adapter.layout,
     )
-    verdicts: list[Any] = [local]
-    if dist.is_available() and dist.is_initialized():
-        from spectramr.core.parallel_groups import dp_group, dp_world_size
-
-        verdicts = [None] * dp_world_size()
-        dist.all_gather_object(verdicts, local, group=dp_group())
+    verdicts = gather_over_data_ranks(local)
     refused = [f"rank {r}: {why}" for r, (why, _mode) in enumerate(verdicts) if why]
     if refused:
         raise ConfigurationError(

@@ -239,32 +239,8 @@ class QFNO(nn.Module):
         return total_params / (1024 * 1024)
 
 
-def create_q_fno(
-    hidden_channels: int = 32,
-    num_layers: int = 4,
-    modes: int = 12,
-) -> QFNO:
-    """Factory function for Q-FNO.
-
-    Args:
-        hidden_channels: Feature channels
-        num_layers: Number of FNO layers
-        modes: Fourier modes
-
-    Returns:
-        Configured Q-FNO model
-    """
-    return QFNO(
-        in_channels=2,
-        hidden_channels=hidden_channels,
-        num_layers=num_layers,
-        modes=modes,
-    )
-
-
 __all__ = [
     "QFNO",
     "FourierLayer",
     "QuantizedLinear",
-    "create_q_fno",
 ]

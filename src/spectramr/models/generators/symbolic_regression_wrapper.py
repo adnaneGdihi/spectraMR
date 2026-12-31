@@ -8,7 +8,7 @@ import torch.nn as nn
 
 from spectramr.config.schemas.child_node import ChildNode
 from spectramr.models.child_slots import ChildSlot
-from spectramr.models.factories.child_builder import build_child
+from spectramr.models.construction.child_builder import build_child
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 

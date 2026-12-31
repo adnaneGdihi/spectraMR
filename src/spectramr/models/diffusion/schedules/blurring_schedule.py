@@ -145,3 +145,21 @@ class BlurringSchedule(nn.Module):
         alpha_t = self.alpha(t)  # [B, 1, H, W]
         alpha_noise = idct2_neumann(alpha_t * dct2_neumann(noise))
         return alpha_noise - self.sigma_t(t) * x0
+
+    def denoise_step(
+        self, x_t: torch.Tensor, v: torch.Tensor, t: torch.Tensor, t_prev: torch.Tensor | None
+    ) -> torch.Tensor:
+        r"""Deterministic step from ``t`` to ``t_prev`` (the clean estimate when ``None``).
+
+        The v-prediction inverts per frequency:
+        :math:`\hat{x}_0 = (\alpha_t x_t - \sigma_t v) / (\alpha_t^2 + \sigma_t^2)` and
+        :math:`\hat{\epsilon} = (\alpha_t v + \sigma_t x_t) / (\alpha_t^2 + \sigma_t^2)`.
+        """
+        alpha, sigma = self.alpha(t), self.sigma_t(t)
+        xk, vk = dct2_neumann(x_t), dct2_neumann(v)
+        power = alpha**2 + sigma**2
+        x0 = (alpha * xk - sigma * vk) / power
+        if t_prev is None:
+            return idct2_neumann(x0)
+        noise = (alpha * vk + sigma * xk) / power
+        return idct2_neumann(self.alpha(t_prev) * x0 + self.sigma_t(t_prev) * noise)

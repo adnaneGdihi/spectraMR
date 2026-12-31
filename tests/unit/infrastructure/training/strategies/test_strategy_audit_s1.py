@@ -13,7 +13,6 @@ from spectramr.infrastructure.training.strategies import (
     field_fno_strategy,
     motion_meta_strategy,
     pinn_strategy,
-    vf_admm_strategy,
     virtual_fiducial_strategy,
 )
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
@@ -23,6 +22,7 @@ from spectramr.infrastructure.training.strategies.concomitant_aware_recon_strate
 from spectramr.infrastructure.training.strategies.operator_id_bch_strategy import (
     OperatorIdBCHTrainingStrategy,
 )
+from spectramr.infrastructure.training.strategies.vf_admm_steps import block_to_complex
 
 
 def test_bald_never_acquires_past_the_declared_budget():
@@ -38,7 +38,7 @@ def test_bald_never_acquires_past_the_declared_budget():
 
 def test_vf_admm_decodes_the_block_layout():
     pred = torch.cat([torch.ones(1, 2, 3, 3), 2 * torch.ones(1, 2, 3, 3)], dim=1)
-    out = vf_admm_strategy._block_complex(pred)
+    out = block_to_complex(pred)
     assert out.shape == (1, 2, 3, 3) and torch.all(out.imag == 2) and torch.all(out.real == 1)
 
 

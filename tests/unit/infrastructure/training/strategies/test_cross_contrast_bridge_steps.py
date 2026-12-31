@@ -14,8 +14,8 @@ P = "spectramr.infrastructure.training.strategies."
         (
             "cross_contrast_kspace_diffusion_strategy",
             "CrossContrastKspaceDiffusionStrategy",
-            "_bridge_losses",
-            "bridge_losses",
+            "_step_inputs",
+            "bridge_inputs",
         )
     ],
 )

@@ -16,14 +16,6 @@ class FallbackCode(Enum):
     MODEL_VALIDATION_FAILED = "model_validation_failed"
 
 
-class FactoryWarningCode(Enum):
-    """Warning codes for model factory operations."""
-
-    FALLBACK_USED = "fallback_used"
-    PARAMETER_OVERRIDE = "parameter_override"
-    MODEL_TYPE_DEPRECATED = "model_type_deprecated"
-
-
 class ModelCreationError(Exception):
     """Exception raised when model creation fails."""
 
@@ -36,11 +28,3 @@ class ModelCreationError(Exception):
         if self.code:
             return f"{self.code.value}: {self.message}"
         return self.message
-
-
-class ModelValidationError(ValueError):
-    """Exception raised when model validation fails."""
-
-
-class ParameterMappingError(ValueError):
-    """Exception raised when parameter mapping fails."""

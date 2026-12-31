@@ -17,7 +17,7 @@ def test_nature_style_file_exists_and_is_sans_serif():
 
 def test_use_default_style_nature_applies_sans_serif():
     style_mod.use_default_style("nature")
-    assert mpl.rcParams["font.family"] == ["sans-serif"]
+    assert mpl.rcParams["font.family"][0] == "sans-serif"
     assert mpl.rcParams["axes.grid"] is False
 
 

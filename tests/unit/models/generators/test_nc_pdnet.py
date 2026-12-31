@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from spectramr.infrastructure.physics.nufft_ops import NUFFTForwardModel
-from spectramr.infrastructure.physics.trajectory_dispatch import get_trajectory
+from spectramr_io.masks import trajectory
 from spectramr.models.generators.nc_pdnet import NCPDNet
 from spectramr.models.init_registry import populate_model_registry
 from spectramr.models.registry import MODEL_REGISTRY
@@ -23,7 +23,7 @@ CHANNELS = 2 * COILS
 
 @pytest.fixture(scope="module")
 def acquisition():
-    traj, dcf = get_trajectory("spiral", im_size=(IM, IM))
+    traj, dcf = trajectory("spiral", (IM, IM))
     op = NUFFTForwardModel(im_size=(IM, IM))
     torch.manual_seed(0)
     truth = torch.randn(2, COILS, IM, IM, dtype=torch.complex64)
@@ -163,7 +163,7 @@ def _fsdp_worker(rank: int, store: str) -> None:
         "gloo", init_method=f"file://{store}", rank=rank, world_size=FSDP_WORLD
     )
     try:
-        traj, dcf = get_trajectory("spiral", im_size=(FSDP_IM, FSDP_IM))
+        traj, dcf = trajectory("spiral", (FSDP_IM, FSDP_IM))
         torch.manual_seed(0)
         x0 = torch.randn(1, 4, FSDP_IM, FSDP_IM)
         samples = torch.randn(1, 2, traj.shape[-1], dtype=torch.complex64)

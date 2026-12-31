@@ -54,7 +54,7 @@ INDIRECTLY_CONSUMED = {
     "wavelet_type",  # WavKAN — passed via model_kwargs
     "wav_version",  # WavKAN version — passed via model_kwargs
     "input_type",  # passed via model_kwargs
-    "output_activation",  # ActivationManager applies post-construction
+    "output_activation",  # forwarded to the constructors that take it
     "target_domain",  # used by some strategies for kspace routing
     "output_type",  # forwarded via model_kwargs (model_factory) — like input_type
     "model_domain",  # strategy kspace routing (mixins/kspace, context_resolver)
@@ -94,6 +94,7 @@ CONSUMED_ACCELERATION_FIELDS = {
     "nested_tolerance",  # KSpaceAccelerator: share of the raw draw nesting may delete
     "train_identity_rung",  # opens the fully-sampled t=0 rung for training draws
     "allow_non_acquirable_mask",  # config_health_checker: waives the line-axis acquirability check
+    "certification",  # schedule_allocation_checks: per-level estimates judged by the audit
 }
 
 # Legacy/deprecated that exist purely for YAML backwards-compat (no real consumer)

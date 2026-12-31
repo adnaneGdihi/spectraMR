@@ -368,6 +368,8 @@ class ParadigmSpecificEvaluator:
                 canonical_name = metric_name.lower()
                 if canonical_name in existing_keys or canonical_name in _ALREADY_HANDLED:
                     continue
+                if MetricsRegistry.is_strategy_only(canonical_name):
+                    continue
 
                 # INPUT_SIGNATURE gate — only image-pair metrics participate
                 # in the (pred, target)-image dynamic loop.

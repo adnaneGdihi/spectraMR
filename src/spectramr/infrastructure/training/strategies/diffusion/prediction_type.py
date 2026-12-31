@@ -4,9 +4,15 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+from pydantic import BaseModel
 
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.training.schedulers.pixel_reverse_chain import sample_pixel_chain
+from spectramr.infrastructure.training.strategies.diffusion.input_guidance import (
+    chain_start,
+    forward_noise_law,
+    guidance_weight,
+)
 from spectramr.models.diffusion.reverse_path import takes_coil_maps
 
 
@@ -29,6 +35,11 @@ def declared_prediction_type(diffusion: Any) -> str | None:
     return str(getattr(declared, "value", declared)).lower()
 
 
+def samples_through_pixel_chain(generator: Any) -> bool:
+    """Whether ``generator`` (instance or class) has no ``generate`` that inverts x0 training."""
+    return bool(getattr(generator, "needs_pixel_chain", False))
+
+
 def _declared_prediction_type(self) -> str | None:
     """:func:`declared_prediction_type` of this run's ``training.diffusion``."""
     return declared_prediction_type(self.config.training.diffusion)
@@ -44,6 +55,25 @@ def _validate_prediction_type(self) -> None:
     """
     declared = self._declared_prediction_type()
     self._pixel_epsilon = False
+    reads = getattr(self, "reads_parameterization", False)
+    diffusion = self.config.training.diffusion
+    extra = (diffusion.model_extra or {}) if isinstance(diffusion, BaseModel) else {}
+    if "parameterization" in extra and not reads:
+        raise ConfigurationError(
+            f"training.diffusion.parameterization={extra['parameterization']!r} is not read by "
+            f"{type(self).__name__}; the objective is training.diffusion.prediction_type "
+            "('epsilon' or 'sample')."
+        )
+    step = getattr(diffusion, "denoise_from_timestep", None)
+    if isinstance(step, int) and (
+        self._is_latent_diffusion()
+        or self._is_cold_diffusion()
+        or not (declared == "epsilon" or samples_through_pixel_chain(self.generator_model))
+    ):
+        raise ConfigurationError(
+            f"training.diffusion.denoise_from_timestep={step} is read by the pixel reverse chain "
+            f"only, and model_type={self.config.model.model_type!r} does not validate through it."
+        )
     if declared == "v_prediction":
         raise ConfigurationError(
             "training.diffusion.prediction_type='v_prediction' is not implemented on "
@@ -97,15 +127,24 @@ def _sample_pixel_epsilon(
     training uses. ``project(x, t_prev)``, when given, runs after every step
     (``t_prev = -1`` after the last), e.g. data consistency. Returns the sample at t = 0.
     """
-    def predict(x: torch.Tensor, t_vec: torch.Tensor) -> Any:
+    weight = guidance_weight(self.config.training.diffusion)
+
+    def forward(x: torch.Tensor, t_vec: torch.Tensor, condition: torch.Tensor) -> Any:
         x_in = self._maybe_condition_on_input(
             x,
-            input_batch=cond_input,
+            input_batch=condition,
             noisy_images=x,
             is_cold_diffusion=False,
             is_latent_diffusion=False,
         )
         return forward_chunked(x_in, t_vec, False, gen_kwargs)
+
+    def predict(x: torch.Tensor, t_vec: torch.Tensor) -> Any:
+        conditional = forward(x, t_vec, cond_input)
+        if weight == 1.0:
+            return conditional
+        free = forward(x, t_vec, torch.zeros_like(cond_input))
+        return free + weight * (conditional - free)
 
     return sample_pixel_chain(
         self.scheduler,
@@ -115,6 +154,8 @@ def _sample_pixel_epsilon(
         predict=predict,
         x0_prediction=x0_prediction,
         project=project,
+        start=chain_start(self, cond_input),
+        noise_law=forward_noise_law(self.generator_model),
     )
 
 

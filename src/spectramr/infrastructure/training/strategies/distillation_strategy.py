@@ -21,7 +21,6 @@ import logging
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import HeldOutLevelKind, LifecycleStage
 from spectramr.core.module_utils import unwrap_model
@@ -30,17 +29,25 @@ from spectramr.infrastructure.checkpointing.restore import weights
 from spectramr.infrastructure.distributed.owned_modules import sync_frozen_module
 from spectramr.infrastructure.physics.fft_ops import _to_complex
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.column_report import ColumnsReport
+from spectramr.infrastructure.training.strategies.engine import (
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
+    StepReporter,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.infrastructure.training.strategies.listed_loss_build import (
     build_listed_losses,
+    composite_recon_terms,
 )
-from spectramr.infrastructure.training.strategies.loss_folding import (
-    declared_loss_weights,
-    scheduled_overrides,
-)
-from spectramr.infrastructure.training.strategies.loss_folding_apply import (
-    fold_builder_image_losses,
-)
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.mixins.twin_held_out import TwinSeverityLevels
 from spectramr.infrastructure.training.strategies.simulator_builder import (
     acquired_kwargs,
@@ -51,6 +58,7 @@ from spectramr.infrastructure.training.strategies.simulator_builder import (
 from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
 from spectramr.infrastructure.training.utils.metric_views import MetricViews
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +82,9 @@ def _build_teacher(config: Any) -> torch.nn.Module:
     )
 
 
-class ConcreteDistillationStrategy(TwinSeverityLevels, BaseTrainingStrategy):
+class ConcreteDistillationStrategy(
+    InlineObjectiveMixin, TwinSeverityLevels, BaseTrainingStrategy
+):
     """Teacher-Student distillation for marker-free inference.
 
     Phase 1 in init: loads the frozen Teacher (Method A) from checkpoint.
@@ -246,25 +256,9 @@ class ConcreteDistillationStrategy(TwinSeverityLevels, BaseTrainingStrategy):
                 "Fix the path, or unset it to run without distillation."
             ) from e
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute distillation + reconstruction + marker losses.
-
-        Args:
-            input_batch: Unused (corrupted internally).
-            target_batch: Clean ground truth [B, C, H, W].
-            epoch: Current epoch.
-            **kwargs: Additional kwargs.
-
-        Returns:
-            Loss dict.
-        """
-        target_complex = _to_complex(target_batch)
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """The twin's corruption of the clean target; the loaded input is unused."""
+        target_complex = _to_complex(step.target_batch)
         # Bring a k-space-delivered target into image domain once. The Digital
         # Twin, the reconstruction loss and the cached visuals are image-domain;
         # without this an svd-coil arm's clean target / REAL reference is raw
@@ -277,7 +271,7 @@ class ConcreteDistillationStrategy(TwinSeverityLevels, BaseTrainingStrategy):
         # 1. Digital Twin simulation (expects an image)
         corrupted_image, marker_prior, _ = self.simulator(
             target_complex,
-            **acquired_kwargs(kwargs.get("batch"), target_complex),
+            **acquired_kwargs(step.extras.get("batch"), target_complex),
             **post_twin_crop_kwargs(self),
         )
         target_complex = crop_like_twin(self.simulator, target_complex)
@@ -297,7 +291,23 @@ class ConcreteDistillationStrategy(TwinSeverityLevels, BaseTrainingStrategy):
         # 3. Corrupted input (real-stacked, blind student)
         corrupted_input = torch.cat([corrupted_image.real, corrupted_image.imag], dim=1)
 
-        # 4. Student forward (blind — no marker)
+        # 4. Clean target (real-stacked)
+        clean_target = torch.cat([target_complex.real, target_complex.imag], dim=1)
+        context = {
+            "target": clean_target,
+            "target_complex": target_complex,
+            "marker_mask": marker_mask,
+            "marker_prior": marker_prior,
+            "marker_residual": marker_residual,
+        }
+        return PreparedInputs(corrupted_input, batch_context=context)
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        corrupted_input = prepared.model_input
+        target_complex = prepared.batch_context["target_complex"]
+        marker_residual = prepared.batch_context["marker_residual"]
+
+        # 5. Student forward (blind — no marker)
         student = self.generator_model
         if self._student_returns_latent(student):
             result = student(corrupted_input, return_latent=True)
@@ -310,75 +320,63 @@ class ConcreteDistillationStrategy(TwinSeverityLevels, BaseTrainingStrategy):
             student_pred = student(corrupted_input)
             z_student = None
 
-        # 5. Teacher forward (with marker — frozen)
+        # 6. Teacher forward (with marker — frozen)
         z_teacher = None
         if self._teacher is not None:
             with torch.no_grad():
+                # Method A trains the teacher on inputs divided by the clean peak.
+                peak = target_complex.abs().amax().clamp(min=1e-8)
                 _, z_teacher = self._teacher(
-                    corrupted_input,
-                    marker_residual=marker_residual,
+                    corrupted_input / peak,
+                    marker_residual=marker_residual / peak,
                     return_latent=True,
                 )
 
-        # 6. Clean target (real-stacked)
-        clean_target = torch.cat([target_complex.real, target_complex.imag], dim=1)
+        latents = [] if z_student is None or z_teacher is None else [z_student, z_teacher]
+        return Prediction(student_pred, intermediates=latents)
 
-        # 7. Reconstruction loss
-        loss_l1 = self.loss_l1(student_pred, clean_target)
-        loss_ssim = self.loss_ssim(student_pred, clean_target)
-        loss_hfen = self.loss_hfen(student_pred, clean_target)
-
-        recon_loss = (
-            self._live_loss_weight("l1") * loss_l1
-            + self._live_or_static_weight("ssim", self._lambda_ssim) * loss_ssim
-            + self._live_or_static_weight("hfen", self._lambda_hfen) * loss_hfen
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """Reconstruction, latent distillation and marker corruption, each logged raw."""
+        return (
+            *composite_recon_terms(self),
+            Term(
+                "loss_distill",
+                self._distill_loss,
+                self._live_or_static_weight("distill", self._lambda_distill),
+            ),
+            Term(
+                "loss_marker",
+                self._marker_loss,
+                self._live_or_static_weight("marker_corruption", self._lambda_marker),
+            ),
         )
 
-        # 8. Marker corruption loss
-        loss_marker = self.loss_marker(
-            student_pred,
-            clean_target,
-            marker_mask=marker_mask,
-            ideal_marker=marker_prior,
+    def _distill_loss(self, ctx: StepContext) -> torch.Tensor:
+        latents = ctx.prediction.intermediates
+        if not latents:  # one of the two latents is unavailable
+            return torch.tensor(0.0, device=self.device)
+        z_student, z_teacher = latents
+        return shared_loss("l2")(z_student, z_teacher.detach())
+
+    def _marker_loss(self, ctx: StepContext) -> torch.Tensor:
+        return self.loss_marker(
+            ctx.graded.pred,
+            ctx.target,
+            marker_mask=ctx.prepared.batch_context["marker_mask"],
+            ideal_marker=ctx.prepared.batch_context["marker_prior"],
         )
 
-        # 9. Distillation loss (if both latents available)
-        if z_student is not None and z_teacher is not None:
-            loss_distill = F.mse_loss(z_student, z_teacher.detach())
-        else:
-            loss_distill = torch.tensor(0.0, device=self.device)
+    def _step_reporters(self) -> tuple[StepReporter, ...]:
+        return (ColumnsReport(lambda ctx: self._training_view_columns(ctx.graded.pred, ctx.target)),)
 
-        g_total_loss = (
-            recon_loss
-            + self._live_or_static_weight("distill", self._lambda_distill) * loss_distill
-            + self._live_or_static_weight("marker_corruption", self._lambda_marker) * loss_marker
-        )
-
-        out: dict[str, Any] = {
-            "g_total_loss": g_total_loss,
-            "loss_l1": loss_l1.detach(),
-            "loss_ssim": loss_ssim.detach(),
-            "loss_hfen": loss_hfen.detach(),
-            "loss_distill": loss_distill.detach(),
-            "loss_marker": loss_marker.detach(),
-        }
-        aux = fold_builder_image_losses(
-            getattr(self.env, "losses", None),
-            self._weight_table,
-            scheduled_overrides(self),
-            student_pred,
-            clean_target,
-            out,
-            inline_managed=self.inline_losses,
-            iteration=resolve_loop_iteration(self),
-        )
-        if aux is not None:
-            out["g_total_loss"] = g_total_loss + aux
+    def _training_view_columns(
+        self, student_pred: torch.Tensor, clean_target: torch.Tensor
+    ) -> dict[str, Any]:
         step = resolve_loop_iteration(self)
-        if self.generator_model.training and self._training_metrics_due(self.config, step):
-            # #183: the real-stacked pair validation_step scores, untransformed, so units match.
-            out.update(self._score_training_views(MetricViews(student_pred.detach(), clean_target)))
-        return out
+        if not (self.generator_model.training and self._training_metrics_due(self.config, step)):
+            return {}
+        # #183: the real-stacked pair validation_step scores, untransformed, so units match.
+        return self._score_training_views(MetricViews(student_pred.detach(), clean_target))
 
     def validation_step(
         self,
@@ -410,7 +408,7 @@ class ConcreteDistillationStrategy(TwinSeverityLevels, BaseTrainingStrategy):
 
         with torch.no_grad(), fixed_validation_draws(self.device, kwargs.get("batch_idx")):
             target_complex = _to_complex(target_batch)
-            # k-space → image once (see _compute_losses_impl) so the cached visual
+            # k-space → image once (see _step_inputs) so the cached visual
             # target and val metrics are image-domain, not |k-space|.
             target_complex = self._ensure_image_domain_target(target_complex)
             if loaded:

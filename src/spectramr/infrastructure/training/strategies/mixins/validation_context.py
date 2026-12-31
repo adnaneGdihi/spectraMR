@@ -26,8 +26,10 @@ from typing import Any
 
 import torch
 
+from spectramr.core.metrics.bold_activation import BOLD_FIELDS
 from spectramr.core.metrics.coil_manifold import as_complex_coils, as_interleaved
 from spectramr.core.metrics.registry import MetricsRegistry
+from spectramr.core.metrics.saturation_regions import SERIES_FIELDS
 from spectramr.core.metrics.sense_image_metrics import (
     SENSE_METRIC_NAMES,  # noqa: F401  registers the SENSE/unobservable metrics
 )
@@ -38,11 +40,13 @@ __all__ = [
     "alternate_input",
     "batch_tensor",
     "context_metric_names",
+    "earlier_visit",
     "flatten_like",
     "heldout_presence",
     "heldout_repetitions",
     "repetition_like",
     "sampling_mask",
+    "unread_repetition",
 ]
 
 #: ``MetricContext`` fields the validation path can fill from a batch.
@@ -52,13 +56,16 @@ SUPPLIED_FIELDS: frozenset[str] = frozenset(
         "y_kspace",
         "pred_alt",
         "alt_kspace",
+        "heldout_a",
         "mask",
         "reconstructor",
         "model_input",
         "noise_cov",
+        "change_sums",
+        *BOLD_FIELDS,
+        *SERIES_FIELDS,
     }
 )
-
 
 
 def context_metric_names(computer: Any) -> tuple[str, ...]:
@@ -139,6 +146,32 @@ def alternate_input(
             "the second repetition must be served in the input's layout."
         )
     return alt
+
+
+def unread_repetition(batch_data: Any, like: torch.Tensor, key: str = "heldout_a") -> torch.Tensor:
+    """A held-out repetition in the input's layout: ``heldout_a``, neither the input nor
+    ``input_alt``, or ``heldout_b``.
+    """
+    third = alternate_input(batch_data, like, key=key)
+    if third is None:
+        raise ValueError(f"validation needs `{key}`: set data.emit_heldout_repetitions: true.")
+    present = batch_tensor(batch_data, "heldout_b_present")
+    # A 2-repetition group's heldout_a is input_alt itself. One host read per validation batch.
+    if present is not None and not bool(present.all()):
+        raise ValueError(
+            "a 2-repetition group has no repetition besides the input and `input_alt`; "
+            "exclude it via data.pairing.contrasts."
+        )
+    return third
+
+
+def earlier_visit(batch_data: Any, like: torch.Tensor, scans: int) -> torch.Tensor:
+    """The fully sampled earlier visit: ``heldout_b``, or its mean with ``heldout_a`` for two scans.
+
+    The loader has phase-aligned both to the input.
+    """
+    visit = unread_repetition(batch_data, like, key="heldout_b")
+    return visit if scans == 1 else (visit + unread_repetition(batch_data, like)) / 2
 
 
 def heldout_repetitions(batch_data: Any, like: torch.Tensor) -> dict[str, torch.Tensor]:

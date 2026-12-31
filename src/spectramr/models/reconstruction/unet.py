@@ -408,7 +408,7 @@ class UNet(LatentAccessMixin, nn.Module, IGenerator):
     """
 
     #: ``generate`` is ``forward``: a diffusion strategy must sample it through its own reverse chain.
-    generate_is_forward = True
+    needs_pixel_chain = True
 
     __expected_kwargs__ = {f.name for f in fields(UNetConfig)}
     # forward() accepts `cond` for the diffusion call signature but discards it.
@@ -1148,26 +1148,6 @@ def create_configurable_unet_generator(
     )
 
 
-# Convenience functions for backward compatibility
-def create_standard_unet_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    bilinear: bool = False,
-) -> ConfigurableUNetGenerator:
-    """Create a standard UNet generator."""
-    return create_configurable_unet_generator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        bilinear=bilinear,
-        attention_type="none",
-        norm_type="batch",
-        block_type="standard",
-        use_attention=False,
-        use_residual=False,
-        deep_supervision=False,
-    )
-
-
 def create_enhanced_unet_generator(
     in_channels: int = 1,
     out_channels: int = 1,
@@ -1186,26 +1166,6 @@ def create_enhanced_unet_generator(
         use_attention=use_attention,
         use_residual=True,
         deep_supervision=deep_supervision,
-    )
-
-
-def create_attention_unet_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    bilinear: bool = False,
-) -> ConfigurableUNetGenerator:
-    """Create an attention UNet generator."""
-    return create_configurable_unet_generator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        bilinear=bilinear,
-        attention_type="channel",
-        norm_type="batch",
-        block_type="standard",
-        use_attention=True,
-        use_residual=True,
-        deep_supervision=False,
-        output_activation=nn.Tanh(),
     )
 
 
@@ -1233,8 +1193,6 @@ __all__ = [
     "StandardUNetGenerator",
     "UNet",
     "UNetConfig",
-    "create_attention_unet_generator",
     "create_configurable_unet_generator",
     "create_enhanced_unet_generator",
-    "create_standard_unet_generator",
 ]

@@ -11,6 +11,7 @@ from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     MetricsMixin,
     validation_prepared_input,
 )
+from spectramr.infrastructure.training.strategies.mixins.validation import ValidationMixin
 
 
 class _Stub(KspaceMixin):
@@ -31,7 +32,7 @@ class _Computer:
         return ["psnr"]
 
 
-class _Val(KspaceMixin, MetricsMixin):
+class _Val(KspaceMixin, MetricsMixin, ValidationMixin):
     """Drives the real ``MetricsMixin.validation_step``; records what the generator is fed."""
 
     config = _Stub.config

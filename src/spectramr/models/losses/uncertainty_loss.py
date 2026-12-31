@@ -84,6 +84,7 @@ class UncertaintyAwareLoss(nn.Module):
         pred: torch.Tensor,
         target: torch.Tensor,
         uncertainty: torch.Tensor | None = None,
+        weight: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute heteroscedastic uncertainty-aware loss.
 
@@ -92,11 +93,14 @@ class UncertaintyAwareLoss(nn.Module):
             target: Ground truth targets [B, C, H, W].
             uncertainty: Log-variance map log(σ²) [B, C, H, W] or [B, 1, H, W].
                 If None, falls back to base_loss only (backward compat).
+            weight: Per-element weights of the mean, broadcastable to ``pred``.
 
         Returns:
             Scalar loss value."""
         # Fallback: no uncertainty map → use base loss directly
         if uncertainty is None:
+            if weight is not None:
+                raise ValueError("uncertainty loss: weight applies to the likelihood only")
             return self.base_loss(pred, target)
 
         # Clamp log-variance for numerical stability
@@ -123,7 +127,10 @@ class UncertaintyAwareLoss(nn.Module):
             abs_error = torch.abs(pred - target)
             nll = inv_sigma * abs_error + 0.5 * self.uncertainty_weight * log_var
 
-        return nll.mean()
+        if weight is None:
+            return nll.mean()
+        weight = weight.expand_as(nll)
+        return (nll * weight).sum() / weight.sum().clamp_min(1.0)
 
     def extra_repr(self) -> str:
         return (

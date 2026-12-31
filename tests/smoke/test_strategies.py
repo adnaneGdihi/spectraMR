@@ -70,6 +70,8 @@ def create_mock_config():
     config.model.model_domain = "image"
     # Schema default: no test-time refinement. A Mock objective is not a registered one.
     config.validation.scoring.test_time_optimization = None
+    # Schema default: no downstream segmenter. A Mock here reads as a declared one.
+    config.validation.scoring.downstream_segmentation = None
     # OFF, explicitly. `AdaptiveConditioner.from_config` gates on
     # `enabled and sources`, both of which a MagicMock satisfies truthily, so an
     # unset block switched conditioning ON and then died on the `injection`

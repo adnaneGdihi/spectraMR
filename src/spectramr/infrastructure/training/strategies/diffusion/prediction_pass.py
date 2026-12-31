@@ -6,7 +6,6 @@ from typing import Any
 
 import torch
 
-from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.training.strategies.diffusion.metric_merge import (
     as_validation_prediction,
     describe_nonfinite_prediction,
@@ -118,6 +117,7 @@ def _run(
     self._rung_mask = None
     self._rung_measured_maps = None
     self._rung_gain_proposals = None
+    self._rung_guide_proposals = None
     self._rung_input_fingerprint = None
     # Same discipline for the ensemble stack (see the class attribute).
     self._ensemble_members = None
@@ -227,10 +227,8 @@ def _run(
             ctx.timestep = timestep
             latent_arm(self, ctx)
             hr_fakes = ctx.hr_fakes
-        elif self._pixel_epsilon is True or getattr(
-            unwrap_model(self.generator_model), "generate_is_forward", False
-        ):
-            # An x0 pixel UNet's generate() is forward(z), with no timestep or condition:
+        elif self._validates_through_pixel_chain(_gen):
+            # generate() would run the net once, or read its x0 output as noise:
             # validate it through the reverse chain it trained for.
             ctx.gen_kwargs = gen_kwargs
             ctx.target_batch = target_batch

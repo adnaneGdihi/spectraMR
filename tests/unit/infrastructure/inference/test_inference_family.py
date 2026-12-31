@@ -123,12 +123,15 @@ def test_required_forward_arguments_lists_what_a_single_input_call_leaves_unset(
     assert required_forward_arguments(_NoInput) == ("<an input tensor>", "scanner_id")
 
 
-def test_a_single_forward_family_over_a_generator_that_needs_more_is_refused() -> None:
-    """Planted: a reconstruction strategy whose registered generator requires a mask."""
-    cfg = _cfg("reconstruction.ReconstructionTrainingStrategy", model_type="xdta")
-    with pytest.raises(
-        ConfigurationError, match=r"XDTA\.forward also requires \['mask', 'x_init'\]"
-    ):
+def test_a_single_forward_family_over_a_generator_that_needs_more_is_refused(monkeypatch) -> None:
+    """Planted: a reconstruction strategy whose registered generator requires a style."""
+    from spectramr.models.init_registry import populate_model_registry
+    from spectramr.models.registry import MODEL_REGISTRY
+
+    populate_model_registry()
+    monkeypatch.setitem(MODEL_REGISTRY, "planted_needs_style", {"class": _NeedsStyle})
+    cfg = _cfg("reconstruction.ReconstructionTrainingStrategy", model_type="planted_needs_style")
+    with pytest.raises(ConfigurationError, match=r"_NeedsStyle\.forward also requires \['s'\]"):
         resolve_inference_family(cfg)
 
 

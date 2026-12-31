@@ -38,6 +38,7 @@ from spectramr.infrastructure.builders.generator_kwargs import (
 from spectramr.infrastructure.builders.model_kwarg_relocations import (
     refuse_misplaced_model_kwargs,
 )
+from spectramr.infrastructure.solver_seats.build import seat_solvers
 from spectramr.models.initialization.initializer import initialize_weights
 
 logger = logging.getLogger(__name__)
@@ -611,11 +612,8 @@ def synthetic_forward_probe(
         )
 
     # Kwarg resolution is the SSOT shared with training (ModelBuilder ->
-    # GeneratorBuilder). The probe used to assemble its own ``ctor_kwargs``
-    # and apply its own signature filter -- its comment admitted it duplicated
-    # "the same filter in ModelFactory.create_generator" -- so ``audit
-    # --probe`` validated a differently-constructed model than training
-    # builds, and an arm could pass the probe and still diverge in training.
+    # GeneratorBuilder). A second assembly here would
+    # let an arm pass the probe and still diverge in training.
     # Three contract-gated SSOT injections never reached the probed model at
     # all: acceleration_config, kspace_log_scaled and physics.data_consistency.
     # ``device`` is the fourth (step 3d) and is passed here for the same reason:
@@ -647,13 +645,14 @@ def synthetic_forward_probe(
         )
 
     try:
-        from spectramr.models.factories.model_factory import ModelRegistry, get_model_factory
+        from spectramr.models.construction.construct import construct_generator
+        from spectramr.models.construction.lookup import generator_class
 
-        if ModelRegistry().has_generator(model_type):
+        if generator_class(model_type) is not None:
             # The training path. Parameter mapping, signature filtering and
-            # diffusion-wrapper inner-module construction all live in the
-            # factory; the probe no longer reimplements any of them.
-            model = get_model_factory().create_generator(
+            # diffusion-wrapper inner-module construction live in
+            # construct_generator; the probe reimplements none of them.
+            model = construct_generator(
                 model_type,
                 in_channels=in_channels,
                 out_channels=out_channels,
@@ -661,16 +660,9 @@ def synthetic_forward_probe(
                 **resolved.kwargs,
             )
         else:
-            # ``get_model_class`` resolved the name but the factory's registry
-            # snapshot does not carry it. Construct the class we already hold,
-            # from the SAME resolved kwargs, filtered to its contract.
-            #
-            # This is not a silent fallback to a default (pitfall #9): it is
-            # the exact class the registry lookup returned, with the same
-            # kwargs the factory branch would use. Production cannot reach it
-            # -- ModelConfigSchema rejects an unregistered ``model_type`` when
-            # the config is constructed, long before the probe runs -- so it
-            # exists for classes registered after the snapshot was taken.
+            # Registered, but not as a generator: a discriminator name, or a patched
+            # registry. Build the class the lookup returned from the same kwargs,
+            # filtered to its contract. Training refuses such a name.
             contract = resolve_contract(model_cls=cls)
             if contract.accepts_var_kwargs:
                 ctor_kwargs = dict(resolved.kwargs)
@@ -710,6 +702,7 @@ def synthetic_forward_probe(
         # otherwise the probe validates a memory profile training never uses.
         apply_gradient_checkpointing(model, config)
         model.train()
+        model = seat_solvers(model, config)
     except Exception as exc:
         return ProbeResult(
             passed=False,
@@ -803,7 +796,12 @@ def synthetic_forward_probe(
 
     # ── Build dummy tensor (Shepp-Logan phantom by default) ──────────
     shape = (batch_size, runtime_in_channels, *patch_size)
-    target_shape = (batch_size, out_channels, *patch_size)
+    # A model whose scored output is narrower than ``out_channels`` declares its width.
+    target_shape = (
+        batch_size,
+        int(getattr(model, "synthetic_forward_probe_output_channels", 0)) or out_channels,
+        *patch_size,
+    )
     try:
         if use_phantom:
             from spectramr.infrastructure.validation.phantom_builder import synthetic_phantom
@@ -1012,8 +1010,14 @@ def synthetic_forward_probe(
         for _k, _v in dict(_probe_kwargs_hook(_hook_x)).items():
             forward_extra.setdefault(_k, _v)
 
+    # The output a model names for scoring, where its first one is not informative.
+    key = getattr(model, "synthetic_forward_probe_output_key", None)
+
+    def _scored(out: object) -> object:
+        return _principal_output(out[key] if key else out)  # ty: ignore[not-subscriptable]
+
     try:
-        y = _principal_output(model(x, **forward_extra) if forward_extra else model(x))
+        y = _scored(model(x, **forward_extra) if forward_extra else model(x))
         if not isinstance(y, torch.Tensor):
             return ProbeResult(
                 passed=False,
@@ -1153,9 +1157,14 @@ def synthetic_forward_probe(
     if "input_invariant" not in _probe_skip:
         try:
             with torch.no_grad():
-                y_same = _principal_output(model(x, **forward_extra) if forward_extra else model(x))
+                y_same = _scored(model(x, **forward_extra) if forward_extra else model(x))
                 x2 = torch.randn_like(x)
-                y_diff = _principal_output(model(x2, **forward_extra) if forward_extra else model(x2))
+                extra2 = forward_extra
+                # A model that reads the measurement, not ``x``, gets the one of ``x2``.
+                follows = getattr(model, "synthetic_forward_probe_kwargs_follow_input", False)
+                if follows and callable(_probe_kwargs_hook):
+                    extra2 = {**forward_extra, **_probe_kwargs_hook(x2)}
+                y_diff = _scored(model(x2, **extra2) if extra2 else model(x2))
             if (
                 isinstance(y_same, torch.Tensor)
                 and isinstance(y_diff, torch.Tensor)

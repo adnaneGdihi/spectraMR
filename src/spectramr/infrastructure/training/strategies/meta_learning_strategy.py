@@ -7,6 +7,7 @@ Implements the outer loop for meta-learning (e.g. MAML/Reptile style).
 
 import inspect
 import logging
+from collections.abc import Callable
 from typing import Any, ClassVar
 
 import torch
@@ -15,7 +16,19 @@ from pydantic import BaseModel
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.step import compute_step_losses
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
@@ -31,7 +44,7 @@ _RETIRED_MODEL_KEYS = (
 )
 
 
-class MetaLearningTrainingStrategy(BaseTrainingStrategy):
+class MetaLearningTrainingStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Meta-Learning training strategy for anatomy-agnostic model adaptation.
 
     Implements outer-loop meta-learning (MAML/Reptile style) enabling models to
@@ -76,10 +89,8 @@ class MetaLearningTrainingStrategy(BaseTrainingStrategy):
 
     ## Loss Components
 
-    - **Inner Loss**: Task-specific L1/L2 on support set
-    - **Meta Loss**: Generalization on query set (different from support)
-    - **Reconstruction Loss**: Full pipeline (SSIM, perceptual, k-space)
-    - **Regularization**: Optional L2 on meta-weights
+    - **Inner Loss**: the declared image losses on the support set
+    - **Meta Loss**: the same losses on the query set
 
     ## Key Features
 
@@ -113,9 +124,10 @@ class MetaLearningTrainingStrategy(BaseTrainingStrategy):
         - Nichol et al. (2018): On First-Order Meta-Learning Algorithms
     """
 
-    #: Loss ownership (the inner objective is one configured loss (l1, else mse)).
-    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1", "l2"})
-    folds_image_losses: ClassVar[bool | None] = False
+    #: Loss ownership (both loops train on the declared image losses).
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = True
+    folded_total_column: ClassVar[str | None] = "meta_loss"
 
     capabilities = StrategyCapabilities(
         paradigm="meta_learning",
@@ -131,23 +143,13 @@ class MetaLearningTrainingStrategy(BaseTrainingStrategy):
     ) -> None:
         super().__init__(env=env, **kwargs)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute meta-learning losses.
+    # Meta-learning differentiates through the forward and into the total, so grad stays on
+    # even when the caller is in an eval / no_grad context.
+    _compute_losses_impl = torch.enable_grad()(compute_step_losses)
 
-        Args:
-            input_batch: Input images [B, C, H, W]
-            target_batch: Target images [B, C, H, W]
-            kwargs: May contain 'domain_id'
-
-        We assume the batch is mixed from different domains or we simulate tasks.
-        For simplicity in this integration, we split the batch into support and query.
-        """
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """Split the batch, mixed from different domains, into support and query halves."""
+        input_batch, target_batch = step.input_batch, step.target_batch
         batch_size = input_batch.shape[0]
         if batch_size < 2:
             # Cannot do meta-learning with batch size 1 without explicit
@@ -167,7 +169,23 @@ class MetaLearningTrainingStrategy(BaseTrainingStrategy):
         support_x, query_x = input_batch[:mid], input_batch[mid:]
         support_y, query_y = target_batch[:mid], target_batch[mid:]
 
-        del epoch  # meta loss is the inner objective; no epoch-warmup schedule
+        # A model whose forward takes an explicit sampling mask (meta_varnet) must get the real one.
+        mask = read_batch_field(step.batch, "mask")
+        per_row = isinstance(mask, torch.Tensor) and mask.shape[:1] == (batch_size,)
+        support_m, query_m = (mask[:mid], mask[mid:]) if per_row else (mask, mask)
+        model = unwrap_model(self.env.generator)
+        if "mask" in inspect.signature(model.forward).parameters and mask is None:
+            msg = "meta_learning: the model forward takes a sampling mask but the batch has none."
+            raise ValueError(msg)
+        context = {
+            "support": (support_x, support_y, support_m),
+            "query_mask": query_m,
+            "target": query_y,
+        }
+        return PreparedInputs(query_x, batch_context=context)
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """The query output of the parameters adapted on the support set."""
         # Unwrapped: a DDP wrapper prefixes parameter names with ``module.``, which functional_call rejects.
         model = unwrap_model(self.env.generator)
 
@@ -186,14 +204,8 @@ class MetaLearningTrainingStrategy(BaseTrainingStrategy):
         # Frozen parameters are not adapted; autograd.grad refuses them.
         adaptable = [name for name, p in params.items() if p.requires_grad]
 
-        # A model whose forward takes an explicit sampling mask (meta_varnet) must get the real one.
-        mask = read_batch_field(kwargs.get("batch"), "mask")
-        per_row = isinstance(mask, torch.Tensor) and mask.shape[:1] == (batch_size,)
-        support_m, query_m = (mask[:mid], mask[mid:]) if per_row else (mask, mask)
+        support_x, support_y, support_m = prepared.batch_context["support"]
         needs_mask = "mask" in inspect.signature(model.forward).parameters
-        if needs_mask and mask is None:
-            msg = "meta_learning: the model forward takes a sampling mask but the batch has none."
-            raise ValueError(msg)
 
         def _forward(
             p: dict[str, torch.Tensor], x: torch.Tensor, m: torch.Tensor | None
@@ -208,54 +220,48 @@ class MetaLearningTrainingStrategy(BaseTrainingStrategy):
                 out = out[0]
             return out
 
-        # Meta-learning differentiates THROUGH the forward pass, so grad must be
-        # enabled even if the caller is in an eval / no_grad context (a
-        # validation pass, or grad left disabled by a prior step). Force it on.
-        with torch.enable_grad():
-            # --- Inner loop: SGD adaptation on the support set ---
-            adapted = params
-            support_loss = support_x.new_zeros(())
-            for _ in range(inner_steps):
-                support_loss = self._inner_loss(_forward(adapted, support_x, support_m), support_y)
-                grads = torch.autograd.grad(
-                    support_loss,
-                    [adapted[name] for name in adaptable],
-                    create_graph=not first_order,
-                    allow_unused=True,
-                )
-                adapted = adapted | {
-                    name: adapted[name] - inner_lr * g
-                    for name, g in zip(adaptable, grads, strict=True)
-                    if g is not None
-                }
+        # --- Inner loop: SGD adaptation on the support set ---
+        adapted = params
+        support_loss = support_x.new_zeros(())
+        inner_loss = self._inner_loss()
+        for _ in range(inner_steps):
+            support_loss = inner_loss(_forward(adapted, support_x, support_m), support_y)
+            grads = torch.autograd.grad(
+                support_loss,
+                [adapted[name] for name in adaptable],
+                create_graph=not first_order,
+                allow_unused=True,
+            )
+            adapted = adapted | {
+                name: adapted[name] - inner_lr * g
+                for name, g in zip(adaptable, grads, strict=True)
+                if g is not None
+            }
 
-            # --- Outer loop: meta loss on the query set with adapted params ---
-            meta_loss = self._inner_loss(_forward(adapted, query_x, query_m), query_y)
+        # --- Outer loop: the query set under the adapted params ---
+        pred = _forward(adapted, prepared.model_input, prepared.batch_context["query_mask"])
+        return Prediction(pred, intermediates=[support_loss])
 
-        return {
-            "g_total_loss": meta_loss,
-            "meta_loss": meta_loss.detach(),
-            "adaptation_loss": support_loss.detach(),
-        }
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """The last support loss of the adaptation, for monitoring."""
+        return (Term("adaptation_loss", lambda ctx: ctx.prediction.intermediates[0], None),)
 
-    def _inner_loss(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """Inner/meta objective. Prefer a configured loss from ``env.losses``;
-        fall back to the registry L1 (SSOT — never a hardcoded ``F.l1_loss``).
-        Guards ``isinstance(dict)`` so a MagicMock ``env.losses`` (unit tests)
-        falls through to the registry instead of iterating garbage."""
-        losses = getattr(self.env, "losses", None)
-        if isinstance(losses, dict) and losses:
-            # Deterministic selection: prefer a stable, documented key rather
-            # than ``next(iter(...))`` (insertion-order arbitrary). Fall back to
-            # the lexicographically-first key so the inner objective is
-            # reproducible across runs and dict orderings.
-            for preferred in ("l1", "reconstruction", "mse", "l2"):
-                if preferred in losses:
-                    return losses[preferred](pred, target)
-            return losses[sorted(losses)[0]](pred, target)
-        from spectramr.models.losses.registry import create_loss
+    def _inner_loss(self) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+        """The total of the declared losses, resolved once for the whole adaptation.
 
-        return create_loss("l1")(pred, target)
+        Raises:
+            ValueError: the arm declares none.
+        """
+        computer, declared = self._step_computer(())
+        if not declared:
+            raise ValueError(
+                "meta_learning adapts and trains on the declared image losses, and none was "
+                "built: add one to losses.image_losses."
+            )
+        iteration = resolve_loop_iteration(self)
+        return lambda pred, target: computer.compute(
+            pred, target, losses_dict=declared, iteration=iteration
+        ).total
 
     def _meta_hyperparams(self) -> tuple[float, int, bool]:
         """``(inner_lr, inner_steps, first_order)`` from ``training.meta_learning`` only.

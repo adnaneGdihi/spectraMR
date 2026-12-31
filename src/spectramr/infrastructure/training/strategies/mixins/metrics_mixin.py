@@ -4,7 +4,7 @@ This module contains the logic for metrics tracking and aggregation.
 """
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, ClassVar
 
 import torch
@@ -12,7 +12,6 @@ import torch
 from spectramr.core.metrics import batch_memo
 from spectramr.core.metrics.data_range_contract import (
     QuantileScaleContract,
-    declared_data_range,
 )
 from spectramr.core.metrics.flag_map import schema_flag_to_metric
 from spectramr.core.metrics.registry import MetricsRegistry
@@ -36,6 +35,7 @@ from spectramr.infrastructure.training.strategies.mixins.utils import (
 )
 from spectramr.infrastructure.training.utils.data_adapters import TorchIOAdapter
 from spectramr.infrastructure.training.utils.metric_data_range import (
+    image_range_for_run,
     physical_unit_data_range,
     physical_unit_slice_range_kwargs,
 )
@@ -52,6 +52,7 @@ from spectramr.infrastructure.training.utils.metric_views import (
 )
 
 from ..validation_windowing import chunk_size_of, chunked_forward
+from .downstream_scoring import attach_downstream_scorer
 from .validation_measurement import coil_maps
 from .validation_objective import validation_objective
 
@@ -295,6 +296,7 @@ class MetricsMixin:
     #: False on a class whose generator output is not the image the validation metrics grade
     #: (a score, a latent): it then declares ``validation.scoring.compute`` of names it emits itself.
     validation_output_is_image: ClassVar[bool] = True
+    _observe_condition: Callable[..., None]  #: of ``ValidationMixin``
 
     @property
     def training_metrics_computer(self) -> Any:
@@ -313,13 +315,14 @@ class MetricsMixin:
 
         from spectramr.infrastructure.training.strategies.mixins.validation_metric_set import (
             cohort_metric_refusal,
+            training_metric_names,
         )
 
         if (refusal := cohort_metric_refusal(config)) is not None:
             raise ValueError(refusal)
         # The one selector (and its one default) that validation, infer and the CSV header use.
         metrics_s = config.metrics
-        enabled_metrics = self._extract_metrics_from_config(metrics_s)
+        enabled_metrics = training_metric_names(self._extract_metrics_from_config(metrics_s))
 
         if hasattr(self, "logging_service"):
             self.logging_service.log_info(
@@ -338,7 +341,7 @@ class MetricsMixin:
                     if physics.kspace.enable_kspace_recon:
                         domain = "kspace"
 
-        data_range = declared_data_range(self.config, metrics_s or None)
+        data_range, contract = self._metric_image_range(metrics_s)
 
         from spectramr.core.metrics.computer import create_validation_metrics_computer
 
@@ -347,21 +350,19 @@ class MetricsMixin:
             device=self.device,
             domain=domain,
             data_range=data_range,
-            scale_contract=self._metric_scale_contract(data_range),
+            scale_contract=contract,
         )
         return self._training_computer
 
-    def _metric_scale_contract(self, data_range: float | None) -> QuantileScaleContract | None:
-        """The declared percentile scale both computers hand their image metrics (#2241).
+    def _metric_image_range(
+        self, block: Any
+    ) -> tuple[float | None, QuantileScaleContract | None]:
+        """The range and percentile scale both computers hand their image metrics (#2241).
 
         Logs once which of the three sources sets the image ``data_range``: the
         declared value, the normalization contract, or the per-batch sign test.
         """
-        from spectramr.infrastructure.training.utils.metric_data_range import (
-            scale_contract_from_config,
-        )
-
-        contract = scale_contract_from_config(getattr(self, "config", None))
+        data_range, contract = image_range_for_run(self.config, block)
         if not getattr(self, "_metric_range_source_logged", False):
             self._metric_range_source_logged = True
             if data_range is not None:
@@ -375,7 +376,7 @@ class MetricsMixin:
                     "[Metrics] image data_range: inferred per batch from the target's sign "
                     "([0, 1] or [-1, 1]); no range or image-domain scale is declared"
                 )
-        return contract
+        return data_range, contract
 
     def _get_validation_metrics_computer(self, config: Any) -> Any:
         """Get or create the validation metrics computer (lazy loaded)."""
@@ -432,7 +433,7 @@ class MetricsMixin:
         if domain is None:
             domain = "image"
 
-        data_range = declared_data_range(self.config, val_config or None)
+        data_range, contract = self._metric_image_range(val_config)
 
         from spectramr.core.metrics.computer import create_validation_metrics_computer
 
@@ -441,8 +442,9 @@ class MetricsMixin:
             device=self.device,
             domain=domain,
             data_range=data_range,
-            scale_contract=self._metric_scale_contract(data_range),
+            scale_contract=contract,
         )
+        attach_downstream_scorer(self, self._validation_computer, config)
 
         self._validate_metrics_domain_consistency(config)
 
@@ -1135,6 +1137,10 @@ class MetricsMixin:
                 output = self._validation_generator_forward(input_batch, kwargs.get("batch_idx"))
                 metrics = self._score_validation_output(output, target_batch)
                 prediction = output if isinstance(output, torch.Tensor) else None
+            if prediction is not None:
+                self._observe_condition(
+                    prediction, input_batch, target_batch, batch_data, kwargs.get("batch_idx")
+                )
             metrics["val_loss"] = validation_objective(
                 self,
                 input_batch,

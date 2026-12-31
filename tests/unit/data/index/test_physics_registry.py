@@ -11,9 +11,6 @@ from spectramr.data.index.physics_registry import (
     get_physics_vector,
     normalize_physics,
 )
-from spectramr.infrastructure.physics.physics_registry import (
-    PHYSICS_REGISTRY as INFRA_PHYSICS_REGISTRY,
-)
 
 #: (TR, TE, TI, B0, b_value, flip) per key, as the module declares them today.
 _ROWS = {
@@ -102,21 +99,3 @@ def test_no_field_or_no_contrast_gives_zeros_not_a_raise(filename: str) -> None:
     out = get_physics_vector(filename)
     assert out.dtype == torch.float32
     assert torch.equal(out, torch.zeros(6))
-
-
-def test_p4_two_registries_named_physics_registry_disagree() -> None:
-    """The data-index and infrastructure tables give 3T T1w different values."""
-    data_tr, data_te, _, data_b0, _, _ = PHYSICS_REGISTRY["3T_T1w"]
-    infra = INFRA_PHYSICS_REGISTRY["T1w"]
-    assert (data_tr, data_te, data_b0) == (10.0, 4.58, 3.0)
-    assert (infra.TR, infra.TE, infra.B0) == (8.0, 4.0, 3.0)
-    assert set(PHYSICS_REGISTRY).isdisjoint(INFRA_PHYSICS_REGISTRY)
-
-
-def test_p4_normalisation_denominators_differ_between_the_two_registries() -> None:
-    infra_vec = INFRA_PHYSICS_REGISTRY["T1w"].to_normalized_tensor()
-    # infrastructure: TR/10000, TE/200, TI/3000, B0/7.0 (four fields)
-    assert tuple(infra_vec.shape) == (4,)
-    assert infra_vec.tolist() == pytest.approx([8.0 / 10000.0, 4.0 / 200.0, 0.0, 3.0 / 7.0])
-    # data index: TR/11000, B0/3.0 (six fields); the same scanner state is a different vector.
-    assert get_physics_vector("3T_T1w.nii").tolist()[3] == pytest.approx(1.0)

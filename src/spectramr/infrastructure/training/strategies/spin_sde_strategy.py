@@ -30,7 +30,10 @@ import torch
 
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE, OwnedParameter
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 
+from .engine import LossTerm, StepContext
+from .engine.terms import ValueTerm
 from .multi_param_mapping_strategy import OneShotMultiParameterStrategy
 
 logger = logging.getLogger(__name__)
@@ -256,26 +259,10 @@ class SpinSDEStrategy(OneShotMultiParameterStrategy):
         )
         return steps
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
-        # See TODO/audit/smoke_audit_20260516.md §F6.
-        base = super()._compute_losses_impl(
-            input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
-        )
-        # Diffusion-coefficient prior, which favours low stochasticity. The prior and
-        # every Euler step share one call_owned output, so DDP sees one forward per step.
-        diffusion = self.call_owned("diffusion")
-        prior = diffusion.pow(2) * self.lambda_diffusion_prior
-        base["loss_sde_diffusion_prior"] = prior
+    def _plan_step(self, step: TrainingStepInput) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        step, terms = super()._plan_step(step)
+        return step, (*terms, ValueTerm("loss_sde_diffusion_prior", self._diffusion_prior))
 
-        for total_key in ("loss_total", "g_total_loss"):
-            if total_key in base:
-                base[total_key] = base[total_key] + prior
-                break
-        return base
+    def _diffusion_prior(self, ctx: StepContext) -> torch.Tensor:
+        """Favours low stochasticity; the Euler steps share this call_owned output, one per step."""
+        return self.call_owned("diffusion").pow(2) * self.lambda_diffusion_prior

@@ -22,11 +22,20 @@ import pytest
 import torch
 
 from spectramr.infrastructure.training.loop_state import LoopState
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
 from spectramr.infrastructure.training.strategies.loss_folding import (
     declared_folds_image_losses,
     declared_inline_losses,
 )
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+from spectramr.models.losses._legacy_weights import FOLDING_STRATEGIES
+from tests.unit.infrastructure.training.strategies._inline_step import (
+    inline_step,
+    inline_strategy,
+)
 from tests.utils.weight_table_stub import weight_table
 
 COHORT_MODES = (
@@ -101,6 +110,8 @@ ROUTE_MARKERS = (
     _HANDOFF_MARKER,  # 4. forward env.losses to a unified loss computer
     "env_losses.items()",  # 5. iterate env.losses and accumulate weight * loss
     "unpaired_source_terms(",  # 6. the unpaired source-role fold
+    "super()._step_computer(",  # 7. the inline step's fold, renamed
+    "own_loss_computer(",  # 8. the inline step's hand-off to the strategy's computer
 )
 
 #: Loss computers that ACCEPT ``losses_dict`` and never read it. Route 4 is a
@@ -192,6 +203,8 @@ def test_every_cohort_strategy_declares_its_ownership(mode: str) -> None:
 def test_the_folds_flag_agrees_with_the_source(mode: str) -> None:
     """Planted-violation shape: flip any strategy's flag and this goes red."""
     cls = _cls(mode)
+    if issubclass(cls, InlineObjectiveMixin):
+        return  # no fold call to find: test_an_inline_engine_folds_what_the_legacy_list_says
     src = inspect.getsource(inspect.getmodule(cls))
     if "_compute_losses_impl" not in cls.__dict__ and "fold_builder_image_losses(" not in src:
         # Inherits the parent's loss hook (ulf_map via PnPStrategy): the nearest
@@ -205,20 +218,88 @@ def test_the_folds_flag_agrees_with_the_source(mode: str) -> None:
     )
 
 
+def _inline_modes() -> list[str]:
+    paths = TrainingStrategyFactory.STRATEGY_CLASS_PATHS
+    return sorted(mode for mode in paths if issubclass(_cls(mode), InlineObjectiveMixin))
+
+
+INLINE_MODES = _inline_modes()
+
+
+def _overrides(cls: type, part: str) -> bool:
+    return getattr(cls, part) is not getattr(InlineObjectiveMixin, part)
+
+
+#: Inline strategies whose declared losses go through the image fold, not a loss computer.
+FOLD_MODES = [mode for mode in INLINE_MODES if not _overrides(_cls(mode), "_step_computer")]
+#: Inline strategies that read named batch fields; the others take the prepared tensors.
+BATCH_MODES = [
+    mode for mode in INLINE_MODES if "mapping_batch(" in inspect.getsource(_cls(mode)._step_inputs)
+]
+
+
+def test_the_inline_modes_are_found() -> None:
+    assert {"koopman_field", "ulf_dps", "acq_hypernetwork", "dispersion_bloch_ae"} <= set(
+        INLINE_MODES
+    )
+    assert {"koopman_field", "ulf_dps"} <= set(BATCH_MODES) & set(FOLD_MODES)
+
+
+#: Strategies that trained on a fixed loss of their own when the legacy list was frozen.
+FOLDS_SINCE = {
+    "beltrami_motion_correction",
+    "cross_scanner_mrf_harmonisation",
+    "field_cold_diffusion",
+    "meta_learning",
+}
+
+
+@pytest.mark.parametrize("mode", FOLD_MODES)
+def test_an_inline_engine_folds_what_the_legacy_list_says(mode: str) -> None:
+    """The flag drives the engine, so the expectation comes from the hand-kept list."""
+    engine = inline_strategy(_cls(mode), None, losses={"lpips": object()})._step_engine()
+    assert bool(engine._declared) is (mode in FOLDING_STRATEGIES | FOLDS_SINCE)
+
+
+@pytest.mark.parametrize("mode", BATCH_MODES)
+def test_an_inline_strategy_rejects_a_bare_tensor_batch(mode: str) -> None:
+    x = torch.zeros(1, 1, 8, 8)
+    step = TrainingStepInput(input_batch=x, target_batch=x, epoch=0, iteration=0)
+    with pytest.raises(ValueError, match="mapping batch"):
+        inline_strategy(_cls(mode), None)._step_inputs(step)
+
+
+_L1_SPELLINGS = ("l1_loss(", "F.l1", ".abs().mean()", 'shared_loss("l1")', 'graded_loss("l1")')
+
+
+def _computes_l1(source: str) -> bool:
+    return any(spelling in source for spelling in _L1_SPELLINGS)
+
+
+@pytest.mark.parametrize(
+    "planted",
+    ["F.l1_loss(a, b)", "(a - b).abs().mean()", 'shared_loss("l1")(a, b)', 'graded_loss("l1")'],
+)
+def test_the_inline_l1_scan_sees_each_planted_spelling(planted: str) -> None:
+    assert _computes_l1(planted)
+    assert not _computes_l1('shared_loss("l2")(a, b)')
+
+
 @pytest.mark.parametrize("mode", COHORT_MODES)
 def test_an_inline_l1_declaration_matches_an_inline_l1_computation(mode: str) -> None:
     """``l1`` is inline iff the strategy's module computes an L1 itself."""
     cls = _cls(mode)
     module_src = inspect.getsource(inspect.getmodule(cls))
-    computes_l1 = "l1_loss(" in module_src or "F.l1" in module_src or ".abs().mean()" in module_src
+    computes_l1 = _computes_l1(module_src) or (
+        getattr(cls, "_own_terms", None) is InlineObjectiveMixin._own_terms  # the default L1
+    )
     declared = declared_inline_losses(cls)
     assert declared is not None
     if cls.__name__ == "PnPStrategy" or mode == "ulf_map":
         return  # the parent path computes every declared entry; nothing is inline
-    if mode == "field_bridge":
-        # Its endpoint anchor ``mean(abs(x_hat - x))`` is an L1 gated by
-        # ``lambda_endpoint_l1`` (default 0) and weighted by that knob, not by an
-        # image_losses entry, so ``l1`` is deliberately NOT declared inline.
+    if mode in ("field_bridge", "field_cold_diffusion"):
+        # Each computes an L1 that is its own objective (endpoint anchor, restore
+        # term), not an image_losses entry, so ``l1`` is NOT declared inline.
         assert "l1" not in declared
         return
     assert ("l1" in declared) is computes_l1, (cls.__name__, sorted(declared), computes_l1)
@@ -329,7 +410,7 @@ class Lying:
         # PLANTED: claims to fold nothing, but delegates to the folding base -> pin red.
         (False, "        base = ReconstructionTrainingStrategy._compute_losses_impl(self, x)", False),
         # CONTROL: explicit call to a base that itself delegates to the folding parent -> green.
-        (True, "        base = LOUPEStrategy._compute_losses_impl(self, x)", True),
+        (True, "        base = AdversarialRobustnessStrategy._compute_losses_impl(self, x)", True),
         # PLANTED: claims to fold, explicitly calls a base whose module shows no route -> red.
         (True, "        base = AmbientDiffusionStrategy._compute_losses_impl(self, x)", False),
         # PLANTED: claims to fold, explicitly calls a class the package does not define -> red.
@@ -493,6 +574,13 @@ def test_a_strategy_that_claims_to_fold_shows_a_route(path: str) -> None:
     owner = _hook_owner(cls)
     if owner is None:
         pytest.skip("defines no _compute_losses_impl anywhere in its MRO")
+    if owner is InlineObjectiveMixin:
+        # The flag drives the default fold; a class with its own computer must hand it the losses.
+        if _overrides(cls, "_step_computer"):
+            src = inspect.getsource(cls._step_computer)
+            handed = ("losses", "own_loss_computer(", "super()._step_computer(")
+            assert any(route in src for route in handed)
+        return
     assert _reaches(_class_source(owner)), (
         f"{cls.__name__}.folds_image_losses is True, but the _compute_losses_impl that runs "
         f"for it ({owner.__name__}) shows no route to the objective: none of {ROUTE_MARKERS} "
@@ -569,9 +657,12 @@ INLINE_OBJECTIVES: dict[str, tuple[frozenset[str], bool]] = {
     "teichmuller_cold_diffusion": (frozenset(), True),
     "bloch_equivariant_translation": (frozenset({"l1"}), True),
     "dtn2s": (frozenset({"l2"}), False),
-    "score_field_tomography": (frozenset(), False),
+    "score_field_tomography": (
+        frozenset({"score_matching", "conditional_score_matching"}),
+        False,
+    ),
     "physics_equivariant_ssl": (frozenset({"physics_equivariance"}), False),
-    "riemannian_bloch_diffusion": (frozenset(), False),
+    "riemannian_bloch_diffusion": (frozenset({"fisher_quadratic_foreground"}), False),
     "generative": (frozenset(), False),
     "pinn": (frozenset({"data_consistency", "unit_norm_coil", "helmholtz_pde", "magnitude_tv"}), False),
     "distillation": (frozenset({"l1", "ssim", "hfen", "marker_corruption", "distill"}), True),
@@ -795,11 +886,14 @@ ARM_WEIGHTS: dict[str, dict[str, float]] = {
     "privileged/exp_privileged_learning_no_privilege.yaml": {},
     "privileged/exp_privileged_learning_teacher.yaml": {},
     "spec_tasks/task_method_iii_privileged.yaml": {},
-    "novel_2026/idea_5_riemannian_qmap_brain.yaml": {},
+    "novel_2026/idea_5_riemannian_qmap_brain.yaml": {"fisher_quadratic_foreground": 1.0},
     "mrf_2026/ablations/idea_2_extra_wide_diffusion.yaml": {"l2": 1.0},
     "mrf_2026/ablations/idea_2_high_sigma_diffusion.yaml": {"l2": 1.0},
     "mrf_2026/idea_2_riemannian_mrf_diffusion.yaml": {"l2": 1.0},
-    "novel_2026/idea_2_score_field_tomography.yaml": {},
+    "novel_2026/idea_2_score_field_tomography.yaml": {
+        "score_matching": 1.0,
+        "conditional_score_matching": 1.0,
+    },
     "mrf_2026/ablations/idea_1_linear_rotation_schedule.yaml": {"l1": 1.0},
     "mrf_2026/idea_1_spatiotemporal_mrf_recon.yaml": {"l1": 1.0},
     "sfc_conformal_2026/idea_6_teichmuller_cold_diffusion.yaml": {},
@@ -972,6 +1066,7 @@ def test_the_generative_strategy_raises_instead_of_training_an_mse() -> None:
 
     s = object.__new__(GenerativeTrainingStrategy)
     s.loop_state = LoopState()
+    s.config = None
     with pytest.raises(TypeError, match="likelihood"):
         s._compute_losses_impl(None, torch.randn(2, 1, 4, 4), epoch=0, model=torch.nn.Identity())
 
@@ -1023,7 +1118,7 @@ def test_a_field_strategy_inline_l1_is_held_inside_the_warmup_window() -> None:
     for iteration in (0, _WINDOW):
         s = _at(_image_strategy(BlochFieldStrategy, {}), iteration)
         s.env.generator = _Gen()
-        totals.append(float(s._compute_losses_impl(batch)["loss_total"]))
+        totals.append(float(inline_step(s, batch)["g_total_loss"]))
     assert totals[0] == 0.0
     assert totals[1] == pytest.approx(2.0 * float((x * 0.5 - y).abs().mean()))
 

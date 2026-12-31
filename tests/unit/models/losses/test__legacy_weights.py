@@ -150,3 +150,11 @@ def test_the_five_late_adopters_select_folding(
 def test_the_diffusion_and_bloch_folders_select_the_folding_family(strategy: str) -> None:
     # These adopted the fold after the set was last re-derived.
     assert legacy_family_for(strategy_class=strategy, training_mode="diffusion") == "folding"
+
+
+def test_the_two_families_disagree_on_a_listed_l1() -> None:
+    """``folding`` reads the listed weight, ``computer`` the default of ``lambda_l1``."""
+    listed = [{"name": "l1", "weight": 0.2}]
+    root = _Root(LossConfigSchema(policy={"output_domain": "image"}, image_losses=listed))
+    assert legacy_effective_weight(root, "l1", family="folding") == 0.2
+    assert legacy_effective_weight(root, "l1", family="computer") == 1.0

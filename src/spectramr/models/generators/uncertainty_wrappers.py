@@ -14,7 +14,7 @@ from torch import nn
 
 from spectramr.config.schemas.child_node import ChildNode
 from spectramr.models.child_slots import ChildSlot
-from spectramr.models.factories.child_builder import build_child
+from spectramr.models.construction.child_builder import build_child
 from spectramr.models.interfaces.models import IDiscriminator, IGenerator
 from spectramr.models.registry import register_model
 
@@ -677,13 +677,10 @@ class UncertaintyQuantificationFactory:
 
 # Example usage and testing
 if __name__ == "__main__":
-    from spectramr.models.factories.model_factory import get_model_factory
-
-    # Get model factory
-    factory = get_model_factory()
+    from spectramr.models.construction.construct import construct_generator
 
     # Create base generator
-    base_gen = factory.create_generator("standard_unet", in_channels=1, out_channels=1)
+    base_gen = construct_generator("standard_unet", in_channels=1, out_channels=1)
 
     # Create uncertainty quantification wrappers
     mc_gen = UncertaintyQuantificationFactory.create_mc_dropout_generator(
@@ -692,7 +689,7 @@ if __name__ == "__main__":
     )
 
     ensemble_gen = UncertaintyQuantificationFactory.create_deep_ensemble_generator(
-        lambda **kwargs: factory.create_generator(  # type: ignore
+        lambda **kwargs: construct_generator(  # type: ignore
             "standard_unet",
             **kwargs,
         ),

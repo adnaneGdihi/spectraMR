@@ -24,6 +24,7 @@ from spectramr.infrastructure.training.strategies.qspace_diffusion_strategy impo
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 
 N_DIR = 15  # enough directions for max_order=4 (K=15 SH coefficients)
 
@@ -99,10 +100,14 @@ def test_transform_output_collates_and_fires_the_regulariser(tmp_path: Path) -> 
 
     from unittest.mock import patch
 
+    def fake(self, **_kw):
+        self._last_prediction = signal
+        return _base_dict()
+
     with patch.object(
         ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        return_value=_base_dict(),
+        shared_step_stub(fake),
     ):
         out = _make_strategy()._compute_losses_impl(input_batch=batch, epoch=0)
 
@@ -124,7 +129,7 @@ def test_missing_b_vectors_raises_not_silent_base() -> None:
     with patch.object(
         ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        return_value=_base_dict(),
+        shared_step_stub(lambda self, **kw: _base_dict()),
     ), pytest.raises(ValueError, match="b_vectors"):
         _make_strategy()._compute_losses_impl(input_batch=batch, epoch=0)
 
@@ -141,7 +146,7 @@ def test_heterogeneous_directions_across_batch_raise() -> None:
     with patch.object(
         ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        return_value=_base_dict(),
+        shared_step_stub(lambda self, **kw: _base_dict()),
     ), pytest.raises(ValueError, match="heterogeneous"):
         _make_strategy()._compute_losses_impl(input_batch=batch, epoch=0)
 

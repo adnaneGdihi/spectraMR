@@ -28,5 +28,7 @@ class ForwardsVolumeMap:
     def served_items(self, order: list[int]) -> tuple[Any, list[int]]:
         return self.inner, order
 
+    @property
     def container_volume_paths(self) -> Any:
-        return self.inner.container_volume_paths()
+        """The inner method itself: a wrapper over a dataset without one does not claim one."""
+        return self.inner.container_volume_paths

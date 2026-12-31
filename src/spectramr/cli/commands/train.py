@@ -67,39 +67,38 @@ def sanity_check(args: argparse.Namespace) -> int:
     return _dispatch_training(args, is_sanity_check=True)
 
 
-def attach_subparsers(subparsers: argparse._SubParsersAction) -> None:
-    # Train command
-    train_parser = subparsers.add_parser("train", help="Train a model")
-    train_parser.add_argument(
+def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
+    """The arguments ``train`` and ``sanity_check`` both take."""
+    parser.add_argument(
         "--config", "-c", type=Path, required=True, help="Path to config YAML"
     )
-    train_parser.add_argument("--debug", action="store_true", help="Enable debug mode")
+    parser.add_argument("--debug", action="store_true", help="Enable debug mode")
     # Accept both spellings: --dry-run (argparse maps the hyphen to dry_run)
     # and the legacy --dry_run, so neither the docs nor old scripts break.
-    train_parser.add_argument(
+    parser.add_argument(
         "--dry-run",
         "--dry_run",
         dest="dry_run",
         action="store_true",
         help="Validate config without training",
     )
-    train_parser.add_argument(
+    parser.add_argument(
         "--device",
         "-d",
         default=None,
         help="Device (cuda/cpu/auto). If unset, uses the config's device (training.device, then run.device).",
     )
-    train_parser.add_argument(
+    parser.add_argument(
         "--seed", type=int, default=None, help="Random seed (default: from config)"
     )
-    train_parser.add_argument(
+    parser.add_argument(
         "--override",
         "-O",
         action="append",
         metavar="KEY=VALUE",
         help="Override config values (e.g., -O validation.schedule.interval_steps=100)",
     )
-    train_parser.add_argument(
+    parser.add_argument(
         "--resume",
         type=str,
         default=None,
@@ -108,6 +107,12 @@ def attach_subparsers(subparsers: argparse._SubParsersAction) -> None:
             "or 'if-present' (latest, else start fresh — the wall-clock chain spelling)."
         ),
     )
+
+
+def attach_subparsers(subparsers: argparse._SubParsersAction) -> None:
+    # Train command
+    train_parser = subparsers.add_parser("train", help="Train a model")
+    _add_common_arguments(train_parser)
     train_parser.add_argument(
         "--allow-status",
         type=str,
@@ -147,41 +152,6 @@ def attach_subparsers(subparsers: argparse._SubParsersAction) -> None:
     sanity_parser = subparsers.add_parser(
         "sanity_check", help="Run sanity check (overfit single batch)"
     )
-    sanity_parser.add_argument(
-        "--config", "-c", type=Path, required=True, help="Path to config YAML"
-    )
-    sanity_parser.add_argument("--debug", action="store_true", help="Enable debug mode")
-    sanity_parser.add_argument(
-        "--dry-run",
-        "--dry_run",
-        dest="dry_run",
-        action="store_true",
-        help="Validate config without training",
-    )
-    sanity_parser.add_argument(
-        "--device",
-        "-d",
-        default=None,
-        help="Device (cuda/cpu/auto). If unset, uses the config's device (training.device, then run.device).",
-    )
-    sanity_parser.add_argument(
-        "--seed", type=int, default=None, help="Random seed (default: from config)"
-    )
-    sanity_parser.add_argument(
-        "--override",
-        "-O",
-        action="append",
-        metavar="KEY=VALUE",
-        help="Override config values (e.g., -O validation.schedule.interval_steps=100)",
-    )
-    sanity_parser.add_argument(
-        "--resume",
-        type=str,
-        default=None,
-        help=(
-            "Resume from checkpoint: a path, 'auto' (latest; raises if none), "
-            "or 'if-present' (latest, else start fresh — the wall-clock chain spelling)."
-        ),
-    )
+    _add_common_arguments(sanity_parser)
     add_val_batches_argument(sanity_parser)
     sanity_parser.set_defaults(func=sanity_check)

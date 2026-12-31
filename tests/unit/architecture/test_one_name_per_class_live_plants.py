@@ -123,23 +123,6 @@ def test_second_name_joining_an_existing_group_turns_red(
     assert _planted(seeded, "registries", plant, baseline) == {f"{group} <- planted_opt"}
 
 
-def test_factory_class_diverging_from_model_registry_turns_red(inputs: dict[str, Any]) -> None:
-    gens, models = inputs["generators"], inputs["model_registry"]
-    name = next(k for k in sorted(gens) if k in models and gens[k] is models[k]["class"])
-    new = _planted(inputs, "generators", lambda t: t.__setitem__(name, dict))
-    assert new == {f"differs model_factory[{name}]: builtins.dict != {live.qualname(gens[name])}"}
-
-
-def test_factory_only_and_registry_only_names_turn_red(inputs: dict[str, Any]) -> None:
-    gen = next(iter(inputs["generators"].values()))
-    assert "factory_only generator[planted_gen]" in _planted(
-        inputs, "generators", lambda t: t.__setitem__("planted_gen", gen)
-    )
-    assert _planted(
-        inputs, "model_registry", lambda t: t.__setitem__("planted_reg", {"class": dict})
-    ) == {"registry_only [planted_reg]"}
-
-
 def test_degradation_name_in_both_banks_turns_red(inputs: dict[str, Any]) -> None:
     table = inputs["registries"]["degradation"][0]
     name = next(n for n in sorted(table) if n not in inputs["native_degradations"])

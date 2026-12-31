@@ -17,7 +17,6 @@ from __future__ import annotations
 from typing import Any, cast
 
 import torch
-from torch import nn
 
 from spectramr.config.schemas.enums import TrainingModeTypes
 from spectramr.core.volume_layout import from_depth_second, to_depth_second
@@ -138,16 +137,6 @@ class GeoMambaULFInferenceStrategy(BaseInferenceStrategy):
         return UlfUnwarp(cfg).apply(volume, batch)
 
 
-def _resolve_geomamba_ulf_strategy(
-    model: nn.Module,
-    device: torch.device,
-    config: dict[str, Any] | None = None,
-) -> GeoMambaULFInferenceStrategy:
-    """Convenience constructor used by the CLI predict path."""
-    return GeoMambaULFInferenceStrategy(model=model, device=device, config=config)
-
-
 __all__ = [
     "GeoMambaULFInferenceStrategy",
-    "_resolve_geomamba_ulf_strategy",
 ]

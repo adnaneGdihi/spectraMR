@@ -55,7 +55,7 @@ dependencies = [
   "pyyaml>=6",
   "tqdm>=4.67",
   "scipy>=1.17",
-  "spectramr-io==0.1.0",
+  "spectramr-io==0.1.4",
   "pandas>=2.3",
   "openpyxl>=3.1",
   "jaxtyping>=0.3",
@@ -325,24 +325,6 @@ sigpy = ["sigpy>=0.1.26"]
 # they build against a fixed torch ABI and would take this group out of `all`.
 graph = ["torch-geometric>=2.6"]
 
-# ANTs-backed inter-modality co-registration
-# (infrastructure/services/co_registration_service.py) and the ULF/LDM dataset
-# preparation script. Guarded at the service boundary.
-# EXCLUDED FROM `all`: it resolves fine, but it CAPS THE CORE STACK. antspyx
-# 0.6.3 declares `numpy<2.4.0` and `scipy<1.16`; in a resolution that also has
-# to satisfy torch/numba/sigpy, pip's cheapest way out is to move numpy and
-# scipy DOWN under everything else -- measured 2026-08-29, an unconstrained
-# `.[all]` dry run planned numpy 2.5.2 -> 2.3.5 and scipy 1.18.0 -> 1.15.3 and
-# reported no conflict. This is the one group here whose exclusion is about
-# BLAST RADIUS rather than buildability, so it is isolated and installed alone:
-#     pip install -e '.[registration]'
-# Pinned, not ranged: 0.5.3 is the newest release measured to carry a BARE
-# `Requires-Dist: numpy` with no upper bound, and it ships a cp312 manylinux
-# wheel (no ANTs C++ build). Move the pin only after reading the candidate's
-# METADATA and confirming the cap is gone -- a range would let an unmeasured
-# release back in, which is exactly how the cap arrived.
-registration = ["antspyx==0.5.3"]
-
 # Symbolic-regression generator (models/generators/symbolic_regression_wrapper.py),
 # behind a deferred import.
 # Rides in `all`: the Python package installs in one shot (704 kB). PySR does
@@ -565,12 +547,6 @@ profile = [
 #                xformers alone would be fine; the group fails as a unit.
 #   radiomics  - pyradiomics has no cp312 wheel and its C extension fails to
 #                compile ("returned non-zero exit status 1" on _cmatrices.o).
-# The fourth is out for a DIFFERENT reason, and the difference matters — it would
-# resolve, which is precisely why it is dangerous:
-#   registration - antspyx caps the core stack (`numpy<2.4.0`, `scipy<1.16` at
-#                0.6.3). Riding in `all`, it makes downgrading numpy/scipy the
-#                resolver's cheapest solution, silently and with no conflict
-#                reported. Isolated and pinned instead; see the group's comment.
 #
 # `bnb` and `deepspeed` are IN. They were excluded before this change on the
 # assumption that they need a CUDA toolchain at install time; both were built
@@ -581,7 +557,6 @@ profile = [
 # the environment `all` just established:
 #     pip install -e '.[all]'
 #     make install-mamba                               # on a node with nvcc
-#     pip install -e '.[registration]'                 # only if you need ANTs
 all = [
   "spectramr[mri,eda,diffusion,viz,hpo,iqa,eval,quality,topology,encoders,dynamics,sigpy,graph,symbolic,schedulefree,bnb,deepspeed,export,test,qa,docs,profile]",
 ]

@@ -72,5 +72,4 @@ def loss_terms(self, ctx):
 
     val_loss_scalar = val_loss.detach() if isinstance(val_loss, torch.Tensor) else float(val_loss)
     metrics["val_loss"] = val_loss_scalar
-    metrics["g_total_loss"] = val_loss_scalar
     ctx.metrics = metrics

@@ -11,6 +11,8 @@ import warnings
 import numpy as np
 import pytest
 
+from spectramr.data.encodings import read_nifti_geometry
+from spectramr.data.plane_spec.header_layouts import header_layouts
 from spectramr.data.precision import PrecisionPlan, configure_precision
 from tests.unit.data.plane._frozen_twin import twin
 from tests.unit.data.plane.datasets.test_m4raw import assert_same_item
@@ -68,9 +70,30 @@ def test_items_match_the_owner(tmp_path, monkeypatch, mode):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 w = want[i]
-            assert_same_item(got[i], w, exact=True)
+            item = got[i]
+            for name in ("input", "target"):
+                item[name].affine = w[name].affine  # the header's; see the test below
+            assert_same_item(item, w, exact=True)
     finally:
         configure_precision(PrecisionPlan())
+
+
+def test_a_nifti_run_carries_the_affine_of_its_header_and_an_npy_run_none(tmp_path):
+    got = plane_mod.FMRIBoldSeriesDataset(_index(tmp_path), **KW)
+    for i, (name, _, _) in enumerate(SERIES):
+        header = np.eye(4) if name.endswith(".npy") else read_nifti_geometry(tmp_path / name)[1]
+        assert name.endswith(".npy") or not np.allclose(header, np.eye(4))
+        first = got[i]["input"]
+        np.testing.assert_allclose(first.affine, header)
+        first.affine[0, 3] += 7  # one item's change does not reach the next
+        np.testing.assert_allclose(got[i]["input"].affine, header)
+
+
+def test_the_headers_of_the_runs_tell_the_patch_filter_their_layout(tmp_path):
+    got = plane_mod.FMRIBoldSeriesDataset(_index(tmp_path), **KW)
+    layouts = header_layouts(got)
+    assert [one is None for one in layouts] == [n.endswith(".npy") for n, _, _ in SERIES]  # ty: ignore[not-iterable]
+    assert layouts[0][0] == [(6, 5, 4), (6, 5, 4)]  # ty: ignore[not-subscriptable]
 
 
 def test_a_series_that_is_not_4d_raises_as_the_owner(tmp_path):

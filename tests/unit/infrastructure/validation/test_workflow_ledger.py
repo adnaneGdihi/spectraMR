@@ -120,6 +120,8 @@ def test_structural_is_declared_by_exactly_one_strategy() -> None:
             "CertifiedRobustnessStrategy",
             # Radial brain slices, on a body of its own.
             "NonCartesianReconStrategy",
+            # Any solver's items, on a body of its own; the solver's row names the regimes.
+            "SolverItemsStrategy",
         ]
     ), f"structural declarer set changed, update deliberately: {declarers}"
 

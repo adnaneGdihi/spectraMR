@@ -4,6 +4,7 @@ from typing import Any
 
 import torch
 
+from spectramr.core.metrics.guide_gain import GUIDE_GAIN_METRICS
 from spectramr.core.metrics.heldout_ring_judge import HELDOUT_RING_METRICS
 from spectramr.core.metrics.heldout_sampler_judge import SAMPLER_JUDGE_METRICS
 from spectramr.core.metrics.heldout_selector import COMPOSITES
@@ -172,7 +173,13 @@ def _t0_pre_dc_probe_metrics(
 
 #: Dropped names whose pooling-sum columns (``<name>_num`` / ``_den``) the probe still reports.
 _EMITS_SUMS: frozenset[str] = frozenset(
-    {*HELDOUT_RING_METRICS, *COMPOSITES, *SAMPLER_JUDGE_METRICS, *INPUT_NOISE_GAIN_METRICS}
+    {
+        *HELDOUT_RING_METRICS,
+        *COMPOSITES,
+        *SAMPLER_JUDGE_METRICS,
+        *INPUT_NOISE_GAIN_METRICS,
+        *GUIDE_GAIN_METRICS,
+    }
 )
 
 

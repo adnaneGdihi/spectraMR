@@ -8,6 +8,7 @@ import platform
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
+from spectramr.core.native_extension import extension_version
 from spectramr.infrastructure.checkpointing.manifest import (
     DECLARED_NONE,
     UNAVAILABLE,
@@ -77,6 +78,7 @@ def build_manifest(config: Any) -> Manifest:
             "run_id": str(ident["run_id"]),
             "library_versions": {
                 "spectramr": __version__,
+                "spectramr_io": extension_version() or UNAVAILABLE,
                 "torch": str(torch_info.get("version", UNAVAILABLE)),
                 "python": platform.python_version(),
                 "cuda_compiled": str(torch_info.get("cuda_compiled") or "none"),

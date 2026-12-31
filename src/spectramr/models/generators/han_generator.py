@@ -283,32 +283,3 @@ class HANGenerator(nn.Module, IGenerator):
     def num_parameters(self) -> int:
         """Return the total number of parameters."""
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
-
-
-def create_han_generator(
-    in_channels: int = 3,
-    out_channels: int = 3,
-    n_feat: int = 64,
-    n_blocks: int = 8,
-    scale: int = 4,
-) -> HANGenerator:
-    """Factory function to create HAN generator.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output channels
-        n_feat: Number of feature channels
-        n_blocks: Number of HAN blocks
-        scale: Upscaling factor
-
-    Returns:
-        HANGenerator instance
-
-    """
-    return HANGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        n_feat=n_feat,
-        num_blocks=n_blocks,
-        scale=scale,
-    )

@@ -122,19 +122,39 @@ class RestormerBlock(nn.Module):
         return x
 
 
+class _ChannelNorm(nn.Module):
+    """Normalises each pixel over its channels, Restormer's LayerNorm.
+
+    An instance norm subtracts each channel's spatial mean, which erases every spatially
+    constant input: the shift-conditioning maps and the image's own level.
+    """
+
+    def __init__(self, dim: int, bias: bool) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.bias = nn.Parameter(torch.zeros(dim)) if bias else None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Centre, scale and shift with a bias; scale alone without one."""
+        mean = x.mean(dim=1, keepdim=True)
+        scale = (x - mean).square().mean(dim=1, keepdim=True).add(1e-5).rsqrt()
+        weight = self.weight.view(1, -1, 1, 1)
+        if self.bias is None:
+            return x * scale * weight
+        return (x - mean) * scale * weight + self.bias.view(1, -1, 1, 1)
+
+
 class LayerNorm(nn.Module):
-    """Layer normalization with different implementations."""
+    """Restormer's two layer norms: ``WithBias`` and ``BiasFree``."""
 
     def __init__(self, dim: int, LayerNorm_type: str = "WithBias"):
         super().__init__()
-        if LayerNorm_type == "BiasFree":
-            self.body = nn.InstanceNorm2d(dim, affine=False)
-        else:
-            self.body = nn.InstanceNorm2d(dim, affine=True)
+        if LayerNorm_type not in ("WithBias", "BiasFree"):
+            raise ValueError(f"LayerNorm_type must be WithBias or BiasFree; got {LayerNorm_type!r}")
+        self.body = _ChannelNorm(dim, bias=LayerNorm_type == "WithBias")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass through layer normalization."""
-        h, w = x.shape[-2:]
         return self.body(x)
 
 
@@ -408,38 +428,3 @@ class RestormerGenerator(nn.Module, IGenerator):
     def num_parameters(self) -> int:
         """Return the total number of parameters."""
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
-
-
-def create_restormer_generator(
-    in_channels: int = 3,
-    out_channels: int = 3,
-    dim: int = 48,
-    num_blocks: int = 6,
-    num_refinement_blocks: int = 6,
-    heads: int = 8,
-    scale: int = 4,
-) -> RestormerGenerator:
-    """Factory function to create Restormer generator.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output channels
-        dim: Number of feature channels
-        num_blocks: Number of transformer blocks per level
-        num_refinement_blocks: Number of refinement blocks
-        heads: Number of attention heads
-        scale: Upscaling factor
-
-    Returns:
-        RestormerGenerator instance
-
-    """
-    return RestormerGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        dim=dim,
-        num_blocks=num_blocks,
-        num_refinement_blocks=num_refinement_blocks,
-        heads=heads,
-        scale=scale,
-    )

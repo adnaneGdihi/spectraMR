@@ -142,6 +142,7 @@ def test_a_device_chain_is_traced_stage_by_stage_on_the_item_the_view_serves(
         view = _Dataset()
         coil_head = None
         device = torch.device(on)
+        chain = SimpleNamespace(transforms=[])
 
         def stage_tensors(self, item, *, batched=False):
             return {k: item[k].data for k in ("input",)}

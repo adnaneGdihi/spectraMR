@@ -104,13 +104,10 @@ def test_failure_gallery_reads_the_recorders_prediction_key(tmp_path):
     assert res is not None and res.exists()
 
 
-def test_annotated_psnr_uses_the_reference_peak_not_one():
-    """A fixed data_range of 1.0 printed negative dB on magnitude images."""
-    from spectramr.infrastructure.reporting.plotters._comparison_helpers import (
-        _format_metric_str,
-    )
+def test_scored_psnr_uses_the_reference_peak_not_one():
+    """A fixed data_range of 1.0 gave negative dB on magnitude images."""
+    from spectramr.infrastructure.reporting.plotters._comparison_helpers import case_scores
 
     ref = np.full((8, 8), 100.0)
     ref[0, 0] = 50.0
-    text = _format_metric_str(ref + 1.0, ref, show=("psnr",))
-    assert float(text.split()[1]) > 0
+    assert case_scores(ref + 1.0, ref)["psnr"] > 0

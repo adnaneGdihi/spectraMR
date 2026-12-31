@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import torch
@@ -28,6 +29,9 @@ from spectramr.models.losses.registry import create_loss
 from spectramr.models.losses.weights import listed_entry_kwargs
 
 from .base import BaseTrainingStrategy
+from .engine import LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term
 from .jepa_targets import flatten_volume_rows
 from .ssl_views import GLOBAL_SCALE, ProjectionHead, pooled_embedding, random_views
 
@@ -36,13 +40,16 @@ logger = logging.getLogger(__name__)
 _N_VIEWS = 2
 
 
-class ContrastivePretrainingStrategy(BaseTrainingStrategy):
+class ContrastivePretrainingStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """SimCLR NT-Xent on two augmented views of the same image (not co-registered contrasts)."""
 
     inference_requires: ClassVar[str | None] = (
         "It trains a contrastive encoder; there is no reconstruction to write."
     )
     routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"contrastive"})
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "contrastive": "latent_losses",
+    }
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
     #: The value is read from ``training.contrastive.temperature``; a list entry may not set it.
@@ -112,7 +119,7 @@ class ContrastivePretrainingStrategy(BaseTrainingStrategy):
         if saved is not None and self._head is None:
             self._ensure_head(int(saved["net.0.weight"].shape[1]))
 
-    def _nt_xent_loss(
+    def _embed_views(
         self, image: torch.Tensor, generator: torch.Generator | None = None
     ) -> torch.Tensor:
         gen = self.env.generator
@@ -121,16 +128,18 @@ class ContrastivePretrainingStrategy(BaseTrainingStrategy):
         views = random_views(image, _N_VIEWS, tuple(image.shape[-2:]), GLOBAL_SCALE, generator)
         emb = pooled_embedding(gen, views)
         self._ensure_head(emb.shape[1])
-        z = self.call_owned("_head", emb)
+        return self.call_owned("_head", emb)
+
+    def _nt_xent_of(self, z: torch.Tensor) -> torch.Tensor:
         # View-major stacking: row i and i + B share a label, so each anchor has one positive.
-        labels = torch.arange(image.shape[0], device=z.device).repeat(_N_VIEWS)
+        labels = torch.arange(z.shape[0] // _N_VIEWS, device=z.device).repeat(_N_VIEWS)
         return self._nt_xent(z, labels=labels)
 
-    def _compute_losses_impl(
-        self, input_batch: torch.Tensor, target_batch: Any, epoch: int, **kwargs: Any
-    ) -> dict[str, torch.Tensor]:
-        loss = self._nt_xent_loss(input_batch)
-        return {"loss_total": loss, "loss_contrastive": loss.detach()}
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        return Prediction(self._embed_views(prepared.model_input))
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (Term("loss_contrastive", lambda ctx: self._nt_xent_of(ctx.graded.pred), "contrastive"),)
 
     @torch.no_grad()
     def validation_step(
@@ -150,4 +159,4 @@ class ContrastivePretrainingStrategy(BaseTrainingStrategy):
         prepared = validation_prepared_input(self, input_batch.to(self.device, non_blocking=True))
         image = flatten_volume_rows(apply_pre_model(self.adapter_chains, prepared))
         rng = validation_generator("contrastive", 0, image.device)
-        return {"nt_xent": self._nt_xent_loss(image, rng)}
+        return {"nt_xent": self._nt_xent_of(self._embed_views(image, rng))}

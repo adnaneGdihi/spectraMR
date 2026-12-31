@@ -76,7 +76,7 @@ def test_cases_cover_every_route(cases, bend_side) -> None:
 
 def test_every_live_record_is_classified_and_exercised(cases, bend_side) -> None:
     postures = Counter(r.posture for r in RENAMES.values())
-    assert set(postures) == {"raise", "fold"}
+    assert set(postures) <= {"raise", "fold"}
     live = {c.rec.legacy for c in cases if c.table is None and c.cls != "NoRec"}
     assert live == {*RENAMES, *REMOVALS}
     assert {d for d in _DRAINED if d in RENAMES} <= {

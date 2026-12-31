@@ -83,3 +83,23 @@ def test_gradient_flow():
     x_hat, kl, aux = out["reconstruction"], out["kl_override"], out["aux_loss"]
     loss = torch.nn.functional.mse_loss(x_hat, x) + kl + aux
     assert_gradient_flows(model, loss)
+
+
+def test_forward_runs_under_autocast():
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out = _model()(torch.rand(2, 1, 32, 32))
+    assert out["reconstruction"].shape == (2, 1, 32, 32)
+
+
+def test_load_balance_weight_scales_the_auxiliary_term():
+    """The term is about 1 at uniform load, so unweighted it outweighs a 0.1 reconstruction loss."""
+    x = torch.rand(8, 1, 32, 32)
+    aux = []
+    for weight in (1.0, 0.01):
+        torch.manual_seed(0)
+        model = MoEVAE(num_experts=4, latent_dim=16, hidden=32, load_balance_weight=weight)
+        aux.append(float(model(x)["aux_loss"]))
+    assert aux[1] == pytest.approx(0.01 * aux[0], rel=1e-4)
+    assert MoEVAE(hidden=32).load_balance_weight == 0.01
+    with pytest.raises(ValueError, match="load_balance_weight"):
+        MoEVAE(load_balance_weight=-1.0)

@@ -25,7 +25,6 @@ same idiom as ``test_low_rank_sparse_decompose.py``.
 
 from __future__ import annotations
 
-import inspect
 from unittest.mock import patch
 
 import pytest
@@ -38,6 +37,7 @@ from spectramr.infrastructure.training.strategies.qspace_diffusion_strategy impo
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 
 
 def _make_strategy() -> QSpaceDiffusionStrategy:
@@ -45,6 +45,7 @@ def _make_strategy() -> QSpaceDiffusionStrategy:
     s = object.__new__(QSpaceDiffusionStrategy)
     # Class-level knobs are inherited via the class; nothing else is needed
     # because the tested path only reads sh_max_order/lambda_* and the batch.
+    s._last_prediction = torch.zeros(1, 1, 4, 4)
     return s
 
 
@@ -76,18 +77,10 @@ class TestNoSilentFallback:
         with patch.object(
             ReconstructionTrainingStrategy,
             "_compute_losses_impl",
-            return_value=_base_dict(),
+            shared_step_stub(lambda self, **kw: _base_dict()),
         ):
             with pytest.raises(RuntimeError):
                 s._compute_losses_impl(input_batch=batch, epoch=0)
-
-    def test_bare_except_clause_is_gone_from_source(self):
-        # The swallow-and-return-base pattern must not be present.
-        src = inspect.getsource(QSpaceDiffusionStrategy._compute_losses_impl)
-        assert "except Exception" not in src
-        assert "return base" in src  # the guarded early-returns remain
-        # No bare ``except ...: return base`` directly following the SH build.
-        assert "except Exception:\n            return base" not in src
 
 
 class TestRegulariserRuns:
@@ -107,7 +100,7 @@ class TestRegulariserRuns:
         with patch.object(
             ReconstructionTrainingStrategy,
             "_compute_losses_impl",
-            return_value=base_before,
+            shared_step_stub(lambda self, **kw: base_before),
         ):
             out = s._compute_losses_impl(input_batch=batch, epoch=0)
 
@@ -116,6 +109,21 @@ class TestRegulariserRuns:
         assert out["loss_sh_laplace_beltrami"].item() >= 0.0
         # The total absorbed the extra regulariser term.
         assert out["loss_total"].item() != total_before.item()
+
+    def test_the_penalties_reach_the_generator_through_the_prediction(self):
+        s = _make_strategy()
+        n_dir = 15
+        s._last_prediction = torch.randn(1, n_dir, 4, 4, requires_grad=True)
+        batch = {"dwi_signal": torch.randn(1, n_dir, 4, 4), "b_vectors": _unit_bvecs(n_dir)}
+        with patch.object(
+            ReconstructionTrainingStrategy,
+            "_compute_losses_impl",
+            shared_step_stub(lambda self, **kw: _base_dict()),
+        ):
+            out = s._compute_losses_impl(input_batch=batch, epoch=0)
+        out["loss_total"].backward()
+        assert s._last_prediction.grad is not None
+        assert s._last_prediction.grad.abs().sum() > 0
 
     def test_b0_anchor_added_when_m0_map_present(self):
         s = _make_strategy()
@@ -130,10 +138,25 @@ class TestRegulariserRuns:
         with patch.object(
             ReconstructionTrainingStrategy,
             "_compute_losses_impl",
-            return_value=_base_dict(),
+            shared_step_stub(lambda self, **kw: _base_dict()),
         ):
             out = s._compute_losses_impl(input_batch=batch, epoch=0)
         assert "loss_b0_anchor" in out
+
+    def test_b0_anchor_is_zero_for_an_isotropic_signal_equal_to_m0(self):
+        # An isotropic S = M0 has c_00 = M0 / Y_00, so comparing c_00 itself scored 2.54 * M0.
+        s = _make_strategy()
+        n_dir = 15
+        batch = {
+            "dwi_signal": torch.full((1, n_dir, 4, 4), 2.0),
+            "b_vectors": _unit_bvecs(n_dir),
+            "M0_map": torch.full((1, 1, 4, 4), 2.0),
+        }
+        with patch.object(
+            ReconstructionTrainingStrategy, "_compute_losses_impl", shared_step_stub(lambda self, **kw: _base_dict())
+        ):
+            out = s._compute_losses_impl(input_batch=batch, epoch=0)
+        assert out["loss_b0_anchor"].item() < 1e-4
 
 
 class TestDeviceColocation:
@@ -147,28 +170,26 @@ class TestDeviceColocation:
         assert Y.device == bvecs.device
         assert orders.device == bvecs.device
 
-    def test_source_moves_basis_to_signal_device(self):
-        src = inspect.getsource(QSpaceDiffusionStrategy._compute_losses_impl)
-        assert "Y = Y.to(signal.device)" in src
-        assert "orders = orders.to(signal.device)" in src
+
+def test_directions_without_a_signal_to_regularise_raise() -> None:
+    s = _make_strategy()
+    batch = {"b_vectors": _unit_bvecs(15)}
+    stub = shared_step_stub(lambda self, **kw: _base_dict())
+    with (
+        patch.object(ReconstructionTrainingStrategy, "_compute_losses_impl", stub),
+        pytest.raises(ValueError, match="no channel per direction"),
+    ):
+        s._compute_losses_impl(input_batch=batch, epoch=0)
 
 
-class TestDeadBranchRemoved:
-    """#2 — the dead ``base.new_zeros`` branch must be gone."""
-
-    def test_new_zeros_branch_absent(self):
-        src = inspect.getsource(QSpaceDiffusionStrategy._compute_losses_impl)
-        # The dead, type-confused conditional assignment must be gone.
-        assert "base.new_zeros(())" not in src
-        assert 'hasattr(base, "new_zeros")' not in src
-        # The single canonical zero-init line remains, and ``b0_anchor`` is
-        # assigned exactly once at init (no double-assignment overwrite).
-        assert "b0_anchor = torch.zeros((), device=signal.device)" in src
-        init_lines = [
-            ln
-            for ln in src.splitlines()
-            if ln.strip().startswith(
-                "b0_anchor = torch.zeros((), device=signal.device)"
-            )
-        ]
-        assert len(init_lines) == 1
+def test_one_step_fits_the_coefficients_once(monkeypatch) -> None:
+    s = _make_strategy()
+    fits: list[int] = []
+    fit = QSpaceDiffusionStrategy.fit_sh_coefs
+    monkeypatch.setattr(s, "fit_sh_coefs", lambda *a: (fits.append(1), fit(s, *a))[1])
+    batch = {"dwi_signal": torch.randn(1, 15, 4, 4), "b_vectors": _unit_bvecs(15)}
+    stub = shared_step_stub(lambda self, **kw: _base_dict())
+    with patch.object(ReconstructionTrainingStrategy, "_compute_losses_impl", stub):
+        out = s._compute_losses_impl(input_batch=batch, epoch=0)
+    assert {"loss_sh_laplace_beltrami", "loss_sh_sparse_high"} <= set(out)
+    assert fits == [1]

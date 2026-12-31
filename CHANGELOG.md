@@ -7,6 +7,211 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-31
+
+Scanner and patient simulation, scanner files, serving and segmentation join the framework, and training
+strategies run on one step engine with the losses their config declares. The new parts that train on simulated
+patients are wiring: no trained model or real-data result comes with them.
+
+**Upgrading**
+- `spectramr-io==0.1.4` is required (1.4.1 took 0.1.0). Its PyPI wheel is Linux x86_64 only, with CUDA built in; other
+  platforms build its source distribution, which needs a Rust toolchain.
+- A config key that no block knows is refused when the file is loaded. Run `spectramr audit` on your configs first.
+- Every loss a run trains on must be declared by its config; strategies no longer add terms of their own.
+- `spectramr.models.factories` and the unused interfaces listed under Removed are gone. The scripting API is unchanged.
+- The `registration` extra (ANTs) is gone: repeat sessions are registered by `spectramr-io`.
+- Strategies take their losses and metrics from the registries, which changes some numbers, and paired scans on
+  different grids and DICOM folders are read differently. Re-score 1.4.1 runs before comparing them, and do not
+  resume them across this release.
+
+### Added
+- `brain/head` patients (`data.scanner_twin.head`): the outlines of a person from a T1-weighted volume, split into five tissues and scanned by the
+  simulator. `protocols.*.pulse_ms` of a spin echo. A session file's `faults` reach the batch as `fault_strength` and `fault_known`.
+- `spectramr fit-scanner` (`docs/scanner_fit.rst`): from the k-space of a known object back to the field, gradient errors, settings and movement
+  behind it, each with an error bar, as a scanner preset that can be simulated again. A scan world model can propose the object and the settings;
+  the proposals are ranked against the k-space. `infrastructure/physics/differentiable_scan.py` is the scan as a differentiable function.
+- More arms run on several GPUs (`docs/distributed_training.rst`): the multi-parameter mapping strategy and its scan agent under `fsdp` and every
+  `deepspeed` stage, the multi-stage pipeline under `ddp`. `parallel.fsdp.auto_wrap_policy: declared_blocks` shards the submodules a network's class names
+  in `shard_blocks`. Fixed: lesion scores of a distributed run covered rank 0's patients only; under `fsdp` and `deepspeed` each rank validated with batch-norm statistics of its own; `deepspeed` clipped the gradient norm at 1.0
+  when `optimization.gradient.clip` was off, so such runs train differently now; under `fsdp`, `ema.enabled` failed on a network with buffers, and a
+  resume failed with a frozen network or with a 0-d parameter in the EMA shadow.
+- Session files (`docs/session_file.rst`): `spectramr infer --input` serves the universal mapping arms from one HDF5 file per session, and
+  `spectramr session-export` writes them. `infer` and `serve` run a chain of trained stages (`--chain`) and adapt the weights to each input on its own
+  k-space (`--adapt-*`). `serve --save-sessions` keeps what was served, which `data.mixed.session_files` trains on. All off by default.
+- `training.multi_parameter.scan_agent` (`docs/scanner_twin.rst`), all off by default: `visits` (episodes over several visits of a patient whose
+  disease develops), `faults` (the policy is told, or rewarded for estimating, the faults of its scans), `redo` (discard the last scan and take
+  it again), `reward.kspace_weight` and `reward.truth_free` (a reward without true maps); free settings offer `matrix`, `dwell_us`, `slice_mm` and
+  echo trains as lists, and the families `fast_spin_echo`, `balanced_ssfp`, `echo_planar` and `spin_echo_planar`. Wiring only: nothing was trained.
+  Fixed: an echo-planar menu row cost one repetition for each line; it costs one in all.
+- New under `data.scanner_twin`: `published_values: [brain_t1]` (grey and white matter T1 of one 3 T study),
+  `play_memory_gib`, `tracer.agent.permeability`, `protocols.*.sequence: {restore: true}` for a fast spin echo, and `patient_options.rest_unperfused`.
+  A run whose protocols need a blood value (`contrast_minutes`, `asl`, `ivim`) of a tissue that has none is now refused at start; such a tissue
+  counted as unperfused before, which `rest_unperfused: true` states.
+  Fixed there: attributes past the eighth of an HDF5 group that h5py had extended were not read; `asl` needs no arrival time of a tissue without flow.
+  Slices with `profile: shinnar_le_roux` are 1.39 times as bright as before: the library's kernel now has a gain of one.
+- `scan_world_model` with `ScanWorldStrategy` (`training.scan_world`): one decoder-only transformer that predicts any block of a simulated session (tissue, fields, coils, settings, motion, faults, scan, clean image) from the others, so it runs from physics to image and back. Losses `laplace_likelihood`, `mixture_likelihood`, `masked_bce_with_logits`. Wiring only: nothing was trained.
+- `generative_world_model`: `encoder: swin` and `reads_history`; `kspace_gpt`: `rollout` and `condition_on_field`; scan policies: `network.name: patch_transformer`. All off by default.
+- Removed `models/foundation/data_module.py`, a placeholder loader that nothing called; `data.mixed` mixes sources.
+- `data.scanner_twin.scan_record` (off by default): every simulated scan states the strength of 19 faults, whether each is known, and the
+  path of its motion. `faults` is a new entry of `training.multi_parameter.universal.error_outputs`; `scanner_twin_universal` predicts it.
+- More of the simulators in `data.scanner_twin` (`docs/scanner_twin.rst`), all off by default: the receiver, session drift, shims and
+  noise presets of a scanner; the anatomies `thorax`, `female_pelvis` and `hip`; 41 diseases of the trunk, the head, the spine and the
+  joints; `true_shape` of a brain, a lumbar spine, a neck, an abdomen and a prostate; `organ_perfusion`, `contrast_agent` and `through_lesion`;
+  the aorta, the lung arteries or both in a thorax with their diseases (`vessel_physics.great_vessels`). With the new library
+  the images of a `fetus`, a `thorax` and a `connected_body` change, which no experiment uses, and twin runs saved before refuse to resume.
+- `data.scanner_twin.connected_body` takes a `female_pelvis` in `parts`, for the body of a woman. Fixed: with `patient_options.age_years` the parts of one body
+  could have different sexes; all have that of the pelvis now.
+  With the new library the data of the five `scanner_twin_flow4d_*` experiments change by 0.6 to 4 percent, since blood has the
+  velocity it has when it is encoded. Twin runs saved before refuse to resume. A `slice_mm`
+  below 1.2 mm now plays with a stronger `max_grad_mt_m` (80 reaches 0.6 mm) or a longer `pulse_ms`.
+- `data.scanner_twin.connected_body` has a `thorax` for its chest, whose diseases `parts` takes; a `heart` in `parts` takes its place.
+- Options of the finished simulators in `data.scanner_twin` (`docs/scanner_twin.rst`), all off by default: `quantity` and
+  `tracer` items, EEG beside a BOLD run, rodents, connected bodies, label volumes, implants, blood products and iron, crossing
+  fibres, published values, spin physics (exchange, blood history, motion in a readout), full RF pulses, 14 more sequence
+  families, coupled coils, prescan, Halbach magnets, sequence limits, diseased vessels, cerebrospinal fluid.
+  The library's corrected physics changes the data of 29 of the 95 twin experiments
+  without a new option set, and twin runs saved before refuse to resume.
+- `scanner_twin.cine.wall_history`: muscle that moves through the slice of a cine is brighter. Off by default; it overshoots real scans.
+- `scanner_twin.head_height_cv`: a spread of the height of simulated brains, off by default. The measured 0.05 is from
+  men of 20 to 30 years only. It is refused where no slice off the reference is served.
+- `scanner_twin.physiology.filling` (`one_wave`, `early_and_atrial`) and `target_phase` (`end_diastole`, `gate`):
+  a gated scan of a heart with physiological filling has the state at the gate as its target; an end-diastolic
+  target is refused with it. Arms that set neither keep their items.
+- **Model bundles.** `spectramr bundle pack|verify|infer` packs a checkpoint with its resolved config,
+  required card fields and checksums into one versioned local folder, and runs inference from it
+  (`docs/model_bundle.rst`). Checkpoints now record the `spectramr_io` version.
+- **Segmentation.** `SegmentationStrategy` trains a label map from paired NIfTI files, `spectramr infer`
+  writes it on the input's grid, and `validation.scoring.downstream_segmentation` scores another arm's
+  validation images with that checkpoint (`docs/segmentation.rst`).
+- `data.processing.normalization_type: as_stored` keeps images as written, label maps included.
+- The `soft_dice_labels` loss.
+- `label_measures: true` on an output channel of `data.modes.infer`: `infer` writes the volume, surface
+  and extents of every label beside the label map (`docs/segmentation.rst`).
+- **`spectramr serve`.** Reconstructs MRD (ISMRMRD) streams with a checkpoint or zero-filled
+  (`docs/serve.rst`); **`spectramr view`** opens result volumes in ITK-SNAP or FSLeyes. Research
+  use only; not tested on a scanner.
+- **Scanner and patient twin.** `data.dataset_type: scanner_twin` trains on simulated scans of virtual
+  patients, from 6 mT to 11.7 T, with Pulseq or closed-form sequences (`docs/scanner_twin.rst`).
+- Simulated 4-D flow takes branching vessels, moving walls, turbulence, reversing flow, scans over real beats
+  and a patient that moves (`scanner_twin.phase_contrast`: `vessel_physics`, `speeds.*.reversal_cm_s`, `views`).
+- `vessel_physics.sex: male | female | drawn` gives the iliac arteries of an abdomen the calibres of that sex; unset, those of men.
+- **`spectramr stress-test`.** Scores a trained image model under chosen fields, sequences, noise and
+  scanner errors on the same SIMULATED patients, beside zero-filled and SENSE (`docs/stress_test.rst`).
+- `scanner_twin.r2_prime: published | assumed` gives every tissue of any anatomy its reversible dephasing in
+  every scan, not in a series only; off by default. Needs `spectramr_io.tissue_dephasing`.
+- The scanner twin takes `scanner_twin.phase_encode_axis: -1`, `scanners.*.line_pattern: equispaced`
+  and `coils.map_phase: first_coil`.
+- The scanner twin scans a beating heart: `item: cine` (real time, prospectively or retrospectively
+  gated), `heart_function`, irregular rhythms, missed and false triggers, `gate_ms`, and class maps with
+  the true ejection fraction as targets; `cine.method: stepped` for 64 mT scanners with B0 across; `cine.inflow` for fresh blood in the slice. `physiology.breath_s`,
+  `rr_ms` and `beat_start` set the ranges of breath and beat, `blood_flow.phase` the part of the beat a target shows. `training.segmentation.fold_frames` and the
+  `absent_classes` option of `soft_dice_labels` train on them.
+- **ASL, MT, CEST and temperature fits from a config.** `asl_cbf`, `asl_buxton`, `mtr`, `mtsat`, `wassr`,
+  `cest_asym`, `cest_lorentzian` and `prf_temperature` run on `data.dataset_type: quantitative`, alone and
+  in the `input_fit` seat. New: `acquisition_metadata` fields `PLD`, `LD`, `asl_label`, `offset_ppm`
+  and `mt_state`, per-record delays, labels and offsets, the input maps `m0`, `shift` and `drift_reference`,
+  `quantitative.input_holds` for signed and complex images, and `drift_order`, which takes the field drift
+  off a temperature (`docs/classical_recon.rst`).
+- **Change sensitivity.** `validation.scoring.change_probe` injects a known change between two real
+  repetitions; the `change_*` metrics report the share an arm shows, the smallest change it can
+  detect, and the bound that coil noise sets. `pair_*` score a pair reconstructed difference first.
+- **Reconstruction with an earlier scan.** `training.ssdu.earlier_scan` with the `earlier_scan_unrolled` model
+  reconstructs a new scan with the patient's earlier one; `change_probe.earlier_visit: full` scores it.
+  `earlier_scan.scans: 2` with `earlier_visit: full_mean` averages two earlier scans.
+- The `unit_gain` loss, which penalises the share of an injected change a network loses.
+- **`spectramr analyse`.** Runs an ordered list of `spectramr_io` analyses from one YAML: functional and
+  diffusion MRI, elastography, clean-up, registration, templates, labels, measurements, sequence
+  estimates and RF pulses, with a provenance record (`docs/analyse.rst`). Research use only.
+- **Clean-up, fMRI and template steps** under `data.processing.transforms`: `n4_bias_correction`,
+  `gibbs_unringing`, `deface`, `susceptibility_unwarp`, `diffusion_motion_correction`,
+  `series_motion_correction`, `slice_timing_correction`, `spatial_smoothing` and
+  `normalise_to_template`. They run on the device of the chain, in training, validation and inference.
+  A loader build runs none of their fits.
+- **Scanner files.** `data.modes.infer.output.format: dicom` writes predictions as derived DICOM
+  series, marked not for clinical use. `spectramr infer` takes DICOM, Bruker, Philips, GE, TWIX and
+  ISMRMRD files, `spectramr import-scans` turns vendor files into a training set, and `data.scan_import`
+  declares how (`docs/scanner_files.rst`). DICOM is never converted: every image arm reads it where it
+  lies, and `import-scans` refuses it. No real Bruker, Philips or GE file has been read.
+- `data.modes.infer.output.dicom_identity: none | source`: a DICOM output copies nothing that identifies
+  the patient unless `source` is set. Outputs of DICOM inputs are then numbered, and the key to the numbers
+  is written beside the output folder.
+- `canonical_orientation` under `data.processing.transforms` turns every image and label to RAS+, so a
+  scan is one array as DICOM and as any NIfTI file, and `spectramr infer` takes both. An arm without it
+  refuses the file type it was not trained on.
+- `data.caching.header_budget_mb`: how much of the file headers the readers keep, for training on many
+  DICOM folders.
+- The audit writes the sequence of every `data.scanner_twin` protocol and checks `data.scan_import`, so a
+  value the run would refuse fails before the launch.
+- The scanner twin plays `protocols.*.family: radial` and `spiral` (`docs/scanner_twin.rst`).
+
+### Changed
+- `data.scanner_twin`: a protocol whose echo or repetition time leaves no room for its gradients is refused when the scanner is made, with the
+  protocol, the anatomy and the matrix, and no longer at the first item. `item: phase_contrast` and `quantity` are checked by the audit alone.
+- A config key that no block knows is refused when the file is loaded, with the closest known name. 86 keys of old
+  configs that nothing reads still load without effect (`DEAD_KEYS` on their block). Before, 42 blocks dropped any
+  unknown key without a message.
+- Simulated brains lose signal by the published T2' (`scanner_twin.r2_prime: published`) unless told otherwise, where a run has
+  brains alone, a gradient echo and fields from 0.5 to 7 T; `off` gives the scans of before.
+- The head of a simulated fMRI run moves as measured in adults unless `functional.nuisance.motion.kind` says otherwise. The sizes
+  `walk_*` and `jerk_*` need `kind: walk`.
+- Ten scanner twin arms with scanner errors set `ideal_spoiling` for their spin echoes, and `scanner_twin_volume_abdomen` and
+  `scanner_twin_volume_grown_lesion` set `patient_field: tissue`. Their items differ from before, and runs do not resume across it.
+- `spectramr infer` of a cascaded diffusion model draws with the seed of validation, so it gives the sample validation scored.
+- `scanner_twin_heart`, `scanner_twin_heart_flow` and `scanner_twin_heart_gate` set `snr0` 70, not 6, as measured in 13
+  people at 3 T: their items hold less noise, so results from before are not comparable.
+- `val_divergence_normalised` of a flow volume is scored over the voxels whose neighbours along every axis are in the
+  lumen: at walls and cut ends the true velocity has a step. Values of earlier runs are not comparable.
+- 4-D flow items of an artery with moving walls have no `outlet_mask`, and so no `val_mass_conservation`: its walls take
+  up blood. `metrics.best_metric_name` that names it for a vessel that loses blood is refused.
+- **BOLD runs of the scanner twin use the measured T2\*** (`spectramr_io` #367): 60 ms in cortex at 3 T where it was
+  78 ms. The input and target of the three `scanner_twin_bold_*` arms change by 5 to 9 % (rms), so scores from before
+  and after do not compare. A run below 0.5 T or above 7 T is refused, because no T2* was measured there.
+- `spectramr-io` moves from 0.1.0 to 0.1.4.
+- `dataset_type: fmri` serves the affine of the NIfTI header instead of the identity.
+- **Paired scans on different grids are laid over each other by their positions.** The chain dropped the
+  positions first, so such a pair was matched by voxel index and showed different anatomy. A pair that
+  overlaps by less than half, or of which one file has no affine, is now refused; `register_to_reference`
+  aligns scans of two scanners. The four `exp_privileged_learning*` arms declare it. Their earlier
+  results, and those of any pair on two grids, are not comparable. Pairs on one grid are unchanged.
+- `data.resample` with `strategy: isotropic` now resamples to the declared spacing; it had no effect.
+- Records of `dataset_type: nifti` that name a `target_path` are refused: the target was never served. Two
+  images count as one grid when no corner lies further apart than a twentieth of a voxel, in every step.
+- `brain_extraction` and `register_to_reference` change every name of an image: `image` and `kspace` of
+  a NIfTI sample now follow `input`, which alone was cleared or moved before.
+- The options of `brain_extraction` and `register_to_reference` are part of the transform signature, so
+  a checkpoint trained with either holds an older one. It is refused under
+  `data.modes.infer.strict_train_parity: true`, and an OOD gate with the older signature is refused
+  always: fit the gate again. Checkpoints of other chains are not affected.
+- **`data.dataset_type: dicom` serves `(1, x, y, z)` with a RAS affine, as NIfTI does.** It served
+  slices before rows, with an affine that said otherwise, so runs trained on DICOM folders before are
+  not comparable with new ones, and their checkpoints should be trained again.
+- **`data.dataset_type: quantitative` reads a DICOM folder of a map or contrast the same way**, as
+  `(1, x, y, z)` and no longer `(1, slice, row, column)`. Earlier results on such folders are transposed.
+- `dataset_type: dicom` also reads pairs, single slices, one volume of a folder of several, and
+  node-local copies, and `spectramr infer` reads its folders where they lie.
+  `docs/examples/ulf_paired_b_ref_nafnet_dicom.yaml` trains on DICOM.
+- Validation previews show evenly spaced slices with anatomy, not the first ones. `hfen` leaves out slices of air, so its
+  values on volumes that have such slices are not comparable with earlier ones.
+
+### Fixed
+- `model_type: lesion_growth_prior_3d` is accepted: the model was registered but missing from `model_names.json`.
+- `build_nist_mrf_manifest.py` gives every scan session of a person the same `subject_id`. Each session had its own, so a split could put one person in both training and validation. Rebuild `nist_mrf_qmaps.json`; results from the old list are not comparable.
+- On the device chain, `brain_extraction` after `register_to_reference` read the affine from before the
+  registration.
+- A Pulseq file of the scanner twin that is not Cartesian is gridded again; it raised a `TypeError`.
+  The image outside its circular field of view is now 0.
+
+### Removed
+- Interfaces and base classes that nothing in the package subclassed or annotated with. From `spectramr.domain.interfaces`:
+  `IDiffusionModel`, `IDiffusionProcess`, `ITransformer` and the modules `dataset_interfaces`, `diffusion_process`,
+  `model_card_interface` and `models`. Also `spectramr.domain.training`, `BasePatchGAN` and `BaseUNetGenerator`
+  from `spectramr.models.base`, the generator protocols other than `IGeneratorProtocol`, `IConformalCalibrator`,
+  `ISLATEcoder`, `ISLATDecoder`, both `ILoss` protocols,
+  `IConfigurationService`, `ITrainableEntity`, `ITrainingState` and the other unused `I*` contracts.
+- `spectramr.models.factories` (`ModelFactory`, `get_model_factory`). The builders construct a registered model through
+  `spectramr.models.construction.construct`: `construct_generator(name, ...)` and `construct_discriminator(name, ...)`.
+- The `registration` extra (`antspyx`).
+
 ## [1.4.1] - 2026-12-24
 
 **`spectramr-io` is now the only data source.** Every training, validation and inference run reads,
@@ -756,7 +961,8 @@ or torchio data path left and no fallback: if `spectramr-io` is missing, `spectr
      return 404, so the 200s here mean something. The `[0.1.0]` heading date above
      and `date-released` in CITATION.cff are two further declarations of the same
      day, and nothing reconciles the three; change them together. -->
-[Unreleased]: https://github.com/adnaneGdihi/spectramr/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/adnaneGdihi/spectramr/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/adnaneGdihi/spectramr/releases/tag/v1.5.0
 [1.4.1]: https://github.com/adnaneGdihi/spectramr/releases/tag/v1.4.1
 [1.4.0]: https://github.com/adnaneGdihi/spectramr/releases/tag/v1.4.0
 [1.3.3]: https://github.com/adnaneGdihi/spectramr/releases/tag/v1.3.3

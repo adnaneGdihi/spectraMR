@@ -18,7 +18,9 @@ from torch import nn
 from spectramr.infrastructure.training.strategies.bloch_synth_strategy import (
     _IntensitySoftSegmenter,
 )
-from spectramr.models.losses.weights import canonical_loss_name
+from spectramr.infrastructure.training.strategies.engine.inline_objective import FoldedImageLosses
+from spectramr.models.losses.computers.base import LossOutput
+from spectramr.models.losses.weights import LossWeightTable, canonical_loss_name
 
 #: Losses whose second argument is the source image, not the target.
 SOURCE_ANCHORED = frozenset({"segmentation_equivariance", "gradient_domain_consistency"})
@@ -70,3 +72,28 @@ def split_image_losses(
             module = _WithContext(module, {"segmenter": segmenter})
         anchored[name] = module
     return paired, anchored
+
+
+class PairedAndAnchoredLosses(FoldedImageLosses):
+    """The declared losses on (HF estimate, HF target), then the anchored ones on (estimate, ULF)."""
+
+    def __init__(
+        self, table: LossWeightTable, scheduled: dict[str, float], anchored: dict[str, Any]
+    ) -> None:
+        super().__init__(table, scheduled)
+        self._anchored = anchored
+
+    def compute(  # type: ignore[override]
+        self, pred: torch.Tensor, target: torch.Tensor | None, *, measured_image: Any, **kwargs: Any
+    ) -> LossOutput:
+        if (paired := kwargs["losses_dict"]) and target is None:
+            raise ValueError(
+                f"losses.image_losses {sorted(paired)} compare against the HF target, "
+                "but this batch has none."
+            )
+        graded = super().compute(pred, target, **kwargs)
+        anchored = super().compute(pred, measured_image, **{**kwargs, "losses_dict": self._anchored})
+        return LossOutput(
+            total=graded.total + anchored.total,
+            components={**graded.components, **anchored.components},
+        )

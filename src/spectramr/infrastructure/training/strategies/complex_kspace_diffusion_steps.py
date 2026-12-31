@@ -1,14 +1,16 @@
-"""Loss body of ComplexKspaceDiffusionStrategy, moved out of the class file."""
+"""Step inputs of ComplexKspaceDiffusionStrategy."""
 
 from __future__ import annotations
 
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.physics.fft_ops import ifft2c
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+
+from .engine import PreparedInputs
 
 
 def flat_rows(x: torch.Tensor) -> torch.Tensor:
@@ -36,14 +38,9 @@ def measurement_scale(y: torch.Tensor, floor: float = 1e-8) -> torch.Tensor:
     return rss.flatten(1).amax(dim=1).clamp_min(floor).view(-1, 1, 1, 1)
 
 
-def complex_kspace_losses(
-    self: Any,
-    input_batch: Any = None,
-    target_batch: Any = None,
-    epoch: int = 0,
-    **kwargs: Any,
-) -> dict[str, torch.Tensor]:
-    batch = self._resolve_legacy_batch(input_batch, kwargs)
+def complex_kspace_inputs(self: Any, step: TrainingStepInput) -> PreparedInputs:
+    """``k_t`` of the scaled full k-space; the drawn noise is what the net is graded on."""
+    batch = self._resolve_legacy_batch(step.input_batch, step.extras)
     gen = getattr(self.env, "generator", None)
     k0 = read_batch_field(batch, "target")
     y = read_batch_field(batch, "input")
@@ -73,6 +70,4 @@ def complex_kspace_losses(
             ),
         },
     )
-    eps_hat = self._call_generator(gen, x_t, t)
-    loss = F.mse_loss(eps_hat, eps)
-    return {"loss_total": loss, "loss_eps_kspace": loss.detach()}
+    return PreparedInputs(x_t, batch_context={"gen": gen, "t": t, "target": eps})

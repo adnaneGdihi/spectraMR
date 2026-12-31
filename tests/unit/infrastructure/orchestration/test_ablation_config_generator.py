@@ -239,17 +239,26 @@ def test_missing_base_config_raises_file_not_found(tmp_path: Path) -> None:
         )
 
 
-def test_legacy_axis_path_lands_on_canonical_key(tmp_path: Path) -> None:
-    """A retired axis spelling is applied to the canonical key; the legacy leaf never survives."""
-    base = tmp_path / "base.yaml"
-    base.write_text(yaml.safe_dump({"data": {"batch_size": 4}, "training": {"output_dir": "x"}}))
+def test_legacy_axis_path_is_never_rewritten(tmp_path: Path) -> None:
+    """A retired axis spelling fails: on a canonical base at once, on a legacy base at load."""
+    from spectramr.config.settings import TrainingSettings
+
     axes = [AblationAxisSchema(config_path="data.batch_size", values=[2, 8])]
+    base = tmp_path / "base.yaml"
+    base.write_text(yaml.safe_dump({"data": {"loader": {"batch_size": 4}}}))
+    with pytest.raises(KeyError, match=r"data\.batch_size"):
+        AblationConfigGenerator.generate(
+            base_config_path=str(base), axes=axes, output_dir=str(tmp_path / "out")
+        )
+
+    base.write_text(yaml.safe_dump({"config_version": "1.0", "data": {"batch_size": 4}}))
     paths = AblationConfigGenerator.generate(
         base_config_path=str(base), axes=axes, output_dir=str(tmp_path / "out")
     )
-    arms = _load_generated(paths)
-    assert sorted(a["data"]["loader"]["batch_size"] for a in arms) == [2, 8]
-    assert all("batch_size" not in a["data"] for a in arms)
+    assert [a["data"] for a in _load_generated(paths)] == [{"batch_size": 2}, {"batch_size": 8}]
+    for path in paths:
+        with pytest.raises(ValueError, match=r"renamed to `data\.loader\.batch_size`"):
+            TrainingSettings.from_yaml(path)
 
 
 def test_invalid_axis_path_raises_key_error(tmp_path: Path) -> None:

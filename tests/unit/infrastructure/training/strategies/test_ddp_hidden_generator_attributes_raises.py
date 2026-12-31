@@ -11,6 +11,7 @@ import tempfile
 from types import SimpleNamespace
 
 import pytest
+from tests.utils.weight_table_stub import declared
 
 torch = pytest.importorskip("torch")
 
@@ -88,6 +89,12 @@ class _KNet(_Linear):
         return self.conv(k_t)
 
 
+def _loop_state():
+    from spectramr.infrastructure.training.loop_state import LoopState
+
+    return LoopState()
+
+
 def _check_padnet_predict_q_maps_refuses_wrapper(rank: int) -> None:
     from spectramr.domain.exceptions import ConfigurationError
     from spectramr.infrastructure.training.strategies.padnet_strategy import (
@@ -96,7 +103,8 @@ def _check_padnet_predict_q_maps_refuses_wrapper(rank: int) -> None:
 
     s = object.__new__(PaDNetTrainingStrategy)
     s.config = _DDP_CONFIG
-    s.env = SimpleNamespace(generator=_ddp(_PadNet()))
+    s.env = SimpleNamespace(generator=_ddp(_PadNet()), losses=None)
+    s.loop_state, s.physics_loss = _loop_state(), None
     x = torch.randn(1, 1, 4, 4)
     with pytest.raises(ConfigurationError, match="outside the wrapped forward"):
         s._compute_losses_impl(x, x, 0, batch={"tr": 1.0, "te": 0.01})
@@ -104,12 +112,17 @@ def _check_padnet_predict_q_maps_refuses_wrapper(rank: int) -> None:
 
 def _check_disentangled_vae_refuses_wrapper(rank: int) -> None:
     from spectramr.domain.exceptions import ConfigurationError
+    from spectramr.infrastructure.training.loop_state import LoopState
     from spectramr.infrastructure.training.strategies.disentangled_vae_strategy import (
         DisentangledVAETrainingStrategy,
     )
 
     s = object.__new__(DisentangledVAETrainingStrategy)
-    s.config = _DDP_CONFIG
+    s.config, s.loop_state = _DDP_CONFIG, LoopState()
+    s._term_weights = {"w_translation": 1.0, "w_anatomy": 1.0, "w_perceptual": 0.0}
+    s._physics = SimpleNamespace(
+        has_physics=True, source="x", vectors=lambda *a: (torch.zeros(1, 4), torch.zeros(1, 4))
+    )
     s.env = SimpleNamespace(generator=_ddp(_VAENet()), losses={})
     x = torch.rand(1, 1, 4, 4)
     with pytest.raises(ConfigurationError, match="outside the wrapped forward"):
@@ -125,6 +138,7 @@ def _check_physics_coordinate_sampling_reaches_wrapper(rank: int) -> None:
     s = object.__new__(PhysicsDrivenTrainingStrategy)
     s.device = torch.device("cpu")
     s._b0_simulator = None
+    s.config = _DDP_CONFIG  # ty: ignore[invalid-assignment]
     s.env = SimpleNamespace(generator=_ddp(net))
     s._generate_predictions(torch.rand(1, 1, 4, 4), {}, {})
     assert net.received_query_coords, "use_coordinate_sampling was not seen through DDP"
@@ -144,15 +158,16 @@ def _check_cross_contrast_contrast_idx_gated_by_inner(rank: int) -> None:
     )
 
     s = object.__new__(CrossContrastKspaceDiffusionStrategy)
-    s.env = SimpleNamespace(generator=_ddp(_KNet()))
+    s.env = SimpleNamespace(generator=_ddp(_KNet()), losses=None)
+    losses = declared(bridge_destination=1.0, bridge_residual=1.0)
+    s.loop_state, s.config = _loop_state(), SimpleNamespace(losses=losses)
+    s.device = torch.device("cpu")
     s.forward_corrupt = lambda k_src, k_dst, t: k_src
     s.alpha_schedule = lambda t: torch.sigmoid(t)
-    s.lambda_destination = 1.0
-    s.lambda_residual = 1.0
     s._declare_model_input = lambda *a, **k: None
     k = torch.rand(1, 1, 4, 4)
     out = s._compute_losses_impl(None, None, 0, batch={"kspace_source": k, "kspace_target": k})
-    assert "loss_total" in out
+    assert "g_total_loss" in out
 
 
 SCENARIOS = {

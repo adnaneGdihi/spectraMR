@@ -8,7 +8,7 @@ low-pass forward operator (``ulf_degrade``) and ``y_ulf`` is the 0.1T source ima
 
 Self-contained, composing existing primitives:
 - prior training = DDPM eps-matching on the high-field TARGET (reuses
-  ``make_alphas_cumprod`` / ``q_sample`` from the field-guided-diffusion strategy);
+  ``make_alphas_cumprod`` / ``q_sample`` from :mod:`.eps_matching`);
 - score net = ``FieldGuidedScoreUNet`` with ``cond_channels=0`` (unconditional of the
   source — the source enters ONLY through the DPS likelihood, never as a network
   input, so the measurement-consistency term is the sole ULF coupling, anti-facade);
@@ -31,33 +31,9 @@ from typing import Any, ClassVar
 
 import torch
 
-from .field_guided_diffusion_strategy import make_alphas_cumprod, q_sample
+from .eps_matching import EpsMatchingObjectiveMixin, make_alphas_cumprod
 from .reconstruction import ReconstructionTrainingStrategy
 from .ulf_lowpass_operator import UlfLowpassOperator, build_ulf_lowpass_operator
-
-
-def compute_ulf_dps_loss(
-    model: Any,
-    batch: dict[str, Any],
-    *,
-    alphas_cumprod: torch.Tensor,
-) -> dict[str, torch.Tensor]:
-    """DDPM eps-matching on the high-field target (the learned prior)."""
-    x0 = batch["target"]
-    b_t = batch["field_strength_target"]
-    bsz = x0.shape[0]
-    timesteps = alphas_cumprod.shape[0]
-    t = torch.randint(0, timesteps, (bsz,), device=x0.device)
-    noise = torch.randn_like(x0)
-    x_t = q_sample(x0, t, noise, alphas_cumprod)
-    # cond_channels=0 => no SOURCE conditioning; the prior is over high-field images.
-    # contrast_id is NOT source leakage — it conditions the prior on WHICH contrast to
-    # synthesize (p(x_HF | field, contrast)); the widened score net uses it only when
-    # use_contrast_conditioning is on, else ignores it (raises if on but absent, #15).
-    # Shared by GenerativeRefinerStrategy training, so this one edit threads both arms.
-    eps = model(x_t, timesteps=t, field_strength=b_t, contrast_id=batch.get("contrast_id"))
-    loss = torch.mean((eps - noise) ** 2)
-    return {"loss_total": loss, "loss_eps": loss}
 
 
 def ulf_dps_sample(
@@ -134,10 +110,8 @@ def ulf_dps_sample(
     return x.detach().clamp(0.0, 1.0)
 
 
-class UlfDpsStrategy(ReconstructionTrainingStrategy):
+class UlfDpsStrategy(EpsMatchingObjectiveMixin, ReconstructionTrainingStrategy):
     """Train a high-field diffusion prior; sample with ULF-consistent DPS (B-2.2)."""
-
-    reads_raw_batch_target = True
 
     capabilities = replace(
         ReconstructionTrainingStrategy.capabilities, paradigm="ulf_dps", workflows=None
@@ -168,22 +142,6 @@ class UlfDpsStrategy(ReconstructionTrainingStrategy):
             )
             self._acp_cache[key] = acp
         return acp
-
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "UlfDpsStrategy requires a mapping batch (dict/TrainingBatch) from the mrixfields dataset; "
-                f"got {type(batch)!r}."
-            )
-        acp = self._alphas_cumprod(batch["target"].device, batch["target"].dtype)
-        return compute_ulf_dps_loss(self.env.generator, batch, alphas_cumprod=acp)
 
     def validation_step(
         self,

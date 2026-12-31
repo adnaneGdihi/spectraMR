@@ -11,6 +11,8 @@ All tests run on CPU with tiny models so no GPU is required.
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 
@@ -269,3 +271,33 @@ def test_the_default_resnet_dims_are_all_declared_by_the_constructor() -> None:
     gen_cls = get_model_class("cyclegan_generator")
     kept = declared_constructor_kwargs(gen_cls, _RESNET, site="test")
     assert set(kept) == set(_RESNET)
+
+
+@pytest.mark.unit
+def test_cache_reads_a_shared_checkpoint_once(tmp_path, monkeypatch):
+    """Two StarGAN targets of one file share the networks and match an uncached load."""
+    ckpt = _make_stargan_ckpt(tmp_path)
+    reads = []
+    real_load = torch.load
+    monkeypatch.setattr(torch, "load", lambda *a, **k: reads.append(1) or real_load(*a, **k))
+    load = partial(load_baseline_generator, "stargan_v2", ckpt, "cpu", stargan_kwargs=_STARGAN_TINY)
+    cache: dict = {}
+    shared = [load(target_domain=d, cache=cache) for d in (0, 7)]
+    assert len(reads) == 1
+    fresh = load(target_domain=7)
+    x = torch.randn(1, 1, 32, 32)
+    with torch.no_grad():
+        torch.testing.assert_close(shared[1].forward(x), fresh.forward(x))
+        assert not torch.equal(shared[0].forward(x), shared[1].forward(x))
+
+
+@pytest.mark.unit
+def test_cache_holds_only_the_latest_checkpoint(tmp_path):
+    cache: dict = {}
+    resnet, _ = _make_resnet_ckpt(tmp_path)
+    load_baseline_generator("cut", resnet, "cpu", resnet_kwargs=_RESNET_TINY, cache=cache)
+    stargan = _make_stargan_ckpt(tmp_path)
+    load_baseline_generator(
+        "stargan_v2", stargan, "cpu", target_domain=0, stargan_kwargs=_STARGAN_TINY, cache=cache
+    )
+    assert [key[1] for key in cache] == [stargan]

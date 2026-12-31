@@ -280,7 +280,6 @@ class DifferentiableULFForwardOperator(nn.Module):
     - SphericalHarmonics → GNL displacement basis
     - B0MapSimulator → concomitant field generation
     - TimeSegmentedNUFFT → temporal integration
-    - NoiseSimulator → thermal baseline
 
     Args:
         b0_target: Target field strength in Tesla. Default: 0.064.

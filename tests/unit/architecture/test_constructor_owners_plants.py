@@ -59,8 +59,6 @@ PER_RULE = {
     "device_manager": "from spectramr.infrastructure.services.device_manager import DeviceManager\n"
     "def f():\n    return DeviceManager()\n",
     "open_tensorboard": "def f(svc):\n    return svc.open_tensorboard('x')\n",
-    "model_factory": "from spectramr.models.factories.model_factory import ModelFactory\n"
-    "def f():\n    return ModelFactory()\n",
 }
 # Run-scoped components (``_constructor_owner_table_run.py``): one direct call each.
 _TB = "spectramr.infrastructure.training.builders."

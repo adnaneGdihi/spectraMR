@@ -10,7 +10,6 @@ from spectramr.core.metrics.scalar_transfer import fuse_to_host
 from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.training.sampler_sweep import SweepFacts, swept_steps
 from spectramr.infrastructure.training.strategies.diffusion.validation_keys import (
-    _POSTERIOR_RECON_SAMPLERS,
     _SAMPLER_STEP_PARAM_NAMES,
 )
 from spectramr.infrastructure.training.strategies.mixins.utils import masked_measurement
@@ -130,14 +129,15 @@ def sampler_sweep_facts(self) -> SweepFacts:
         if hasattr(gen, "sample"):
             params = inspect.signature(gen.sample).parameters
             consumer = next((n for n in _SAMPLER_STEP_PARAM_NAMES if n in params), None)
-    elif self._pixel_epsilon is True:
+        else:
+            consumer = "latent_epsilon_ddim"
+            max_nfe = None if horizon is None else horizon - 1
+    elif self._validates_through_pixel_chain(gen):
         consumer = "pixel_epsilon_ddim"
         # steps >= horizon switches to the ancestral DDPM step, a different sampler.
         max_nfe = None if horizon is None else horizon - 1
     else:
-        diff = self.config.training.diffusion if self.config.training is not None else None
-        sampler = str(getattr(diff, "inference_sampler", "") or "").lower()
-        posterior = sampler in _POSTERIOR_RECON_SAMPLERS and hasattr(gen, "sample")
+        posterior = self._posterior_sampler_declared() and hasattr(gen, "sample")
         if not posterior and hasattr(gen, "multistep_inference"):
             consumer = "multistep_inference"
     return SweepFacts(step_consumer=consumer, deterministic=deterministic, max_nfe=max_nfe)

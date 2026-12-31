@@ -19,6 +19,7 @@ from spectramr.infrastructure.training.strategies.scas_strategy import (
     SCASStrategy,
     ScoutHypernet,
 )
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 
 W = 16
 
@@ -63,7 +64,7 @@ def captured(monkeypatch):
         seen["val_input"] = input_batch
         return input_batch
 
-    monkeypatch.setattr(recon_mod.ReconstructionTrainingStrategy, "_compute_losses_impl", _loss)
+    monkeypatch.setattr(recon_mod.ReconstructionTrainingStrategy, "_compute_losses_impl", shared_step_stub(_loss))
     monkeypatch.setattr(recon_mod.ReconstructionTrainingStrategy, "_validation_forward", _val)
     return seen
 
@@ -176,7 +177,7 @@ def test_reconstruction_loss_alone_trains_the_scout_encoder(monkeypatch) -> None
     monkeypatch.setattr(
         recon_mod.ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        lambda self, *, input_batch=None, **kw: {"g_total_loss": input_batch.pow(2).sum()},
+        shared_step_stub(lambda self, *, input_batch=None, **kw: {"g_total_loss": input_batch.pow(2).sum()}),
     )
     s = _strategy()
     s._adaptive_cfg.density_penalty_lambda = 0.0

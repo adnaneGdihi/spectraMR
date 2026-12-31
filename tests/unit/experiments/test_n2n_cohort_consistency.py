@@ -997,3 +997,25 @@ def test_arm_reads_the_slice_chunked_tree(arm: Path) -> None:
 def test_slicechunked_predicate_rejects_planted_violation(source: dict, expected: str) -> None:
     error = _slicechunked_error({"data": {"source": source}})
     assert error is not None and expected in error
+
+
+# --- arm H: arm B with the unitary-coil-equivariant network ---------------------
+
+_ARM_B = _COHORT / "n2n_b_rep_pair_m4raw.yaml"
+_ARM_H = _COHORT / "n2n_h_coil_gauge_m4raw.yaml"
+
+
+def _outside_the_model(differing: set[str]) -> set[str]:
+    allowed = _IDENTITY_DIFFS | {"model.model_type"}
+    return {k for k in differing - allowed if not k.startswith("model.model_kwargs.")}
+
+
+@pytest.mark.skipif(not (_ARM_B.is_file() and _ARM_H.is_file()), reason="arm B or H not present")
+def test_arm_h_differs_from_arm_b_only_in_the_model() -> None:
+    unexpected = _outside_the_model(_differing(_ARM_B, _ARM_H))
+    assert not unexpected, f"arm H differs from arm B outside the model: {sorted(unexpected)}"
+
+
+def test_the_model_predicate_rejects_a_planted_second_knob() -> None:
+    planted = {"model.model_type", "model.model_kwargs.depth", "model.in_channels"}
+    assert _outside_the_model(planted) == {"model.in_channels"}

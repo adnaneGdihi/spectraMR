@@ -7,7 +7,7 @@ distinctive coupling entering as a per-step data-consistency guidance term. This
 generalizes that recipe into a reusable chassis:
 
 - **training** = DDPM eps-matching on the field-conditioned target (the learned prior);
-  the objective is the generic :func:`compute_ulf_dps_loss`, whose gradient does not
+  the objective is :class:`~.eps_matching.EpsMatchingObjectiveMixin`, whose gradient does not
   vanish as the reconstruction sharpens (unlike L1), so it keeps training past the
   pixel-loss plateau;
 - **inference** = a normalized DDIM/DPS reverse loop (:func:`refiner_sample`) whose
@@ -33,9 +33,8 @@ from spectramr.infrastructure.training.strategies.generative_refiner_sampler imp
     refiner_sample,
 )
 
-from .field_guided_diffusion_strategy import make_alphas_cumprod
+from .eps_matching import EpsMatchingObjectiveMixin, make_alphas_cumprod
 from .reconstruction import ReconstructionTrainingStrategy
-from .ulf_dps_strategy import compute_ulf_dps_loss
 from .ulf_lowpass_operator import UlfLowpassOperator, build_ulf_lowpass_operator
 
 # ── Forward-operator dispatch table (the arm's mechanism, as A(x)) ───────────
@@ -119,7 +118,7 @@ def resolve_forward_operator(name: str) -> ForwardOp:
 
 
 
-class GenerativeRefinerStrategy(ReconstructionTrainingStrategy):
+class GenerativeRefinerStrategy(EpsMatchingObjectiveMixin, ReconstructionTrainingStrategy):
     """Train a field-conditioned diffusion prior; sample with mechanism-guided DPS.
 
     The shared Track-A chassis. The distinctive mechanism enters as the DPS forward
@@ -127,8 +126,6 @@ class GenerativeRefinerStrategy(ReconstructionTrainingStrategy):
     ``guidance_weight = 0``. Subclasses may override :meth:`_forward_operator` to supply
     an arm-specific mechanism that is not a pure config knob.
     """
-
-    reads_raw_batch_target = True
 
     capabilities = replace(
         ReconstructionTrainingStrategy.capabilities, paradigm="generative_refiner", workflows=None
@@ -172,22 +169,6 @@ class GenerativeRefinerStrategy(ReconstructionTrainingStrategy):
             )
             self._acp_cache[key] = acp
         return acp
-
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):
-            raise ValueError(
-                "GenerativeRefinerStrategy requires a mapping batch (dict/TrainingBatch) "
-                f"from the mrixfields dataset; got {type(batch)!r}."
-            )
-        acp = self._alphas_cumprod(batch["target"].device, batch["target"].dtype)
-        return compute_ulf_dps_loss(self.env.generator, batch, alphas_cumprod=acp)
 
     def validation_step(
         self,

@@ -37,10 +37,10 @@ parameters live in ``config.training.geomamba_ulf``.
 from __future__ import annotations
 
 import logging
-from typing import Any, ClassVar
+from collections.abc import Callable
+from typing import Any, ClassVar, cast
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.module_utils import unwrap_model
@@ -48,21 +48,40 @@ from spectramr.core.volume_layout import from_depth_second, to_depth_second
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
 from spectramr.infrastructure.physics.ulf_unwarp import UlfUnwarp
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.infrastructure.training.strategies.listed_loss_build import build_listed_losses
 from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
+    _require_image_like,
     validation_prepared_input,
 )
+from spectramr.infrastructure.training.strategies.mixins.validation_context import fold_depth
+from spectramr.infrastructure.training.strategies.validation_windowing import validation_forward
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
+from spectramr.models.losses.registry import create_loss
 
 logger = logging.getLogger(__name__)
 
 
 _UNCERTAINTY = "masked_uncertainty_multi_contrast"
 
+#: Topology of a 3-D volume, which its 2-D slices do not have.
+_VOLUME_METRICS = frozenset({"cubical_ph_w2_distance"})
 
-class GeoMambaULFStrategy(BaseTrainingStrategy):
+
+class GeoMambaULFStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Training strategy for paired ULF→HF MRI super-resolution.
 
     See module docstring for the per-step responsibilities. The
@@ -293,72 +312,90 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
     # Loss computation
     # ------------------------------------------------------------------
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        model = kwargs.get("model") or getattr(self.env, "generator", None)
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        model = step.extras.get("model") or getattr(self.env, "generator", None)
         if model is None:
             raise RuntimeError(
                 "GeoMambaULFStrategy: no generator available — pass "
                 "`model=` kwarg or ensure `env.generator` is set."
             )
 
-        batch = kwargs.get("batch", {}) or {}
-        mask = self._extract_mask(batch, input_batch)
-        contrast_id = self._extract_contrast_id(batch, input_batch)
+        batch = step.extras.get("batch", {}) or {}
+        context = {
+            "model": model,
+            "batch": batch,
+            "mask": self._extract_mask(batch, step.input_batch),
+            "contrast_id": self._extract_contrast_id(batch, step.input_batch),
+            "target": step.target_batch,
+        }
+        return PreparedInputs(step.input_batch, batch_context=context)
 
-        raw_prediction = self._run_generator(model, input_batch, batch, mask, contrast_id)
-        prediction = from_depth_second(raw_prediction)
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        context = prepared.batch_context
+        raw_prediction = self._run_generator(
+            context["model"],
+            prepared.model_input,
+            context["batch"],
+            context["mask"],
+            context["contrast_id"],
+        )
+        # The raw depth-second frame is what the Beltrami term grades.
+        return Prediction(from_depth_second(raw_prediction), intermediates=[raw_prediction])
 
-        # Reconstruction loss: per-contrast uncertainty-weighted L1
-        # (P2) or vanilla foreground-masked L1 (v0/P0+P1 default).
-        losses: dict[str, torch.Tensor] = {}
+    def _plan_step(self, step: TrainingStepInput) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """The fidelity term, and the topology terms the arm weighs above 0 at this epoch."""
         if self._uncertainty_loss is not None:
-            loss_recon = self.call_owned(
-                "_uncertainty_loss",
-                prediction,
-                target_batch,
-                mask=mask,
-                contrast_id=contrast_id,
-            )
-            losses["loss_uncertainty_multi_contrast"] = loss_recon
-        elif mask is not None:
-            mask_5d = self._broadcast_mask(mask, prediction)
-            n_fg = mask_5d.sum().clamp_min(1.0)
-            loss_recon = (mask_5d * (prediction - target_batch).abs()).sum() / n_fg
-            losses["loss_l1"] = loss_recon
+            recon = Term("loss_uncertainty_multi_contrast", self._uncertainty_term, _UNCERTAINTY)
         else:
-            loss_recon = F.l1_loss(prediction, target_batch)
-            losses["loss_l1"] = loss_recon
-
-        g_total_loss = self._live_loss_weight(
-            _UNCERTAINTY if self._uncertainty_loss is not None else "l1"
-        ) * loss_recon
+            recon = Term("loss_l1", self._l1_term, "l1")
+        terms = [recon]
 
         # P3 warmup factor for the topology losses. Linearly ramps both
         # PH and Beltrami weights from 0 -> target over `warmup_epochs`.
-        warmup = self._topology_warmup_factor(epoch)
+        warmup = self._topology_warmup_factor(step.epoch)
 
         # Optional: cubical PH-W2 loss, skipped when the arm does not declare it or
         # weighs it 0. Lazy-constructed so the strategy loads without [topology].
         effective_ph_w2 = self._optional_live_weight("cubical_ph_w2") * warmup
         if effective_ph_w2 > 0:
-            # _get_ph_loss raises if the [topology] extra is missing — no silent
-            # skip (the PH term is this arm's headline claim).
-            ph_loss_module = self._get_ph_loss()
-            loss_ph = ph_loss_module(prediction, target_batch, mask=mask)
-            losses["loss_cubical_ph_w2"] = loss_ph
-            g_total_loss = g_total_loss + effective_ph_w2 * loss_ph
+            terms.append(Term("loss_cubical_ph_w2", self._ph_term, effective_ph_w2))
 
         # Optional: Beltrami on the model's displacement field. The head must be on:
         # the old check on a 2-channel intensity output was never reachable.
         lambda_beltrami = self._optional_live_weight("beltrami_diagnostic")
         effective_beltrami = lambda_beltrami * warmup
         if effective_beltrami > 0:
+            beltrami = self._beltrami_term(lambda_beltrami)
+            terms.append(Term("loss_beltrami_diagnostic", beltrami, effective_beltrami))
+        return step, tuple(terms)
+
+    def _uncertainty_term(self, ctx: StepContext) -> torch.Tensor:
+        """Per-contrast uncertainty-weighted L1 (P2)."""
+        return self.call_owned(
+            "_uncertainty_loss",
+            ctx.graded.pred,
+            ctx.target,
+            mask=ctx.prepared.batch_context["mask"],
+            contrast_id=ctx.prepared.batch_context["contrast_id"],
+        )
+
+    def _l1_term(self, ctx: StepContext) -> torch.Tensor:
+        """Foreground-masked L1, plain L1 on a batch with no mask (v0/P0+P1 default)."""
+        mask = ctx.prepared.batch_context["mask"]
+        if mask is None:
+            return shared_loss("l1")(ctx.graded.pred, ctx.target)
+        mask_5d = self._broadcast_mask(mask, ctx.graded.pred)
+        return shared_loss("masked_l1")(ctx.graded.pred, ctx.target, weights=mask_5d)
+
+    def _ph_term(self, ctx: StepContext) -> torch.Tensor:
+        # _get_ph_loss raises if the [topology] extra is missing — no silent
+        # skip (the PH term is this arm's headline claim).
+        mask = ctx.prepared.batch_context["mask"]
+        return self._get_ph_loss()(ctx.graded.pred, ctx.target, mask=mask)
+
+    def _beltrami_term(self, lambda_beltrami: float) -> Callable[[StepContext], torch.Tensor]:
+        def of(ctx: StepContext) -> torch.Tensor:
+            model = ctx.prepared.batch_context["model"]
             displacement = getattr(unwrap_model(model), "last_displacement", None)
             if displacement is None:
                 raise ValueError(
@@ -366,12 +403,10 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
                     "produced no displacement field. Set model.model_kwargs.displacement_head: "
                     "true, or delete the beltrami_diagnostic entry."
                 )
-            loss_bel = self._get_beltrami_loss()(raw_prediction, displacement=displacement)
-            losses["loss_beltrami_diagnostic"] = loss_bel
-            g_total_loss = g_total_loss + effective_beltrami * loss_bel
+            (raw_prediction,) = ctx.prediction.intermediates
+            return self._get_beltrami_loss()(raw_prediction, displacement=displacement)
 
-        losses["g_total_loss"] = g_total_loss
-        return losses
+        return of
 
     @torch.no_grad()
     def validation_step(
@@ -403,12 +438,54 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
             )
         generator = self.env.generator
         generator.eval()
-        output = from_depth_second(
-            self._run_generator(generator, input_batch, batch, mask, contrast_id)
+        output = self._windowed_validation_forward(
+            generator, input_batch, batch, mask, contrast_id
         )
         metrics = self._score_validation_output(output, target_batch)
         generator.train()
         return metrics
+
+    def _score_validation_output(
+        self, output: torch.Tensor, target_batch: torch.Tensor
+    ) -> dict[str, float]:
+        """Score 2-D slices, as ``ModelValidationMixin`` scores the baselines this arm is compared
+        with; a metric in ``_VOLUME_METRICS`` is scored on the volume."""
+        _require_image_like(output, target_batch, type(self).__name__)
+        computer = self.validation_metrics_computer
+        val_config = getattr(self.config, "validation", None)
+        names = computer.get_metric_names()
+        volume = [n for n in names if n in _VOLUME_METRICS]
+        slices, targets = fold_depth(output)[0], fold_depth(target_batch)[0]
+        # The preview reuses these: its own forward gets 2-D slices, which this model refuses.
+        self._last_visual_pred, self._last_visual_target = slices.detach(), targets.detach()
+        views = self._metric_transform_views(slices, targets, val_config)
+        metrics = views.compute(computer, only=[n for n in names if n not in volume])
+        if volume:
+            whole = self._metric_transform_views(output, target_batch, val_config)
+            metrics |= whole.compute(computer, only=volume)
+        return metrics
+
+    def _windowed_validation_forward(
+        self,
+        generator: torch.nn.Module,
+        input_batch: torch.Tensor,
+        batch: Any,
+        mask: torch.Tensor | None,
+        contrast_id: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """The generator at the training patch: the scan curve is built for that one grid."""
+        channels = input_batch.shape[1]
+        stacked = input_batch
+        if mask is not None:  # travels as a channel, so each window gets its own part
+            mask_channel = mask.expand(input_batch.shape[0], -1, *input_batch.shape[2:])
+            stacked = torch.cat([input_batch, mask_channel], dim=1)
+
+        def predict(x: torch.Tensor, contrast_id: torch.Tensor | None = None) -> torch.Tensor:
+            window_mask = None if mask is None else x[:, channels:]
+            raw = self._run_generator(generator, x[:, :channels], batch, window_mask, contrast_id)
+            return from_depth_second(raw)
+
+        return validation_forward(predict, stacked, self.config, {"contrast_id": contrast_id})
 
     def _topology_warmup_factor(self, epoch: int) -> float:
         """Linear 0 → 1 ramp over the first ``warmup_epochs`` epochs."""
@@ -431,10 +508,14 @@ class GeoMambaULFStrategy(BaseTrainingStrategy):
             )
 
             topo = self._topology_cfg if self._topology_cfg is not None else TopologyConfig()
-            self._ph_loss = CubicalPHWassersteinLoss(
-                homology_dims=tuple(topo.ph_dimensions),
-                wasserstein_p=topo.wasserstein_p,
-                stratify_subvolumes=topo.stratify_subvolumes,
+            self._ph_loss = cast(
+                CubicalPHWassersteinLoss,
+                create_loss(
+                    "cubical_ph_w2",
+                    homology_dims=tuple(topo.ph_dimensions),
+                    wasserstein_p=topo.wasserstein_p,
+                    stratify_subvolumes=topo.stratify_subvolumes,
+                ),
             )
             # Declared and applied side by side, so a reader can see a dropped knob.
             self._topology_provenance = {

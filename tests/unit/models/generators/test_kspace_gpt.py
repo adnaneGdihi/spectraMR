@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
-
 import pytest
 import torch
 
@@ -21,16 +19,10 @@ _TINY = {
 }
 
 
-def _factory_build(**kwargs):
-    from spectramr.models.init_registry import populate_model_registry
+def _build(**kwargs):
+    from spectramr.models.construction.construct import construct_generator
 
-    populate_model_registry()
-    with warnings.catch_warnings():  # ModelFactory is the canonical (deprecated) build path
-        warnings.simplefilter("ignore", DeprecationWarning)
-        from spectramr.models.factories.model_factory import ModelFactory
-
-        factory = ModelFactory()
-    return factory.create_generator(model_type="kspace_gpt", **_TINY, **kwargs).eval()
+    return construct_generator("kspace_gpt", **_TINY, **kwargs).eval()
 
 
 def _rows_changed(model: torch.nn.Module, row: int) -> torch.Tensor:
@@ -44,7 +36,7 @@ def _rows_changed(model: torch.nn.Module, row: int) -> torch.Tensor:
 
 
 def test_factory_builds_the_causal_path_and_no_row_sees_a_later_one() -> None:
-    model = _factory_build(causal_mask=True, max_seq_length=8)
+    model = _build(causal_mask=True, max_seq_length=8)
     assert isinstance(model, KSpaceGPT) and model.causal_mask
     changed = _rows_changed(model, row=3)
     assert not changed[:3].any()
@@ -53,7 +45,7 @@ def test_factory_builds_the_causal_path_and_no_row_sees_a_later_one() -> None:
 
 def test_planted_the_bidirectional_twin_leaks_later_rows_backwards() -> None:
     # Row 7 sits in the second patch row; rows 0-3 (the first) change only through attention.
-    model = _factory_build(causal_mask=False)
+    model = _build(causal_mask=False)
     assert _rows_changed(model, row=7)[:4].any()
 
 
@@ -72,3 +64,38 @@ def test_a_line_length_other_than_img_size_raises() -> None:
 def test_max_seq_length_without_the_causal_path_raises() -> None:
     with pytest.raises(ValueError, match="unread with causal_mask=False"):
         KSpaceGPT(**_TINY, max_seq_length=8)
+
+
+def _rollout_model(**kwargs) -> KSpaceGPT:
+    torch.manual_seed(0)
+    return KSpaceGPT(
+        d_model=32, nhead=4, num_layers=2, dim_feedforward=64, image_size=8, causal_mask=True, **kwargs
+    ).eval()
+
+
+def test_a_rollout_reads_each_row_it_filled_in() -> None:
+    model = _rollout_model(rollout=True)
+    x = torch.randn(2, 2, 8, 8)
+    x[:, :, [2, 3, 6]] = 0.0
+    out, filled = model(x), x.clone()
+    for row in (2, 3, 6):
+        # The one-pass output on what was filled so far, this row still empty.
+        one_pass = model._forward_causal_lines(filled, 0.0)[:, :, row]
+        torch.testing.assert_close(out[:, :, row], one_pass, atol=1e-5, rtol=1e-4)
+        filled[:, :, row] = out[:, :, row]
+    assert not torch.allclose(out[:, :, 3], model._forward_causal_lines(x, 0.0)[:, :, 3])
+
+
+def test_a_measured_plane_rolls_out_as_one_pass() -> None:
+    model, x = _rollout_model(), torch.randn(1, 2, 8, 8)
+    torch.testing.assert_close(model.generate(x), model(x), atol=1e-5, rtol=1e-4)
+
+
+def test_the_field_changes_the_prediction_and_is_required() -> None:
+    model, x = _rollout_model(condition_on_field=True), torch.randn(2, 2, 8, 8)
+    low, high = (model(x, field_strength=torch.tensor([f, f])) for f in (0.05, 3.0))
+    assert not torch.allclose(low, high)
+    with pytest.raises(ValueError, match="field_strength"):
+        model(x)
+    with pytest.raises(ValueError, match="rollout"):
+        KSpaceGPT(rollout=True)

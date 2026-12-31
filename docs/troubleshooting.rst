@@ -604,8 +604,7 @@ For OOM relief prefer ``bfloat16``: it does **not** need loss scaling and does
 collapse the ``GradScaler`` scale and silently skip steps.
 
 **Mamba arms and fp16.** ``precision.dtype: float16`` *is* viable for
-image-domain Mamba arms — real fp16 autocast, with the ``GradScaler`` wired in
-``steppers.py`` — and
+image-domain Mamba arms — real fp16 autocast with a ``GradScaler`` — and
 :class:`spectramr.models.blocks.mamba_block.MambaBlock` force-runs the SSM/GRU
 recurrence in fp32 (``autocast(enabled=False)`` + ``.float()``) regardless of
 ``precision.dtype``, so the precision-fragile long recurrence (L = H·W) and the
@@ -627,9 +626,10 @@ Distributed training (single-node multi-GPU & multi-node)
 ==========================================================
 
 DDP is config-driven via ``config.parallel`` (``ParallelismConfigSchema``) and
-launched with ``torchrun``; the ``train-distributed`` CLI verb forces
-``parallel.strategy='ddp'`` and ``num_devices=WORLD_SIZE`` when a torchrun launch
-is detected (:func:`spectramr.pipelines.distributed.run_distributed_training`).
+launched with ``torchrun``; the ``train-distributed`` CLI verb keeps the declared
+``parallel.strategy``, refuses ``none`` and ``dp``, and records the launched rank
+and node counts
+(:func:`spectramr.pipelines.distributed.run_distributed_training`).
 Each rank serves its share of every epoch; very large models can shard
 parameters with FSDP (``parallel.fsdp.enabled: true``, ``mixed_precision: bf16``).
 

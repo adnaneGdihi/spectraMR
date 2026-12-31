@@ -29,6 +29,8 @@ class Subject(native.SubjectCore):
             raise TypeError("A subject without images cannot be created")
         self.update_attributes()
         self.applied_transforms: list = []
+        #: Which names are one image, once ``image_names.record_names`` has read it.
+        self.one_image: dict | None = None
 
     def __repr__(self) -> str:
         n = len(self.get_images(intensity_only=False))
@@ -39,6 +41,7 @@ class Subject(native.SubjectCore):
         new = type(self)(dict(self))
         new.applied_transforms = list(self.applied_transforms)
         new._plane_draws = self._plane_draws
+        new.one_image = self.one_image
         return new
 
     @property

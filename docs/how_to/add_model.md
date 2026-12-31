@@ -61,7 +61,7 @@ Decorator arguments:
 | `accepts_complex` | `bool` | True if `forward` receives `torch.complex64` tensors directly. |
 | `expects_real_imag_interleaved` | `bool` | True if the model wants `[B, 2C, H, W]` where each complex channel is split into real/imag pairs (the typical real-valued encoding of k-space). |
 | `supports_contrast_conditioning` | `bool \| None` | True if the model accepts a contrast embedding (`contrast_idx`) in its `forward`. |
-| `role` | `"generator" \| "discriminator"` | Which `ModelFactory` bucket the model lands in. Defaults to `"generator"`; **discriminators must say so explicitly**. |
+| `role` | `"generator" \| "discriminator"` | Whether the model is built as a generator or a discriminator. Defaults to `"generator"`; **discriminators must say so explicitly**. |
 
 Every capability argument defaults to `None`, and that is not the same as
 `False`. `None` means *nobody has declared this*; `False` is a positive claim
@@ -130,7 +130,7 @@ After registration, `MODEL_REGISTRY["my_unet"]` is a dict:
 {
     "class": MyUNet,                       # the class itself
     "mode": "reconstruction",              # the default training_mode
-    "role": "generator",                   # which ModelFactory bucket
+    "role": "generator",                   # or "discriminator"
     "capabilities": ModelCapabilities(
         spatial_dims=(2,),
         input_domain=None,                 # set explicitly if your model
@@ -151,10 +151,10 @@ After registration, `MODEL_REGISTRY["my_unet"]` is a dict:
 adding a flag, add it to the dataclass; a top-level key is now a test failure
 (`test_no_entry_carries_a_top_level_capability_key`).
 
-`role` is a routing key, not a capability: it says which `ModelFactory` bucket
-the model belongs to. It defaults to `"generator"`, so an ordinary generator
+`role` is a routing key, not a capability: it says whether the model
+is built by `construct_generator` or `construct_discriminator`. It defaults to `"generator"`, so an ordinary generator
 says nothing — but **a discriminator must declare `role="discriminator"`** or
-`create_discriminator("<name>")` will raise `not registered` (#1932). Class
+`construct_discriminator("<name>")` will raise `not registered` (#1932). Class
 inheritance is not consulted: registering an `IDiscriminator` subclass while
 declaring `role="generator"` raises at registration rather than mis-filing it.
 

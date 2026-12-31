@@ -38,11 +38,14 @@ def _audit_one(args: argparse.Namespace, config_path: str) -> int:
     """Single-file audit — extracted from the old ``audit`` body."""
     import json
 
-    from spectramr.cli.commands.audit_operation import _audit_operation, is_operation_yaml
+    from spectramr.cli.commands.audit_analysis import _audit_analysis
+    from spectramr.cli.commands.audit_operation import _audit_operation, top_level_keys
     from spectramr.config.settings import TrainingSettings
 
-    if is_operation_yaml(config_path):
-        return _audit_operation(args, config_path)
+    keys = top_level_keys(config_path)
+    for root, audit in (("operation", _audit_operation), ("analysis", _audit_analysis)):
+        if root in keys:  # a root of its own, not a training arm
+            return audit(args, config_path)
 
     # Arm the substitution ledger BEFORE the config is resolved. The audit
     # resolves through the same ``_finalize_from_dict`` path as training, so it

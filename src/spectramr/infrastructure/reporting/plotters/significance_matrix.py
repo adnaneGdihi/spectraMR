@@ -13,9 +13,16 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from spectramr.infrastructure.reporting.legend import cell_axes
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.palette import MUTED, SEQUENTIAL, text_on
 from spectramr.infrastructure.reporting.plotters import _stats
-from spectramr.infrastructure.reporting.style import column_width, save_figure, use_default_style
+from spectramr.infrastructure.reporting.style import (
+    column_width,
+    pretty_label,
+    save_figure,
+    use_default_style,
+)
 
 
 def make(
@@ -48,14 +55,17 @@ def make(
             b = pivot[methods[k]].to_numpy()
             m = ~(np.isnan(a) | np.isnan(b))
             pairs.append((i, k))
-            raw.append(_stats.paired_bootstrap_pvalue(a[m], b[m], seed=0) if m.sum() > 1 else 1.0)
-    adj = _stats.holm_bonferroni(raw)
+            raw.append(_stats.paired_bootstrap_pvalue(a[m], b[m], seed=0) if m.sum() > 1 else None)
+    # an untested pair is not evidence of equality and takes no share of the correction
+    adj = iter(_stats.holm_bonferroni([p for p in raw if p is not None]))
+    adj = [np.nan if p is None else next(adj) for p in raw]
     mat = np.full((len(methods), len(methods)), np.nan)
     for (i, k), q in zip(pairs, adj):
         mat[i][k] = q
     use_default_style()
     fig, ax = plt.subplots(figsize=(column_width("single"), column_width("single")))
-    im = ax.imshow(mat, cmap="viridis_r", vmin=0, vmax=0.1)
+    cmap = SEQUENTIAL.reversed()
+    im = ax.imshow(mat, cmap=cmap, vmin=0, vmax=0.1)
     ax.set_xticks(range(len(methods)))
     ax.set_xticklabels(methods, rotation=30, ha="right")
     ax.set_yticks(range(len(methods)))
@@ -64,13 +74,15 @@ def make(
         ax.text(
             k,
             i,
-            f"{q:.3f}",
+            "n/a" if np.isnan(q) else "<0.001" if q < 0.001 else f"{q:.3f}",
             ha="center",
             va="center",
-            fontsize=5,
-            color="white" if q < 0.05 else "black",
+            fontsize="small",
+            color=MUTED if np.isnan(q) else text_on(cmap(min(q / 0.1, 1.0))),
         )
-    fig.colorbar(im, ax=ax, shrink=0.7, label="Holm–Bonferroni p")
+    cell_axes(ax)
+    ax.set_title(f"{pretty_label(metric)}, paired by subject")
+    fig.colorbar(im, ax=ax, shrink=0.7, extend="max", label="p value, Holm-corrected")
     fig.tight_layout()
     if metadata is not None:
         stamp_figure(fig, metadata)

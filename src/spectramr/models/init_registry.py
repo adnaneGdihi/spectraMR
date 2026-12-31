@@ -12,6 +12,8 @@ import logging
 import pkgutil
 import sys
 
+from spectramr.core.gc_pause import gc_paused
+
 logger = logging.getLogger(__name__)
 
 # Idempotency guard for the full pkgutil discovery walk. The walk is
@@ -99,6 +101,7 @@ def _discover_model_plugins() -> None:
     discover_plugins(MODEL_ENTRY_POINT_GROUP)
 
 
+@gc_paused()
 def populate_model_registry(*, force: bool = False) -> None:
     """Import core model modules to trigger registration dynamically using pkgutil.
 
@@ -296,6 +299,12 @@ def populate_model_registry(*, force: bool = False) -> None:
         importlib.import_module("spectramr.models._v6_1_registrations")
     except Exception as e:  # pragma: no cover - fail-loud at audit time
         _record_import_failure("spectramr.models._v6_1_registrations", e)
+
+    # Optimises at test time through infrastructure/, so its class lives in application/.
+    try:
+        import spectramr.application.pipelines.pggs_pipeline  # noqa: F401
+    except Exception as e:
+        _record_import_failure("spectramr.application.pipelines.pggs_pipeline", e)
 
     # NOTE (2026-07-02): the ``import spectramr.models.sota_registry`` step that
     # used to live here is gone. sota_registry is a deprecated no-op shim; all

@@ -27,9 +27,14 @@ from spectramr.infrastructure.physics.signal_models.flow_encoding import (
     referenced_decode_phases,
     referenced_encode,
 )
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 
 from .base import PAST_WARMUP
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
+from .engine.terms import Term
 from .listed_loss_build import build_listed_losses
 from .reconstruction import ReconstructionTrainingStrategy
 
@@ -78,7 +83,7 @@ def bounded_velocity_output(
     return None
 
 
-class PhaseContrastFlowStrategy(ReconstructionTrainingStrategy):
+class PhaseContrastFlowStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Estimate a velocity field from four-point flow-encoded phases.
 
     Subclasses :class:`ReconstructionTrainingStrategy` for its optimizer
@@ -134,6 +139,12 @@ class PhaseContrastFlowStrategy(ReconstructionTrainingStrategy):
         self._flux_conservation = bool(pc.flux_conservation)
 
         self._encoding_scheme = pc.encoding_scheme
+        if self._encoding_scheme != "four_point_reference":
+            raise ValueError(
+                "PhaseContrastFlowStrategy maps four phases to three velocity components; "
+                f"data.phase_contrast.encoding_scheme: {self._encoding_scheme} is read by "
+                "phase_contrast_recon."
+            )
         n_dir = encoding_directions(self._encoding_scheme)
         out_channels = int(getattr(self.config.model, "out_channels", 0))
         if out_channels != n_dir:
@@ -237,7 +248,7 @@ class PhaseContrastFlowStrategy(ReconstructionTrainingStrategy):
         """
         decoded = decode_velocity_four_point(phases, self._venc)
         if not torch.allclose(decoded, velocity, atol=1e-3, rtol=1e-3):
-            max_err = (decoded - velocity).abs().max().item()
+            max_err = (decoded - velocity).abs().max()
             raise ValueError(
                 "training.phase_contrast.validate_encode_roundtrip is on and the "
                 f"check FAILED (max |decode(input) - velocity| = {max_err:.4g} "
@@ -262,99 +273,69 @@ class PhaseContrastFlowStrategy(ReconstructionTrainingStrategy):
             self._flow_loss_modules = built
         return built
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del target_batch, epoch
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):
-            # dict OR TrainingBatch — the canonical pipeline passes the latter.
-            raise ValueError(
-                "PhaseContrastFlowStrategy requires a mapping batch "
-                f"(dict/TrainingBatch) carrying the flow-encoded phases; got "
-                f"{type(batch)!r}."
-            )
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """By keyword: none of these losses takes a (prediction, target) pair."""
+        venc = self._venc
+        return self._live(
+            Term(
+                "loss_phase_contrast_velocity",
+                lambda ctx: self._flow_losses()["phase_contrast_velocity"](
+                    v_pred=ctx.graded.pred, v_target=ctx.target, venc=venc
+                ),
+                "phase_contrast_velocity",
+            ),
+            Term(
+                "loss_velocity_unwrap_consistency",
+                lambda ctx: self._flow_losses()["velocity_unwrap_consistency"](
+                    v_pred=ctx.graded.pred, venc=venc
+                ),
+                "velocity_unwrap_consistency",
+            ),
+            Term(
+                "loss_through_plane_flux_conservation",
+                self._flux_conservation_loss,
+                "through_plane_flux_conservation",
+            ),
+        )
 
+    def _flux_conservation_loss(self, ctx: StepContext) -> torch.Tensor:
+        inlet_mask = ctx.prepared.batch_context["inlet_mask"]
+        outlet_mask = ctx.prepared.batch_context["outlet_mask"]
+        if inlet_mask is None or outlet_mask is None:
+            raise ValueError(
+                "through_plane_flux_conservation is weighted > 0 but the "
+                "batch carries no 'inlet_mask'/'outlet_mask'. Skipping the "
+                "term would leave a weighted loss silently uncomputed."
+            )
+        # idx:idx+1 keeps the channel axis; without it the [B, 1, H, W] masks broadcast
+        # to [B, B, H, W] and mix the fluxes of different samples without an error.
+        idx = self._through_plane_index
+        return shared_loss("through_plane_flux_conservation")(
+            v_through_plane=ctx.graded.pred[:, idx : idx + 1],
+            inlet_mask=inlet_mask,
+            outlet_mask=outlet_mask,
+            voxel_area=self._voxel_area,
+        )
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
         phases = batch["input"]  # [B, 4, H, W]
         velocity_target = self._resolve_velocity_target(batch)
-
         if self._validate_encode_roundtrip and not self._roundtrip_checked:
             self._check_encode_roundtrip(phases, velocity_target)
             self._roundtrip_checked = True
+        return PreparedInputs(
+            phases,
+            batch_context={
+                "target": velocity_target,
+                "inlet_mask": batch.get("inlet_mask"),
+                "outlet_mask": batch.get("outlet_mask"),
+            },
+        )
 
-        velocity_pred = self.env.generator(phases)
-        if isinstance(velocity_pred, tuple):
-            velocity_pred = velocity_pred[0]
-
-        # Lazy import: avoids a models <- infrastructure cycle at module load
-        # (the field_flow_strategy precedent).
-        from spectramr.models.losses.flow_losses import ThroughPlaneFluxConservationLoss
-
-        components: dict[str, torch.Tensor] = {}
-        total = velocity_pred.new_zeros(())
-
-        # EVERY call below is BY KEYWORD. These losses take positional tensors
-        # that are NOT (pred, target)-shaped, so routing them through the generic
-        # ComposedLoss.forward(pred, target) would bind the wrong arguments.
-        lambda_velocity = self._live_loss_weight("phase_contrast_velocity")
-        lambda_unwrap = self._live_loss_weight("velocity_unwrap_consistency")
-        lambda_flux = self._live_loss_weight("through_plane_flux_conservation")
-        if lambda_velocity > 0.0:
-            loss_velocity = self._flow_losses()["phase_contrast_velocity"](
-                v_pred=velocity_pred, v_target=velocity_target, venc=self._venc
-            )
-            components["loss_phase_contrast_velocity"] = loss_velocity.detach()
-            total = total + lambda_velocity * loss_velocity
-
-        if lambda_unwrap > 0.0:
-            loss_unwrap = self._flow_losses()["velocity_unwrap_consistency"](
-                v_pred=velocity_pred, venc=self._venc
-            )
-            components["loss_velocity_unwrap_consistency"] = loss_unwrap.detach()
-            total = total + lambda_unwrap * loss_unwrap
-
-        if lambda_flux > 0.0:
-            inlet_mask = batch.get("inlet_mask")
-            outlet_mask = batch.get("outlet_mask")
-            if inlet_mask is None or outlet_mask is None:
-                raise ValueError(
-                    "through_plane_flux_conservation is weighted > 0 but the "
-                    "batch carries no 'inlet_mask'/'outlet_mask'. Skipping the "
-                    "term would leave a weighted loss silently uncomputed."
-                )
-            # voxel_area can ONLY arrive per-call: the loss has no __init__, so
-            # the LossBuilder cannot parameterise it from YAML.
-            # Slice as idx:idx+1, NOT idx — the latter drops the channel axis to
-            # [B, H, W], which then broadcasts against the [B, 1, H, W] masks into
-            # [B, B, H, W]: every sample's velocity multiplied by every OTHER
-            # sample's mask. The flux reduces over (-2, -1) only, so that yields a
-            # [B, B] matrix of cross-sample fluxes and a finite, plausible loss.
-            # It never raises. Keeping the axis makes the broadcast a no-op.
-            loss_flux = ThroughPlaneFluxConservationLoss()(
-                v_through_plane=velocity_pred[
-                    :, self._through_plane_index : self._through_plane_index + 1
-                ],
-                inlet_mask=inlet_mask,
-                outlet_mask=outlet_mask,
-                voxel_area=self._voxel_area,
-            )
-            components["loss_through_plane_flux_conservation"] = loss_flux.detach()
-            total = total + lambda_flux * loss_flux
-
-        # Fold the declarative losses.image_losses block, or it is an inert decoy
-        # (pitfall #16). Graded velocity-vs-velocity — the only physically
-        # commensurate pair this strategy has.
-        folded = self._apply_builder_image_losses(velocity_pred, velocity_target, components)
-        if folded is not None:
-            total = total + folded
-
-        self._last_prediction = velocity_pred
-        self._last_target = velocity_target
-        return {"g_total_loss": total, **components}
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        velocity = self.env.generator(prepared.model_input)
+        return Prediction(velocity[0] if isinstance(velocity, tuple) else velocity)
 
     def _validation_forward(
         self,
@@ -376,6 +357,17 @@ class PhaseContrastFlowStrategy(ReconstructionTrainingStrategy):
         )
         out = self.env.generator(phases)
         return out[0] if isinstance(out, tuple) else out
+
+    def _observe_condition(
+        self, prediction: torch.Tensor, input_batch: torch.Tensor, target: torch.Tensor,
+        batch_data: Any, batch_index: int | None, maps: Any = None,
+    ) -> None:  # fmt: skip
+        """Velocities compared as they are, not combined as coils. The input of a cell is the velocity
+        its phases decode to."""
+        del maps
+        if getattr(self, "_condition_probe", None) is not None:
+            decoded = decode_velocity_four_point(input_batch, self._venc)
+            super()._observe_condition(prediction, decoded, target, batch_data, batch_index, {})
 
 
 __all__ = [

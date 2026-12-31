@@ -240,38 +240,3 @@ class UNet2_5DGenerator(nn.Module):
             height * self.scale_factor,
             width * self.scale_factor,
         )
-
-
-# Create function for factory pattern
-def create_unet_2_5d_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    num_slices: int = 5,
-    features: tuple[int, ...] = (64, 128, 256, 512, 1024),
-    bilinear: bool = True,
-    scale_factor: int = 4,
-    **kwargs,
-) -> UNet2_5DGenerator:
-    """Create a 2.5D UNet Generator.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output channels
-        num_slices: Number of slices to stack for 2.5D processing
-        features: Feature dimensions for each UNet level
-        bilinear: Whether to use bilinear upsampling
-        scale_factor: Super-resolution scale factor
-        **kwargs: Additional arguments (ignored)
-
-    Returns:
-        UNet2_5DGenerator instance
-
-    """
-    return UNet2_5DGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        num_slices=num_slices,
-        features=features,
-        bilinear=bilinear,
-        scale_factor=scale_factor,
-    )

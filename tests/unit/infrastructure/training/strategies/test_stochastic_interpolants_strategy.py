@@ -26,6 +26,7 @@ from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.stochastic_interpolants_strategy import (
     StochasticInterpolantsStrategy,
 )
+from tests.utils.weight_table_stub import declared
 
 
 def _step(raw: dict, epoch: int = 0) -> dict:
@@ -85,6 +86,7 @@ class _NoTimeGen:
 def _make_strategy(gen):
     strat = StochasticInterpolantsStrategy.__new__(StochasticInterpolantsStrategy)
     strat.loop_state = LoopState()
+    strat.config = SimpleNamespace(losses=declared(velocity_matching=1.0))
     strat.env = SimpleNamespace(generator=gen)
     strat.device = torch.device("cpu")
     return strat
@@ -109,14 +111,14 @@ class TestTimeDispatchDoesNotSwallowForwardError:
         strat = _make_strategy(gen)
         out = strat._compute_losses_impl(**_step(_batch()))
         assert gen.last_nargs == 2
-        assert "loss_total" in out
+        assert "g_total_loss" in out
 
     def test_non_time_gen_called_without_time(self):
         gen = _NoTimeGen()
         strat = _make_strategy(gen)
         out = strat._compute_losses_impl(**_step(_batch()))
         assert gen.last_nargs == 1
-        assert "loss_total" in out
+        assert "g_total_loss" in out
 
 
 class TestMissingGeneratorRaises:
@@ -128,7 +130,7 @@ class TestMissingGeneratorRaises:
 
 class TestSourceUsesIntrospectionNotTryExcept:
     def test_source_dispatches_via_accepts_time(self):
-        src = inspect.getsource(StochasticInterpolantsStrategy._compute_losses_impl)
+        src = inspect.getsource(StochasticInterpolantsStrategy._step_prediction)
         assert "self._generator_accepts_time(gen)" in src
         # The silent ``except TypeError:`` *fallback statement* is gone. Strip
         # comment lines first so the explanatory comment that legitimately
@@ -151,6 +153,7 @@ class TestModelInputContract:
     def _bare(recorder: dict) -> StochasticInterpolantsStrategy:
         s = object.__new__(StochasticInterpolantsStrategy)
         s.loop_state = LoopState()
+        s.config = SimpleNamespace(losses=declared(velocity_matching=1.0))
         s.device = torch.device("cpu")
         s._resolve_legacy_batch = lambda input_batch, kwargs: kwargs.get("batch")  # type: ignore[method-assign]
 
@@ -221,14 +224,7 @@ def test_it_declares_its_own_loss_ownership() -> None:
 
 
 def _image_cfg(weight: float) -> SimpleNamespace:
-    entry = SimpleNamespace(name="l1", weight=weight, enabled=True, role="target")
-    return SimpleNamespace(
-        losses=SimpleNamespace(
-            image_losses=[entry],
-            # past warm-up: l1 is warm-up gated by default and the fold obeys the gate
-            reconstruction=SimpleNamespace(warmup_iterations=0, warmup_losses=None),
-        )
-    )
+    return SimpleNamespace(losses=declared(l1=weight, velocity_matching=1.0))
 
 
 class _RecordingLoss:
@@ -250,7 +246,7 @@ def test_declared_image_loss_is_folded_onto_the_endpoint_estimate():
     off = _make_strategy(_NoTimeGen())
     off.config = _image_cfg(weight)
     off.env.losses = {}
-    loss_off = off._compute_losses_impl(**_step(batch))["loss_total"]
+    loss_off = off._compute_losses_impl(**_step(batch))["g_total_loss"]
 
     torch.manual_seed(5)
     on = _make_strategy(_NoTimeGen())
@@ -262,7 +258,7 @@ def test_declared_image_loss_is_folded_onto_the_endpoint_estimate():
     assert "loss_l1" in out
     ((pred, target),) = l1.calls
     assert torch.equal(target, batch["target"]), "the endpoint estimate is compared with x1"
-    assert torch.allclose(out["loss_total"] - loss_off, weight * (pred - target).abs().mean())
+    assert torch.allclose(out["g_total_loss"] - loss_off, weight * (pred - target).abs().mean())
 
 
 class TestMeasurementConditionedSource:
@@ -275,6 +271,7 @@ class TestMeasurementConditionedSource:
         cls = TrainingStrategyFactory()._load_strategy_class("stochastic_interpolants")
         strat = cls.__new__(cls)
         strat.loop_state = LoopState()
+        strat.config = SimpleNamespace(losses=declared(velocity_matching=1.0))
         strat.env = SimpleNamespace(generator=gen)
         strat.device = torch.device("cpu")
         return strat
@@ -317,6 +314,7 @@ class TestValidationIntegratesTheVelocityField:
     def _strategy(gen, steps=None, chunk_size=8):
         strat = StochasticInterpolantsStrategy.__new__(StochasticInterpolantsStrategy)
         strat.loop_state = LoopState()
+        strat.config = SimpleNamespace(losses=declared(velocity_matching=1.0))
         strat.env = SimpleNamespace(generator=gen)
         diff = SimpleNamespace(model_fields_set=set(), sampling_steps=100)
         strat.config = SimpleNamespace(
@@ -395,6 +393,7 @@ class TestValidationScoresOnlyTheMeasuredRung:
     def _strategy(levels, accel=None):
         strat = StochasticInterpolantsStrategy.__new__(StochasticInterpolantsStrategy)
         strat.loop_state = LoopState()
+        strat.config = SimpleNamespace(losses=declared(velocity_matching=1.0))
         strat.config = SimpleNamespace(
             undersampling=SimpleNamespace(base_acceleration=4, max_acceleration=32),
             validation=SimpleNamespace(
@@ -439,6 +438,7 @@ def test_arm_declares_its_measured_rung_as_the_whole_ladder():
     settings = TrainingSettings.from_yaml(arm)
     strat = StochasticInterpolantsStrategy.__new__(StochasticInterpolantsStrategy)
     strat.loop_state = LoopState()
+    strat.config = SimpleNamespace(losses=declared(velocity_matching=1.0))
     strat.config = settings
     strat._assert_single_measured_rung()
 
@@ -495,3 +495,12 @@ def test_endpoint_estimate_of_the_exact_velocity_is_x1():
     ((x1_hat, target),) = l1.calls
     assert torch.allclose(x1_hat, target, atol=1e-3)
     assert float(out["loss_l1"]) < 1e-3
+
+
+def test_training_time_keeps_the_velocity_target_finite(monkeypatch) -> None:
+    """sigma'(t)^2 ~ 1/(4t): a draw at either end must not blow the regression target up."""
+    monkeypatch.setattr(torch, "rand", lambda n, **_k: torch.tensor([0.0, 1e-7, 0.5, 1.0])[:n])
+    t = StochasticInterpolantsStrategy._draw_time(torch.zeros(4, 1, 2, 2))
+    assert t.shape == (4, 1, 1, 1)
+    assert float(t[2]) == 0.5
+    assert float(StochasticInterpolantsStrategy._sigma_dot(t).abs().max()) < 16.0

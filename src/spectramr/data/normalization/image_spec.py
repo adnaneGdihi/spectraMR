@@ -105,8 +105,11 @@ class ImageNormalizationSpec:
                 that ``normalization_type`` does not read.
         """
         kwargs = normalization_kwargs or {}
+        as_stored = normalization_type == "as_stored"
         try:
-            strategy = NormalizationStrategy.from_string(normalization_type)
+            strategy = NormalizationStrategy.from_string(
+                "none" if as_stored else normalization_type
+            )
         except ValueError as exc:
             # Re-raise in the CONFIG vocabulary. ``from_string`` reports the enum
             # members (``zscore``), but this classmethod is the config-facing
@@ -122,15 +125,21 @@ class ImageNormalizationSpec:
                 "together if introducing one."
             ) from exc
 
-        extra = sorted(set(kwargs) - OPTIONS_READ[strategy])
+        allowed = frozenset() if as_stored else OPTIONS_READ[strategy]
+        extra = sorted(set(kwargs) - allowed)
         if extra:
             raise ValueError(
                 f"[NORMALIZATION] normalization_kwargs {extra} is read by no "
-                f"{normalization_type!r} stage; it takes {sorted(OPTIONS_READ[strategy])} "
+                f"{normalization_type!r} stage; it takes {sorted(allowed)} "
                 "(minmax also reads data.processing.rescale_percentiles)."
             )
 
         if strategy is NormalizationStrategy.NONE:
+            if as_stored:
+                return cls(
+                    config=NormalizationConfig(strategy=NormalizationStrategy.NONE),
+                    source="declared_as_stored",
+                )
             if dataset_type in PAIRED_NIFTI_DATASET_TYPES:
                 # Inherit what the dataset used to do, rather than resolving to
                 # "no normalization" for an arm that never opted out of it.

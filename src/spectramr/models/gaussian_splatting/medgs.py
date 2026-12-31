@@ -50,35 +50,17 @@ class MedGS(BaseGaussianCloud):
     ) -> Complex[Tensor, K]:
         """Compute FT at k_coords.
 
-        Accepts either explicit k-space trajectory coordinates ``[K, 3]`` or a
-        spatial image tensor ``[B, C, H, W]`` (the latter is passed by the
-        generic pretraining strategy). When a 4D image is received the spatial
-        grid is flattened and extended to 3D by appending a zero z-coordinate
-        so the Gaussian Fourier operator receives a valid ``[K, 3]`` input.
+        ``k_coords`` are k-space trajectory coordinates ``[K, 3]``. The model represents
+        one volume in its own parameters and has no image input, so an image raises.
         """
+        if k_coords.dim() != 2 or k_coords.shape[-1] != 3:
+            raise ValueError(
+                "MedGS evaluates its Gaussians at k-space coordinates [K, 3] and takes no image; "
+                f"got {tuple(k_coords.shape)}. Fit it per volume (PGGSReconstructionPipeline), or "
+                "use an image-to-image model."
+            )
         device = self._coeffs.device
         k_coords = k_coords.to(device)
-
-        # ── Shape normalisation ──────────────────────────────────────────────
-        # Strategy passes image tensors [B, C, H, W]; reshape to [K, 3].
-        if k_coords.dim() == 4:
-            # Flatten spatial dims and take first batch item / channel
-            b, c, h, w = k_coords.shape
-            flat = k_coords[0, 0].reshape(-1)  # [H*W]
-            # Build 2-D grid coordinates normalised to [-1, 1]
-            ys = torch.linspace(-1.0, 1.0, h, device=device)
-            xs = torch.linspace(-1.0, 1.0, w, device=device)
-            grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
-            k_coords = torch.stack(
-                [grid_x.reshape(-1), grid_y.reshape(-1), torch.zeros(h * w, device=device)], dim=-1
-            )  # [K, 3]
-        elif k_coords.dim() == 2 and k_coords.shape[-1] != 3:
-            # Already flat but wrong trailing dim — treat rows as spatial points
-            # and embed into 3-D by zero-padding.
-            n = k_coords.shape[0] * k_coords.shape[1]
-            k_coords = k_coords.reshape(n, 1)
-            k_coords = torch.cat([k_coords, torch.zeros(n, 2, device=device)], dim=-1)  # [K, 3]
-        # ── End shape normalisation ──────────────────────────────────────────
 
         if slice_indices is None:
             slice_indices = torch.zeros(k_coords.shape[0], device=device)

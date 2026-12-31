@@ -32,6 +32,5 @@ class TestCheckpointConfigSchema:
             CheckpointConfigSchema(keep_last_n=0)
 
     def test_extra_fields(self):
-        # extra="ignore"
-        schema = CheckpointConfigSchema(extra_field="value")
-        assert not hasattr(schema, "extra_field")
+        with pytest.raises(ValidationError, match="no setting 'extra_field'"):
+            CheckpointConfigSchema(extra_field="value")

@@ -34,7 +34,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.physics.fft_ops import centred_freqs, fft2c, ifft2c
+from spectramr.models.generators.vf_layout import first_coil
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
 
@@ -82,99 +83,65 @@ def _complex_to_ri(x: torch.Tensor) -> torch.Tensor:
     return torch.cat([x.real, x.imag], dim=1)
 
 
-def _ri_to_complex(x: torch.Tensor) -> torch.Tensor:
-    """Convert real-stacked [B, 2C, H, W] or complex [B, C, H, W] to complex."""
-    if torch.is_complex(x):
-        return x if x.shape[1] == 1 else x[:, 0:1]
-    # Real-stacked: first half = real, second half = imag
-    half = x.shape[1] // 2
+def _resized(x: torch.Tensor, size: torch.Size) -> torch.Tensor:
+    """Complex image resampled bilinearly to ``size``."""
     return torch.complex(
-        x[:, :half],
-        x[:, half : half * 2] if x.shape[1] > half else torch.zeros_like(x[:, :half]),
+        F.interpolate(x.real, size=size, mode="bilinear", align_corners=False),
+        F.interpolate(x.imag, size=size, mode="bilinear", align_corners=False),
     )
+
+
+#: Pixels around the ideal marker that its motion and blur are allowed to reach.
+_MARKER_MARGIN = 8
+
+
+def _marker_neighbourhood(prior: torch.Tensor, margin: int = _MARKER_MARGIN) -> torch.Tensor:
+    """Window ``[B, 1, H, W]`` around the marker: the same image carries the anatomy elsewhere."""
+    magnitude = prior.abs()
+    support = (magnitude > 0.01 * magnitude.amax(dim=(-2, -1), keepdim=True)).to(magnitude.dtype)
+    if margin == 0:
+        return support
+    # A square maximum is separable: two 1-D pools give the same window for a fraction of the reads.
+    width = 2 * margin + 1
+    rows = F.max_pool2d(support, (width, 1), stride=1, padding=(margin, 0))
+    return F.max_pool2d(rows, (1, width), stride=1, padding=(0, margin))
 
 
 def _extract_shift_from_marker(
     corrupted: torch.Tensor,
     marker_prior: torch.Tensor,
+    margin: int = _MARKER_MARGIN,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Extract sub-voxel shift (Δx, Δy) from marker via phase gradient.
+    """The (dx, dy) whose ramp ``exp(-i 2 pi k . d)`` moves the observed marker back onto its prior.
 
-    Uses the Fourier Shift Theorem: spatial shift → linear phase ramp.
-    Handles both real-stacked and native complex inputs.
+    The whole-pixel part is the matched-filter peak and only the remainder is fitted to the
+    phase of the cross spectrum: that phase wraps beyond about one pixel, where a direct fit is
+    biased.
     """
-    # Ensure real-stacked before making complex (guards against double-complex)
-    corrupted_r = _ensure_real_stacked(corrupted)
-    marker_r = _ensure_real_stacked(marker_prior)
+    corr = first_coil(corrupted)
+    prior = first_coil(marker_prior)
+    if prior.shape[-2:] != corr.shape[-2:]:
+        prior = _resized(prior, corr.shape[-2:])  # ty: ignore[invalid-argument-type]
+    k_prior = fft2c(prior)
+    cross = (fft2c(corr * _marker_neighbourhood(prior, margin)) * k_prior.conj())[:, 0]
+    batch, height, width = cross.shape
+    ky = centred_freqs(height, cross.device).view(1, -1, 1)
+    kx = centred_freqs(width, cross.device).view(1, 1, -1)
 
-    # ── Ensure matching spatial dims (marker may be smaller) ──
-    _, _, H_c, W_c = corrupted_r.shape
-    _, _, H_m, W_m = marker_r.shape
-    if (H_m, W_m) != (H_c, W_c):
-        marker_r = torch.nn.functional.interpolate(
-            marker_r, size=(H_c, W_c), mode="bilinear", align_corners=False
-        )
+    peak = ifft2c(cross).abs().reshape(batch, -1).argmax(dim=1)
+    whole_y = (peak // width - height // 2).view(-1, 1, 1)
+    whole_x = (peak % width - width // 2).view(-1, 1, 1)
+    cross = cross * torch.exp(2j * math.pi * (ky * whole_y + kx * whole_x))
 
-    corr = torch.complex(
-        corrupted_r[:, 0:1],
-        (
-            corrupted_r[:, 1:2]
-            if corrupted_r.shape[1] > 1
-            else torch.zeros_like(corrupted_r[:, 0:1])
-        ),
-    )
-    prior = torch.complex(
-        marker_r[:, 0:1],
-        (marker_r[:, 1:2] if marker_r.shape[1] > 1 else torch.zeros_like(marker_r[:, 0:1])),
-    )
-
-    K_corr = fft2c(corr)
-    K_prior = fft2c(prior)
-
-    # Broadcast batch dims to match (marker may be batch=1, corrupted batch=B)
-    if K_corr.shape[0] != K_prior.shape[0]:
-        target_B = max(K_corr.shape[0], K_prior.shape[0])
-        K_corr = K_corr.expand(target_B, -1, -1, -1)
-        K_prior = K_prior.expand(target_B, -1, -1, -1)
-
-    phase_diff = torch.angle(K_corr * K_prior.conj())
-    mag = K_prior.abs().clamp(min=1e-6)
-
-    B = phase_diff.shape[0]
-    w = mag[:, 0]  # [B, H, W]
-    phi = phase_diff[:, 0]  # [B, H, W]
-    H_w, W_w = w.shape[-2], w.shape[-1]
-
-    ky = torch.linspace(-0.5, 0.5, H_w, device=phase_diff.device)
-    kx = torch.linspace(-0.5, 0.5, W_w, device=phase_diff.device)
-    ky_g, kx_g = torch.meshgrid(ky, kx, indexing="ij")
-
-    w_f = w.reshape(B, -1)
-    phi_f = phi.reshape(B, -1) / (2.0 * math.pi)
-    kx_f = kx_g.reshape(1, -1).expand(B, -1)
-    ky_f = ky_g.reshape(1, -1).expand(B, -1)
-
-    wkx = w_f * kx_f
-    wky = w_f * ky_f
-
-    ATA = torch.stack(
-        [
-            torch.stack([torch.sum(wkx * kx_f, 1), torch.sum(wkx * ky_f, 1)], 1),
-            torch.stack([torch.sum(wky * kx_f, 1), torch.sum(wky * ky_f, 1)], 1),
-        ],
-        1,
-    ) + 1e-4 * torch.eye(2, device=w.device).unsqueeze(0)
-
-    ATb = torch.stack(
-        [
-            torch.sum(w_f * kx_f * phi_f, 1),
-            torch.sum(w_f * ky_f * phi_f, 1),
-        ],
-        1,
-    )
-
-    dr = torch.linalg.solve(ATA, ATb.unsqueeze(-1)).squeeze(-1)
-    return dr[:, 0], dr[:, 1]  # delta_x, delta_y
+    # Displacement s puts -2 pi k . s on the cross spectrum; weighted least squares for the rest.
+    weight = (k_prior.abs()[:, 0] ** 2).expand(batch, -1, -1)
+    phi = -torch.angle(cross) / (2.0 * math.pi)
+    yy, xx, xy = ((weight * a).sum(dim=(1, 2)) for a in (ky * ky, kx * kx, ky * kx))
+    by, bx = ((weight * a * phi).sum(dim=(1, 2)) for a in (ky, kx))
+    det = (yy * xx - xy * xy).clamp(min=1e-12)
+    shift_y = whole_y.flatten() + (xx * by - xy * bx) / det
+    shift_x = whole_x.flatten() + (yy * bx - xy * by) / det
+    return -shift_x, -shift_y
 
 
 def _extract_marker_psf(
@@ -183,37 +150,21 @@ def _extract_marker_psf(
     eps: float = 1e-6,
 ) -> torch.Tensor:
     """Extract PSF: H(k) = F(m_blurred) / F(m_prior). Handles complex or real-stacked."""
-    corrupted_r = _ensure_real_stacked(corrupted)
-    marker_r = _ensure_real_stacked(marker_prior)
-    # ── Ensure matching spatial dims (marker may be smaller) ──
-    _, _, H_c, W_c = corrupted_r.shape
-    _, _, H_m, W_m = marker_r.shape
-    if (H_m, W_m) != (H_c, W_c):
-        marker_r = torch.nn.functional.interpolate(
-            marker_r, size=(H_c, W_c), mode="bilinear", align_corners=False
-        )
-    m_blur = torch.complex(
-        corrupted_r[:, 0:1],
-        (
-            corrupted_r[:, 1:2]
-            if corrupted_r.shape[1] > 1
-            else torch.zeros_like(corrupted_r[:, 0:1])
-        ),
-    )
-    m_prior = torch.complex(
-        marker_r[:, 0:1],
-        (marker_r[:, 1:2] if marker_r.shape[1] > 1 else torch.zeros_like(marker_r[:, 0:1])),
-    )
+    m_prior = first_coil(marker_prior)
+    m_blur = first_coil(corrupted)
+    if m_prior.shape[-2:] != m_blur.shape[-2:]:
+        m_prior = _resized(m_prior, m_blur.shape[-2:])  # ty: ignore[invalid-argument-type]
+    m_blur = m_blur * _marker_neighbourhood(m_prior)
     M_blur = fft2c(m_blur)
     M_prior = fft2c(m_prior)
     # Wiener deconvolution: H = M_blur * conj(M_prior) / (|M_prior|^2 + eps)
     H = M_blur * M_prior.conj() / (M_prior.abs().pow(2) + eps)
 
-    # Normalize spatial kernel to absolute sum = 1.0 (preserves phase/shift)
-    h = ifft2c(H)
-    h_sum = h.abs().sum(dim=(-2, -1), keepdim=True) + eps
-    h_norm = h / h_sum
-    return fft2c(h_norm)
+    # Unit gain at DC. An averaging blur has |H| <= 1, so the cap only removes the
+    # amplification where the prior has no energy.
+    dc = H[..., H.shape[-2] // 2, H.shape[-1] // 2].abs()[..., None, None]
+    H = H / (dc + eps)
+    return H / H.abs().clamp(min=1.0)
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -280,8 +231,8 @@ class FourierShiftOperator(_Task2Mixin, IGenerator, nn.Module):
             dx = self.delta_x.expand(B)
             dy = self.delta_y.expand(B)
 
-        kx = torch.linspace(-0.5, 0.5, W, device=x.device)
-        ky = torch.linspace(-0.5, 0.5, H, device=x.device)
+        kx = centred_freqs(W, x.device)
+        ky = centred_freqs(H, x.device)
         ky_g, kx_g = torch.meshgrid(ky, kx, indexing="ij")
         phase = (
             -2

@@ -2,19 +2,22 @@ r"""LCAH -- Lipschitz-Certified Acquisition Hypernetwork encoder.
 
 A target encoder conditioned on the continuous acquisition vector
 :math:`\boldsymbol\varphi=(\mathrm{TE},\mathrm{TR},\mathrm{TI},\alpha,B_0)`
-through a hypernetwork, with both networks spectral-normalised so the
-extrapolation certificate
+through a hypernetwork, with both networks spectral-normalised so an
+extrapolation certificate can be stated. The FiLM drift scales with the feature
+it multiplies, so the bound is relative to the size of the input:
 
 .. math::
 
-   \sup_{\mathbf x}\bigl\|f_{h_\psi(\boldsymbol\varphi)}(\mathbf x)
-       - f_{h_\psi(\boldsymbol\varphi^\ast)}(\mathbf x)\bigr\|
-   \;\le\; L_w L_h\,\lVert\boldsymbol\varphi - \boldsymbol\varphi^\ast\rVert
+   \mathrm{rms}\bigl(f_{h_\psi(\boldsymbol\varphi)}(\mathbf x)
+       - f_{h_\psi(\boldsymbol\varphi^\ast)}(\mathbf x)\bigr)
+   \;\le\; L_{\rm post}\,\sqrt{1+(L_{\rm pre}R+\|b\|)^2}\;L_h\,
+   \lVert\boldsymbol\varphi - \boldsymbol\varphi^\ast\rVert
 
-holds by construction (Section LCAH of the bundle design). Unlike HyperMorph or
-the neural-CDE acquisition-independent estimator, the discriminating point is the
-certificate, not the conditioning: the certified radius is reported at inference
-at no training cost.
+for every image with :math:`\mathrm{rms}(\mathbf x)\le R`, where
+:math:`\mathrm{rms}` is the channel norm averaged over pixels, :math:`b` the bias
+of the first convolution and :math:`L` the layers' operator norms. Unlike
+HyperMorph or the neural-CDE acquisition-independent estimator, the discriminating
+point is the certificate, not the conditioning.
 
 The hypernetwork emits FiLM modulation :math:`(\gamma,\beta)` for the target's
 feature map -- a real, Lipschitz-analysable weight-generation seam (the existing
@@ -26,6 +29,7 @@ not declare ``supports_contrast_conditioning`` (#1938).
 
 from __future__ import annotations
 
+import math
 from itertools import pairwise
 
 import torch
@@ -116,22 +120,32 @@ class LCAHEncoder(nn.Module):
         r"""Hypernetwork Lipschitz bound :math:`L_h=\prod\sigma_{\max}(W^h_\ell)`."""
         return spectral_norm_product(self.hypernet)
 
-    def lipschitz_target(self) -> float:
-        r"""Target Lipschitz bound :math:`L_w=\prod\sigma_{\max}(W^f_\ell)`."""
-        return spectral_norm_product(self.target_pre) * spectral_norm_product(self.target_post)
+    def acquisition_lipschitz(self, input_rms: float) -> float:
+        r"""Lipschitz constant of the per-pixel RMS output in :math:`\varphi`, for ``rms(x) <= R``.
 
-    def certified_radius(self, phi: torch.Tensor, phi_train: torch.Tensor) -> torch.Tensor:
-        r"""Certified drift radius :math:`L_w L_h\min_i\lVert\varphi-\varphi_i\rVert`.
+        The pre-convolution maps ``x`` to a feature of RMS at most
+        :math:`L_{\rm pre}R+\|b\|`, which multiplies the drift of :math:`\gamma`; the drift of
+        :math:`\beta` enters with factor 1. Cauchy-Schwarz over :math:`(\gamma,\beta)` joins them.
+        """
+        bias = float(torch.linalg.vector_norm(self.target_pre.bias.detach()))  # ty: ignore[not-callable]
+        feature_rms = spectral_norm_product(self.target_pre) * float(input_rms) + bias
+        film = math.sqrt(1.0 + feature_rms**2)
+        return spectral_norm_product(self.target_post) * film * self.lipschitz_hyper()
+
+    def certified_radius(
+        self, phi: torch.Tensor, phi_train: torch.Tensor, input_rms: float
+    ) -> torch.Tensor:
+        r"""Certified per-pixel RMS drift to the nearest training protocol.
 
         Args:
             phi: Query acquisition vector ``[acq_dim]``.
             phi_train: Training acquisition vectors ``[N, acq_dim]``.
+            input_rms: Bound :math:`R` on the RMS of the images the certificate covers.
 
         Returns:
             The certified worst-case prediction drift (zero at a training point).
         """
-        lipschitz = self.lipschitz_hyper() * self.lipschitz_target()
-        return extrapolation_radius(lipschitz, phi, phi_train)
+        return extrapolation_radius(self.acquisition_lipschitz(input_rms), phi, phi_train)
 
 
 __all__ = ["LCAHEncoder"]

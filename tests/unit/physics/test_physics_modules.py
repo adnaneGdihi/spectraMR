@@ -136,15 +136,6 @@ class TestPINN:
 class TestTrajectories:
     """Test k-space trajectory generation."""
 
-    def test_trajectory_factory_exists(self):
-        """Test trajectory factory exists."""
-        from spectramr.infrastructure.physics.trajectories import TrajectoryFactory
-        from spectramr.infrastructure.physics.trajectory_dispatch import get_trajectory
-
-        assert hasattr(TrajectoryFactory, "get_radial_trajectory")
-        assert hasattr(TrajectoryFactory, "get_spiral_trajectory")
-        assert callable(get_trajectory)
-
     def test_radial_trajectory_generation(self):
         """Test radial trajectory generation."""
         from spectramr.infrastructure.physics.trajectories import TrajectoryFactory

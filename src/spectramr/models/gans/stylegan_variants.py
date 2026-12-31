@@ -271,25 +271,6 @@ class StyleGANDiscriminator(IDiscriminator, nn.Module):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
 
-def get_stylegan2_pair(
-    z_dim=512,
-    style_dim=512,
-    n_mlp=8,
-    out_size=256,
-    in_channels=1,
-    **kwargs,
-):
-    generator = StyleGAN2Generator(
-        z_dim,
-        style_dim,
-        n_mlp,
-        out_size,
-        out_channels=in_channels,
-    )
-    discriminator = StyleGANDiscriminator(out_size, in_channels=in_channels)
-    return generator, discriminator
-
-
 class StyleKANMLP(nn.Module):
     """StyleKANMLP class."""
 

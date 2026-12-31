@@ -1,4 +1,4 @@
-"""Multi-block target masks of the JEPA strategy, moved out of the class file."""
+"""Multi-block target masks of the JEPA strategy."""
 # ruff: noqa: B008, RUF046
 
 from __future__ import annotations

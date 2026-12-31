@@ -1,7 +1,7 @@
 """TRELLIS Structured Latent VAE Generators.
 
 These classes wrap the reference TRELLIS Structured Latent VAE (SLat VAE)
-implementations so they can be created via the shared :class:`ModelFactory`.
+implementations so they can be built by name.
 The wrapper focuses on clean construction and data-shape validation while
 leaving heavy lifting to the upstream modules.
 """

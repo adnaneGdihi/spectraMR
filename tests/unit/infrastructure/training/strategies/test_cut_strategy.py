@@ -43,7 +43,7 @@ def minimal_cut_config() -> TrainingSettings:
     """Tiny frozen ``TrainingSettings`` carrying a ``cut_patch_nce`` list entry (the CUT
     PatchNCE weight and kwargs the strategy reads from the config SSOT)."""
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+        data={"loader": {"batch_size": 2}},
         model={
             "model_type": "cyclegan_generator",
             "in_channels": 1,
@@ -297,7 +297,7 @@ if __name__ == "__main__":
 
 def _cut_cfg_with_image_losses(image_losses: list[dict]) -> TrainingSettings:
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+        data={"loader": {"batch_size": 2}},
         model={"model_type": "cyclegan_generator", "in_channels": 1, "out_channels": 1},
         optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
@@ -328,6 +328,16 @@ def test_cut_mind_source_term_fires_through_compute() -> None:
     assert torch.isfinite(mind) and mind > 0
     # Same call: the total is adv_g + w_nce * nce + the source-role term.
     assert torch.allclose(out["g_total_loss"], out["adv_g"] + out["nce"] + mind, atol=1e-5)
+
+
+def test_cut_accepts_its_own_nce_entry_among_the_built_losses() -> None:
+    """The loss builder puts ``cut_patch_nce`` in ``env.losses``; CUT computes it inline."""
+    from spectramr.models.losses.registry import create_loss
+
+    strat = _make_strategy(_cut_cfg_with_image_losses([]))
+    strat.env.losses = {"cut_patch_nce": create_loss("cut_patch_nce")}  # ty: ignore[invalid-assignment]
+    out = strat._compute_losses_impl(_batch())
+    assert torch.allclose(out["g_total_loss"], out["adv_g"] + out["nce"], atol=1e-5)
 
 
 def test_cut_refuses_target_role_image_loss() -> None:

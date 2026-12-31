@@ -11,15 +11,13 @@ The package exposes:
 - :mod:`scores` — pluggable non-conformity score functions
   (absolute residual, quantile regression, conformalised quantile
   regression / CQR).
-- :class:`IConformalCalibrator` — duck-typed protocol used by the
-  reporting / strategy layer (re-exported here for convenience).
 
 See ``TODO/backlog_paradigm_expansion_roadmap.md`` PR-3 for the
 broader roadmap context.
 """
 
 from .chd import CalibratedHallucinationDetector, dkw_slack
-from .conformal import ConformalCalibrator, IConformalCalibrator, conformal_p_value
+from .conformal import ConformalCalibrator, conformal_p_value
 from .dice_risk_certificate import (
     DiceRiskCertificate,
     DiceRiskReport,
@@ -66,7 +64,6 @@ __all__ = [
     "DriftMonitor",
     "DiceRiskCertificate",
     "DiceRiskReport",
-    "IConformalCalibrator",
     "PACBayesCertificate",
     "PACBayesReport",
     "PathologyRecallCertificate",

@@ -190,3 +190,12 @@ def test_generator_forward_default_timesteps_is_zeros(
     assert len(args) >= 2, "Default-timesteps path must still call inner UNet with (x, t)"
     # The default must be all-zeros and match batch size.
     assert torch.equal(args[1], torch.zeros(2, dtype=args[1].dtype, device=args[1].device))
+
+
+def test_every_parameter_of_diffusion_unet_reaches_its_output() -> None:
+    """A layer the forward skips never trains, and DDP waits for its gradient."""
+    from spectramr.models.generators.diffusion_variants import DiffusionUNet
+
+    net = DiffusionUNet(in_channels=2, out_channels=1, base_features=16)
+    net(torch.randn(2, 2, 16, 16), torch.tensor([5, 800])).square().mean().backward()
+    assert [name for name, p in net.named_parameters() if p.grad is None] == []

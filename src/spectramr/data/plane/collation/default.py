@@ -1,6 +1,7 @@
 """``RobustCollateStrategy`` and ``FlowCollateStrategy``: torch's ``default_collate`` walk with
 its tensor leaf on the Rust stack (``native.plane_stack``), so the structure rules are torch's
-own and only the bytes move in Rust. Items of different dtypes are refused (torch promotes).
+own and only the bytes move in Rust. Items already on a device are stacked there. Items of
+different dtypes are refused (torch promotes).
 Equivalence: bitwise with the owners. Peak memory: the batch.
 """
 
@@ -18,6 +19,11 @@ from spectramr.data.plane._native import native
 
 
 def _stack(batch: Any, *, collate_fn_map: Any = None) -> torch.Tensor:
+    if batch[0].device.type != "cpu":
+        # Items a dataset computed on the device; the Rust stack reads CPU memory only.
+        if len({(t.device, t.dtype) for t in batch}) > 1:
+            raise ValueError("batch items differ in device or dtype")
+        return torch.stack(list(batch))
     return native.plane_stack(list(batch))
 
 

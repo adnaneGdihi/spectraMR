@@ -57,45 +57,6 @@ def safe_gradient_analysis(
     return analysis
 
 
-def safe_parameter_modification(
-    config: dict[str, Any],
-    modifications: dict[str, Any],
-) -> dict[str, Any]:
-    """Safely modify configuration parameters with string keys only.
-
-    Args:
-        config: Base configuration dictionary
-        modifications: Modifications to apply
-
-    Returns:
-        Modified configuration with safe string keys
-
-    """
-    modified_config = config.copy()
-
-    for param, value in modifications.items():
-        # Ensure all keys are strings
-        safe_param = str(param)
-
-        # Handle special parameter types
-        if "_multiplier" in safe_param:
-            base_param = safe_param.replace("_multiplier", "")
-            if base_param in modified_config:
-                modified_config[base_param] = modified_config[base_param] * float(value)
-            else:
-                modified_config[safe_param] = float(value)
-        elif "_divisor" in safe_param:
-            base_param = safe_param.replace("_divisor", "")
-            if base_param in modified_config:
-                modified_config[base_param] = modified_config[base_param] / float(value)
-            else:
-                modified_config[safe_param] = float(value)
-        else:
-            modified_config[safe_param] = value
-
-    return modified_config
-
-
 def safe_gradient_clipping(
     model: nn.Module,
     max_norm: float = 1.0,

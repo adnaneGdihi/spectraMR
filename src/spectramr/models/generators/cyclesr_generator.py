@@ -187,32 +187,3 @@ class CycleSRGenerator(nn.Module, IGenerator):
     def num_parameters(self) -> int:
         """Return the total number of parameters."""
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
-
-
-def create_cyclesr_generator(
-    in_channels: int = 3,
-    out_channels: int = 3,
-    n_feat: int = 64,
-    n_resblocks: int = 16,
-    scale: int = 4,
-) -> CycleSRGenerator:
-    """Factory function to create CycleSR generator.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output channels
-        n_feat: Number of feature channels
-        n_resblocks: Number of residual blocks
-        scale: Upscaling factor
-
-    Returns:
-        CycleSRGenerator instance
-
-    """
-    return CycleSRGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        n_feat=n_feat,
-        num_resblocks=n_resblocks,
-        scale=scale,
-    )

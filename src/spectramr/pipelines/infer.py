@@ -11,6 +11,7 @@ Single Source of Truth: TrainingSettings.from_yaml()
 import logging
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from enum import StrEnum
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from typing import Any
 import torch
 
 from spectramr.config.schemas.adapter_bank import AdapterBankConfig
+from spectramr.config.schemas.inference_adaptation import InferenceAdaptationConfig
 from spectramr.config.settings import TrainingSettings
 from spectramr.core.compute_device import resolve_torch_device
 from spectramr.core.metrics.data_range_contract import declared_data_range
@@ -28,20 +30,23 @@ from spectramr.data.chain.normalization_plan import NormalizationPlan
 from spectramr.data.plane.writers.service import writer_backend_provenance
 from spectramr.data.precision import active_precision
 from spectramr.data.readers.reader_backend import reader_backend_provenance
+from spectramr.data.scan_import.convert import scans_in
 from spectramr.domain.exceptions import ConfigurationError, DimensionMismatchError
-from spectramr.infrastructure.checkpointing.quantized_load import apply_checkpoint_quantization
-from spectramr.infrastructure.checkpointing.restore import weights
 from spectramr.infrastructure.inference.adapter_bank import AdapterBank
 from spectramr.infrastructure.inference.adapter_switch import AdapterSwitcher
 from spectramr.infrastructure.inference.inference_factory import (
-    InferenceStrategyFactory,
     resolve_inference_family,
+)
+from spectramr.infrastructure.inference.measured_objective import (
+    MeasuredObjective,
+    refuse_unadaptable,
 )
 from spectramr.infrastructure.inference.predict_contrast import (
     expand_conditioning,
     resolve_predict_conditioning,
     resolve_predict_contrast,
 )
+from spectramr.infrastructure.inference.predict_rung import RungServer
 from spectramr.infrastructure.logging.io_backend_provenance import io_backend_provenance
 from spectramr.infrastructure.logging.log_policy import apply_logging_config
 from spectramr.infrastructure.physics.sampling.mask_generator.poisson_backend import (
@@ -53,14 +58,20 @@ from spectramr.infrastructure.reporting.inference_artifacts import (
     write_inference_run_summary,
 )
 from spectramr.infrastructure.reporting.run_hook import maybe_run_reporting
-from spectramr.infrastructure.training.precision_reconciliation import apply_reconciled_precision
-from spectramr.infrastructure.training.utils.domain_inference import infer_output_domain
 from spectramr.infrastructure.validation.inference_settings import (
     _describe_inference_source,
     resolve_inference_settings,
+    scored_part,
 )
+from spectramr.models.init_registry import populate_model_registry
+from spectramr.pipelines.infer_chain import LoadedChain, refuse_beside_chain
 from spectramr.pipelines.infer_director import normalization_owner, run_infer_through_director
-from spectramr.pipelines.infer_gate import load_ood_gate
+from spectramr.pipelines.infer_model import LoadedModel, load_model, refuse_unserved_at_predict
+from spectramr.pipelines.infer_session import (
+    run_session_inference,
+    serves_sessions,
+    session_inputs,
+)
 
 
 class KSpaceScaleSource(StrEnum):
@@ -69,6 +80,46 @@ class KSpaceScaleSource(StrEnum):
     LOADER = "loader"  # the data chain's transform, on the declared scale reference
 
 logger = logging.getLogger(__name__)
+
+
+def open_model(
+    config: TrainingSettings,
+    checkpoint_path: Path,
+    device_obj: torch.device,
+    *,
+    part: str | None = None,
+    adaptation: InferenceAdaptationConfig | None = None,
+) -> LoadedModel:
+    """Refuse what predict does not serve, then build the arm's model and load its checkpoint.
+
+    ``part``: the part of the checkpoint to load; None: the one validation graded. ``adaptation``:
+    what the caller will ask of the model; an arm that cannot be adapted is refused here.
+    """
+    # Config loading validates names only; the strategy and domain gates below read the registry.
+    populate_model_registry()
+    _refuse_residual_at_predict(config)
+
+    # Workflow maturity gate — a STUB regime cannot run inference either.
+    # EVAL_ONLY regimes are allowed to predict (only training is blocked).
+    from spectramr.domain.workflows import enforce_pipeline_maturity_for_config
+
+    enforce_pipeline_maturity_for_config(config, "predict")
+    _refuse_reference_conditioned(config)
+
+    paradigm = _resolve_inference_paradigm(config)
+    multi_stage = _is_multi_stage(config)
+    logger.info(f"Config loaded: model={config.model.model_type}, paradigm={paradigm}")
+    if not multi_stage:
+        _refuse_unservable_strategy(config)
+    _refuse_adaptation(config, paradigm, adaptation)
+    return load_model(
+        config,
+        checkpoint_path,
+        device_obj,
+        paradigm=paradigm,
+        multi_stage=multi_stage,
+        part=part or scored_part(config),
+    )
 
 
 def run_inference_pipeline(
@@ -87,6 +138,9 @@ def run_inference_pipeline(
     reverse_mode: str | None = None,
     reverse_observed_input: str | None = None,
     adapter_bank: AdapterBankConfig | None = None,
+    loaded: LoadedModel | None = None,
+    adaptation: InferenceAdaptationConfig | None = None,
+    chain: LoadedChain | None = None,
 ) -> dict[str, Any]:
     """Unified inference pipeline using config-driven setup.
 
@@ -107,8 +161,8 @@ def run_inference_pipeline(
             CPU (see :mod:`spectramr.core.compute_device`).
         batch_size: None or 1. The director serves one volume per forward, sliced or whole
             as ``data.sampling.patch_size`` decides (:func:`~spectramr.core.volume_layout.volume_feed`).
-        acceleration: Not served through the director yet; a non-None value raises. The rung is
-            resolved from the whole volume (see :mod:`spectramr.infrastructure.inference.predict_rung`).
+        acceleration: Cold diffusion only: mask each fully sampled input to the rung for this R and
+            sample from it, as validation does (:mod:`spectramr.infrastructure.inference.predict_rung`).
         contrast_idx: Cold diffusion with ``num_contrasts > 0``: the contrast id fed to the
             model. Else it is read from a contrast keyword in each file name; neither source
             raises. See :mod:`spectramr.infrastructure.inference.predict_contrast`.
@@ -121,6 +175,12 @@ def run_inference_pipeline(
         reverse_observed_input: ``--reverse-observed-input``, likewise.
         adapter_bank: ``--adapter-bank``: the adapter of each volume is selected from its scan
             metadata and swapped in; a scan no adapter matches raises unless it names an override.
+        loaded: The result of :func:`open_model` for these ``settings`` and this checkpoint, so
+            that several calls share one load; a mismatch raises.
+        adaptation: ``--adapt-*``: gradient steps on each input's own measured k-space, on weights
+            that are restored after it (:mod:`spectramr.infrastructure.inference.adaptation`).
+        chain: ``--chain``, opened by :func:`~spectramr.pipelines.infer_chain.open_chain`; its first
+            stage is ``settings`` and ``checkpoint_path``.
 
     Returns:
         dict with output paths, metrics, and processing summary
@@ -173,110 +233,27 @@ def run_inference_pipeline(
     logger.info(
         "[config] inference settings from %s (%s)", config_source["path"], config_source["kind"]
     )
-    from spectramr.models.init_registry import populate_model_registry
-
-    # Config loading validates names only; the strategy and domain gates below read the registry.
-    populate_model_registry()
-    _refuse_residual_at_predict(config)
-
-    # Workflow maturity gate — a STUB regime cannot run inference either.
-    # EVAL_ONLY regimes are allowed to predict (only training is blocked).
-    from spectramr.domain.workflows import enforce_pipeline_maturity_for_config
-
-    enforce_pipeline_maturity_for_config(config, "predict")
-    _refuse_reference_conditioned(config)
-
-    paradigm = _resolve_inference_paradigm(config)
-    multi_stage = _is_multi_stage(config)
-    logger.info(f"Config loaded: model={config.model.model_type}, paradigm={paradigm}")
-    if not multi_stage:
-        _refuse_unservable_strategy(config)
+    if chain is not None:
+        refuse_beside_chain(
+            adaptation=adaptation, adapter_bank=adapter_bank, acceleration=acceleration,
+            contrast_idx=contrast_idx,
+        )  # fmt: skip
+        loaded = chain.first.loaded
+    if adapter_bank is not None and _is_multi_stage(config):
+        raise ConfigurationError("--adapter-bank is not served for a multi-stage checkpoint")
 
     # =====================================================================
-    # PHASE 2: Create Model/Strategy and Load Checkpoint
+    # PHASES 2-3: Create Model/Strategy and Load Checkpoint
     # =====================================================================
-    gate = None
-    if multi_stage:
-        if config.certification.ood_gate is not None:
-            raise ConfigurationError("certification.ood_gate is not supported on a multi-stage arm.")
-        logger.info("Using MultiTrainingStrategy for multi-stage inference")
-        from spectramr.infrastructure.inference.multi_inference_strategy import (
-            MultiInferenceStrategy,
-        )
-        from spectramr.infrastructure.training.strategies.pipeline_strategy import (
-            MultiTrainingStrategy,
-        )
-
-        if adapter_bank is not None:
-            raise ConfigurationError("--adapter-bank is not served for a multi-stage checkpoint")
-        multi_strategy = MultiTrainingStrategy(env=config, device=device_obj)
-        multi_strategy.load_checkpoint(str(checkpoint_path))
-        multi_strategy.eval_mode()
-
-        # We dummy-out the model variable for later phases
-        model = torch.nn.Identity()
-        if hasattr(multi_strategy, "multi_stages") and multi_strategy.multi_stages:
-            # Provide an internal module for shape/channel extraction
-            model = next(iter(multi_strategy.multi_stages.values()))
-
-        strategy = MultiInferenceStrategy(multi_strategy, device_obj, config.model_dump())
-        logger.info(f"Using inference strategy: {strategy.__class__.__name__}")
-    else:
-        logger.info(f"Creating model: {config.model.model_type}")
-        # Build through the SAME canonical builder training uses (the `fit.py`
-        # precedent for a pipeline importing ModelBuilder).
-        #
-        # `ModelFactory.create_model(config.model)` -- what this replaces -- was
-        # handed a bare ModelConfigSchema and so took the branch injecting only
-        # in/out_channels plus the two diffusion blocks. It never injected
-        # `acceleration_config`, dropped on all 58 kspace_filling arms, every
-        # one of which declares `undersampling:`; and never injected
-        # `kspace_log_scaled`, whose absence makes the 12 arms setting
-        # `output_kspace_clip_ratio` raise at construction (#1306).
-        #
-        # ModelBuilder's injections are contract-gated against the generator's
-        # own __init__ signature, so this cannot hand a model a kwarg it does
-        # not accept, and its SSOT reconciliations raise on a config that
-        # disagrees with itself. GeneratorBuilder places the module on
-        # `device_obj` as it builds, so no `.to()` is needed here.
-        from spectramr.infrastructure.training.builders.model_builder import ModelBuilder
-
-        model = ModelBuilder(config, device_obj).build_generator().validate().build()["generator"]
-        logger.info("Model created on %s via ModelBuilder", device_obj)
-
-        logger.info(f"Loading checkpoint: {checkpoint_path}")
-        weights(checkpoint_path, _scored_part(config), model, policy="exact")
-        if apply_checkpoint_quantization(model, checkpoint_path):
-            logger.info("Fake-quantization of the compress_ptq checkpoint attached")
-        logger.info("Checkpoint loaded successfully")
-
-        # Strict train<->infer transform parity: the signature the run stamped at save time.
-        from spectramr.data.chain.signature import enforce_train_infer_parity
-        from spectramr.infrastructure.checkpointing.restore import read_transform_signature
-
-        _infer_sig = enforce_train_infer_parity(
-            config, read_transform_signature(checkpoint_path)
-        )
-        logger.info(
-            "[STRICT-PARITY] Transform signature %s… — inference proceeds.",
-            _infer_sig[:16],
-        )
-        gate = load_ood_gate(config, Path(checkpoint_path), model, _infer_sig)
-
-        # =====================================================================
-        # PHASE 3: Create Inference Strategy (Training Paradigm)
-        # =====================================================================
-        logger.info(f"Creating inference strategy for paradigm: {paradigm}")
-        strategy = InferenceStrategyFactory.create(
-            model,
-            device_obj,
-            config.model_dump(),
-            strategy_type=paradigm,
-            output_domain=infer_output_domain(config),
-        )
-        # Before the director builds the loaders: it declares the compute dtype data.precision reads.
-        apply_reconciled_precision(config)
-        logger.info(f"Using inference strategy: {strategy.__class__.__name__}")
+    if loaded is None:
+        loaded = open_model(config, checkpoint_path, device_obj, adaptation=adaptation)
+    else:  # it may have been opened without the adaptation
+        _refuse_adaptation(config, loaded.paradigm, adaptation)
+    loaded.check(config, checkpoint_path)
+    model, strategy = loaded.model, loaded.strategy
+    # The gate sums residuals per volume name, so a shared one would add runs together.
+    gate = None if loaded.gate is None else loaded.gate.fresh()
+    paradigm, multi_stage = loaded.paradigm, loaded.multi_stage
 
     # =====================================================================
     # PHASE 4: Route every input through the director
@@ -299,26 +276,83 @@ def run_inference_pipeline(
     output_path = Path(output_path)
     output_path.mkdir(parents=True, exist_ok=True)
     logger.info(f"Output directory: {output_path}")
+    if session_inputs(config, input_files):
+        if any(value is not None for value in (adapter_bank, acceleration, contrast_idx)):
+            raise ConfigurationError(
+                "--adapter-bank, --acceleration and --contrast-idx are not read for session files"
+            )
+        if gate is not None:
+            raise ConfigurationError(
+                "certification.ood_gate scores one volume at a time and is not served for session "
+                "files: their outputs would carry no verdict"
+            )
+        refuse_unserved_at_predict(config, strategy, None)
+        return run_session_inference(
+            config,
+            model,
+            input_files,
+            output_path,
+            device_obj,
+            adaptation=adaptation,
+            record={
+                "config_used": config_source["path"],
+                "config_source": config_source,
+                "checkpoint_used": str(checkpoint_path),
+                "paradigm": paradigm,
+                "model_type": config.model.model_type,
+                "pipeline_version": INFER_PIPELINE_VERSION,
+                "seed": run_seed(),
+            },
+        )
 
     owner = bool(getattr(strategy, "owns_kspace_normalization", False))
-    _refuse_unserved_at_predict(config, strategy, acceleration)
-    finalize, kspace_written = _written_domain(config)
+    refuse_unserved_at_predict(config, strategy, acceleration)
+    # What is written and scored is what the last network returns.
+    written = config if chain is None else chain.last.config
+    finalize, kspace_written = _written_domain(written)
     evaluator = InferenceEvaluator(
-        _declared_metrics(config), device=str(device_obj), data_range=declared_data_range(config, config.metrics)
+        _declared_metrics(written),
+        device=str(device_obj),
+        data_range=declared_data_range(written, written.metrics),
     )
     switcher = _adapter_switcher(adapter_bank, model)
-    predict = _batch_predictor(
-        config,
-        model,
-        strategy,
-        device_obj,
-        multi_stage=multi_stage,
-        contrast_idx=contrast_idx,
-        switcher=switcher,
-    )
+    rungs = RungServer(strategy, acceleration)
+    adapted: dict[str, MeasuredObjective] = {}
+
+    def predictor(
+        arm: TrainingSettings,
+        net: LoadedModel,
+        adapt: InferenceAdaptationConfig | None,
+        name: str,
+        *,
+        written: bool = True,
+    ) -> Callable[[torch.Tensor, Mapping[str, Any]], torch.Tensor]:
+        net.model.eval()
+        if adapt is not None:
+            adapted[name] = MeasuredObjective(arm, net.strategy, adapt)
+        return _batch_predictor(
+            arm,
+            net.model,
+            net.strategy,
+            device_obj,
+            multi_stage=multi_stage,
+            contrast_idx=contrast_idx,
+            switcher=switcher,
+            rungs=rungs if net is loaded else RungServer(net.strategy, None),
+            adapted=adapted.get(name),
+            written=written,
+        )
+
+    if chain is None:
+        predict = predictor(config, loaded, adaptation, "")
+    else:
+        predict = chain.predictor(
+            lambda s, written: predictor(
+                s.config, s.opened, s.declared.adapt, s.declared.name, written=written
+            )
+        )
     started_at = time.monotonic()
 
-    model.eval()
     routed = run_infer_through_director(
         config,
         input_files,
@@ -347,6 +381,7 @@ def run_inference_pipeline(
         "output_intensity": {
             "writer": "director",
             "format": routed["output_format"],
+            "dicom_series": routed["dicom_series"],
             "kspace_to_magnitude": kspace_written,
             "kspace_denormalized": routed["kspace_denormalized"],
             "normalization_owner": routed["normalization_owner"],
@@ -364,6 +399,8 @@ def run_inference_pipeline(
                 "chunk_size",
                 "index_path",
                 "data_plane",
+                "imported_inputs",
+                "canonical_orientation",
             )
         },
         "num_processed": routed["num_volumes"],
@@ -371,11 +408,16 @@ def run_inference_pipeline(
         "data_consistency_at_predict": strategy.predict_dc_provenance(),
         "draws_at_predict": strategy.draw_provenance(),
         "kspace_at_predict": _kspace_provenance(config, owner),
-        "rung_at_predict": {"acceleration_requested": acceleration, "files": []},
+        "rung_at_predict": {"acceleration_requested": acceleration, "files": rungs.files},
         "ood_gate_at_predict": routed["ood_gate"],
     }
     if switcher is not None:
         results["adapter_selection"] = switcher.summary()
+    # Present only when asked for, so an ordinary run's records are unchanged.
+    opted = {} if chain is None else {"chain": chain.stamp(adapted)}
+    if chain is None and adapted:
+        opted["adaptation_at_predict"] = adapted[""].adapter.provenance()
+    results.update(opted)
     artifacts = evaluator.write(output_path)
     write_inference_run_summary(
         output_path,
@@ -406,6 +448,7 @@ def run_inference_pipeline(
             "input_routing": results["input_routing"],
             "output_intensity": results["output_intensity"],
             **({"adapter_selection": results["adapter_selection"]} if switcher else {}),
+            **opted,
         },
     )
     outcomes = evaluator.outcomes()
@@ -441,40 +484,6 @@ def _refuse_residual_at_predict(config: Any) -> None:
         )
 
 
-def _refuse_unserved_at_predict(config: Any, strategy: Any, acceleration: float | None) -> None:
-    """Raise for a per-file feature the director route does not serve, before any file is read."""
-    from spectramr.infrastructure.training.strategies.mixins.recorrupted_inference import (
-        resolve_recorrupted_inference,
-    )
-
-    if config.validation is not None and config.validation.export_kspace:
-        raise ConfigurationError(
-            "validation.export_kspace is read by the held-out test pass only; plain infer writes "
-            "no k-space. Run `spectramr infer --test-split -O validation.export_kspace=true`."
-        )
-    if acceleration is not None:
-        raise ConfigurationError(
-            f"--acceleration={acceleration:g} is not served through the director: the rung is "
-            "built from the whole volume. Run the cold-diffusion ladder through validation."
-        )
-    if getattr(strategy, "predict_dc", None) is not None:
-        raise ConfigurationError(
-            "physics.data_consistency.apply_at_predict is not served through the director: its "
-            "mask and measurement are per volume. Disable it for infer, or run validation."
-        )
-    if resolve_recorrupted_inference(config) is not None:
-        raise ConfigurationError(
-            "validation.scoring.recorrupted_inference is not served through the director: its "
-            "estimator reads the validation batch's maps and noise covariance. Run validation."
-        )
-    # The inference strategy's capability to unwhiten, not the arm's model type (settings).
-    if config.data.coils.whitening.enabled and not getattr(strategy, "unwhitens_coils", False):
-        raise ConfigurationError(
-            "data.coils.whitening.enabled: the val chain whitens the input, and "
-            f"{type(strategy).__name__} cannot map its output back to raw coils."
-        )
-
-
 def _batch_predictor(
     config: Any,
     model: torch.nn.Module,
@@ -483,14 +492,20 @@ def _batch_predictor(
     *,
     multi_stage: bool,
     contrast_idx: int | None,
+    rungs: RungServer,
     switcher: AdapterSwitcher | None = None,
+    adapted: MeasuredObjective | None = None,
+    written: bool = True,
 ) -> Callable[[torch.Tensor, Mapping[str, Any]], torch.Tensor]:
     """The per-batch forward the director calls: the strategy's own ``infer_single`` and kwargs.
 
     The strategy keeps its sampling loop. The kwargs are what the old per-file path supplied:
     the loader's scale for a strategy that inverts it on its own output, the acquired lines of a cold-diffusion
-    forward, and the contrast or conditioning the file name or the loader names.
+    forward, and the contrast or conditioning the file name or the loader names. ``adapted``: adapts
+    the weights to each batch around its forward. ``written``: False for a network whose output
+    another one reads: it gets ``forward_tensor``, without the rescaling and clamping meant for files.
     """
+    forward = strategy.infer_single if written else strategy.forward_tensor
     owner = bool(getattr(strategy, "owns_kspace_normalization", False))
     run_kwargs = strategy.settings_kwargs(config)
     in_channels = getattr(unwrap_model(model), "in_channels", None)
@@ -509,7 +524,7 @@ def _batch_predictor(
     def predict(model_input: torch.Tensor, batch: Mapping[str, Any]) -> torch.Tensor:
         source = Path(_single(batch["source_path"]))
         if switcher is not None:
-            switcher.activate(str(source), batch)
+            switcher.activate(str(_single(batch.get("numbered", source))), batch)
         if expected_channels is not None and model_input.shape[1] != expected_channels:
             raise DimensionMismatchError(
                 f"{source.name}: the input has {model_input.shape[1]} channel(s) after the "
@@ -524,13 +539,8 @@ def _batch_predictor(
             kwargs["coil_unwhitener"] = batch["coil_unwhitener"].to(device_obj)
         if owner and getattr(strategy, "acquisition_line_dim", None) is not None:
             kwargs["measured_lines"] = _predict_acquired_lines(strategy, source, model_input)
-        if getattr(strategy, "rung_process", None) is not None and per_file(
-            "has_mask", source, lambda: _file_has_mask(source)
-        ):
-            raise ConfigurationError(
-                f"{source.name} carries a mask dataset, which selects a cold-diffusion rung. Rung "
-                "predict is not served through the director."
-            )
+        model_input, rung = rungs.serve(source, model_input, batch, kwargs.get("measured_lines"))
+        kwargs.update(rung)
         rows = model_input.shape[0]
         conditioning = per_file(
             "conditioning",
@@ -545,15 +555,21 @@ def _batch_predictor(
             )
             if contrast is not None:
                 kwargs["contrast_idx"] = contrast.expand(rows)
-        with torch.no_grad():
+        steps = nullcontext()
+        if adapted is not None:
+            planes = torch.as_tensor(batch.get("slice_index", 0)).reshape(-1).tolist()
+            name = str(_single(batch.get("file_id", source.name)))
+            item = f"{name}, slices {planes[0]}-{planes[-1]}"
+            steps = adapted.on(item, model_input, batch, kwargs)
+        with steps, torch.no_grad():
             if multi_stage:
                 if kwargs:
                     raise ConfigurationError(
                         "A multi-stage checkpoint takes no per-file kwargs, but this arm needs "
                         f"{sorted(kwargs)}."
                     )
-                return _first(strategy.infer_single(model_input))
-            return _first(strategy.infer_single(model_input, **kwargs))
+                return _first(forward(model_input))
+            return _first(forward(model_input, **kwargs))
 
     return predict
 
@@ -574,12 +590,6 @@ def _single(value: Any) -> Any:
     if isinstance(value, torch.Tensor):
         return value.reshape(-1)[0].item()
     return value
-
-
-def _file_has_mask(path: Path) -> bool:
-    from spectramr.data.io_strategies import load_h5_dataset_if_present
-
-    return load_h5_dataset_if_present(path, "mask") is not None
 
 
 def _written_domain(config: Any) -> tuple[Callable[[torch.Tensor], torch.Tensor] | None, bool]:
@@ -652,7 +662,15 @@ def _kspace_provenance(config: Any, owner: bool) -> dict[str, Any]:
 
 def _resolve_inference_paradigm(config: Any) -> str:
     """The inference family the arm's training strategy class declares."""
-    return resolve_inference_family(config)
+    return resolve_inference_family(config, own_forward=serves_sessions(config))
+
+
+def _refuse_adaptation(
+    config: Any, paradigm: str, adaptation: InferenceAdaptationConfig | None
+) -> None:
+    """Raise for an arm that ``adaptation`` cannot adapt; the session route checks its own."""
+    if adaptation is not None and not serves_sessions(config):
+        refuse_unadaptable(config, paradigm, adaptation)
 
 
 def _is_multi_stage(config: Any) -> bool:
@@ -701,16 +719,6 @@ def _declared_metrics(config: TrainingSettings) -> list[str]:
     return MetricsMixin._extract_metrics_from_config(SimpleNamespace(), config.metrics)
 
 
-def _scored_part(config: TrainingSettings) -> str:
-    """The checkpoint part validation graded: the EMA shadow when the arm trains one.
-
-    A file from an EMA arm without a shadow makes ``weights`` raise, which is the
-    intended refusal: the live generator there is not the model that was selected.
-    """
-    ema = getattr(config, "ema", None)
-    return "ema" if ema is not None and ema.enabled else "generator"
-
-
 def _collect_input_files(input_path: Path) -> list[Path]:
     """Collect all valid input files."""
     input_files = []
@@ -718,9 +726,9 @@ def _collect_input_files(input_path: Path) -> list[Path]:
     if input_path.is_file():
         if input_path.suffix == ".txt":
             # File manifest
-            logger.info(f"Reading file manifest from {input_path}")
+            logger.info("Reading the input files from a list")
             with open(input_path) as f:
-                for line in f:
+                for number, line in enumerate(f, 1):
                     line = line.strip()
                     if not line:
                         continue
@@ -730,7 +738,7 @@ def _collect_input_files(input_path: Path) -> list[Path]:
                     if p.exists():
                         input_files.append(p)
                     else:
-                        logger.warning(f"File not found: {line}")
+                        logger.warning("Line %d of the input list names no file", number)
         else:
             # Single file
             input_files = [input_path]
@@ -738,6 +746,8 @@ def _collect_input_files(input_path: Path) -> list[Path]:
         # Directory - collect all data files
         for suffix in ["*.nii.gz", "*.nii", "*.npy", "*.h5", "*.hdf5"]:
             input_files.extend(input_path.glob(suffix))
+        # A folder of DICOM slices or a ParaVision experiment is one input, not a list of files.
+        input_files.extend(scans_in(input_path))
 
     return sorted(set(input_files))  # Remove duplicates
 

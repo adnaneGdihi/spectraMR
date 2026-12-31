@@ -6,6 +6,7 @@ import pytest
 import torch
 from torch import nn
 
+from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.models.generators.score_based_diffusion_generator import (
     ScoreBasedDiffusionGenerator,
 )
@@ -125,3 +126,49 @@ def test_vesde_refuses_the_discrete_path() -> None:
         # A time index in [0, N) is the same conditioning domain the engine feeds (t * (N - 1)).
         assert gen(x, timesteps=torch.tensor([499.5])).shape == x.shape
         assert gen(x, timesteps=torch.tensor([3])).shape == x.shape
+
+
+class _RaisesInside(nn.Module):
+    """Time-conditioned network with a bug that fires only when it receives a timestep."""
+
+    def forward(self, x: torch.Tensor, t: torch.Tensor | None = None) -> torch.Tensor:
+        if t is not None:
+            raise TypeError("a bug inside the network")
+        return x
+
+
+def test_a_type_error_inside_the_denoiser_propagates_instead_of_dropping_the_timestep() -> None:
+    gen = build_with_module(
+        ScoreBasedDiffusionGenerator, _RaisesInside(), timesteps=8, device="cpu"
+    )
+    with pytest.raises(TypeError, match="a bug inside the network"):
+        gen(torch.rand(1, 1, 8, 8), timesteps=torch.tensor([2]))
+
+
+class _PerfectX0(nn.Module):
+    """A network fit to the clean image without error."""
+
+    def __init__(self, clean: torch.Tensor) -> None:
+        super().__init__()
+        self.clean = nn.Parameter(clean)
+
+    def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        return self.clean.expand_as(x)
+
+
+@pytest.mark.parametrize("sampler", ["dds", "dynamic_dps"])
+def test_a_posterior_sampler_reads_an_x0_trained_network_as_x0(sampler: str) -> None:
+    clean = torch.zeros(1, 1, 16, 16)
+    clean[..., 4:12, 5:11] = 0.7
+    mask = torch.zeros(1, 1, 16, 16)
+    mask[..., ::3] = 1.0
+    gen = build_with_module(
+        ScoreBasedDiffusionGenerator,
+        _PerfectX0(clean),
+        timesteps=1000,
+        device="cpu",
+        inference_sampler=sampler,
+    )
+    gen.network_predicts_x0 = True
+    out = gen.sample(measurement=fft2c(clean.to(torch.complex64)) * mask, mask=mask)
+    assert (out.abs() - clean).abs().max() < 0.05

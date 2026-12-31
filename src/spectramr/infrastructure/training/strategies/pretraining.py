@@ -15,13 +15,16 @@ from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_lo
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.sampling import MaskGenerator, MaskType
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedMAELossComputer
 
 from .base import BaseTrainingStrategy
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin, own_loss_computer
 from .mixins.utils import interleave_complex_channels
 from .patch_masking import create_patch_mask
-from .rng_streams import strategy_generator, validation_sample_seeds
+from .rng_streams import host_seeds, strategy_generator, validation_sample_seeds
 from .validation_windowing import (
     crop_to,
     pad_to,
@@ -60,7 +63,7 @@ def kspace_masked_input(
     return recovered.real if was_real else recovered
 
 
-class MAEPretrainingStrategy(BaseTrainingStrategy):
+class MAEPretrainingStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Masked Autoencoder (MAE) pretraining strategy for self-supervised learning.
 
     Implements MAE pretraining where random patches are masked and the model learns
@@ -115,8 +118,9 @@ class MAEPretrainingStrategy(BaseTrainingStrategy):
     ## Loss Components
 
     - **Reconstruction Loss**: MSE on masked patch pixels (primary)
-       - L_mae = ||x_hat - x||² computed only on masked patches
-       - Visible patches provide context without loss signal
+       - L_mae = ||x_hat - x||² computed only on masked patches when the model drops patch
+         tokens itself (``owns_spatial_masking``); visible patches provide context only
+       - Over every pixel for k-space masking and for a network fed the masked image
 
     - **Optional Perceptual Loss**: VGG features (if configured)
 
@@ -184,6 +188,10 @@ class MAEPretrainingStrategy(BaseTrainingStrategy):
 
     capabilities = StrategyCapabilities(paradigm="ssl", lifecycle_stage=LifecycleStage.PRETRAIN)
 
+    #: Loss ownership (#1918): the loss computer evaluates l1/l2 and every declared built term.
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1", "l2"})
+    folds_image_losses: ClassVar[bool | None] = True
+
     inference_family: ClassVar[str | None] = "mae"
 
     #: The training-mask stream: one per rank, carried through the checkpoint.
@@ -227,17 +235,16 @@ class MAEPretrainingStrategy(BaseTrainingStrategy):
         mask_domain, mask_ratio, patch_size = self._mae_masking()
         if mask_domain == "kspace":
             if seeds is None:
-                seeds = torch.randint(
-                    0, 2**31 - 1, (images.shape[0],), generator=self._mask_rng
-                ).tolist()
+                seeds = host_seeds(images.shape[0], self._mask_rng)
             # The k-space mask is the corruption; the model must not drop patches too.
             gen_kwargs["disable_spatial_masking"] = True
             return kspace_masked_input(images, seeds, mask_ratio)
         if getattr(unwrap_model(self.env.generator), "owns_spatial_masking", False):
             if seeds is None:
-                seeds = torch.randint(0, 2**31 - 1, (1,), generator=self._mask_rng).tolist()
+                seeds = host_seeds(1, self._mask_rng)
             # The model's own mask draw: one seed, or one per row on the validation path.
             gen_kwargs["mask_seed"] = int(seeds[0]) if len(seeds) == 1 else [int(s) for s in seeds]
+            gen_kwargs["return_mask"] = True
             return images
         height, width = images.shape[-2:]
         mask = create_patch_mask(
@@ -253,76 +260,52 @@ class MAEPretrainingStrategy(BaseTrainingStrategy):
         mask = mask.view(images.shape[0], *([1] * (images.dim() - 3)), height, width)
         return images.masked_fill(mask, 0.0)
 
+    @staticmethod
+    def _split_outputs(
+        outputs: Any, gen_kwargs: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """``(reconstruction, dropped-pixel mask)``; the mask is None unless the model owns masking."""
+        if gen_kwargs.get("return_mask"):
+            reconstruction, mask = outputs
+            return reconstruction, mask
+        if isinstance(outputs, dict):
+            return outputs.get("reconstruction", outputs), None
+        # Some models return a (reconstruction, ...) tuple.
+        return (outputs[0] if isinstance(outputs, tuple) else outputs), None
+
     def _setup_strategy_specific_components(self) -> None:
         """Initialize MAE-specific components and perform validation."""
         self._verify_strategy_config()
         self._log_config_features(self.logging_service)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """Self-supervised on the high-res image: the adapter-chained target_batch is the input.
+
+        The graded target is that clean image, captured before masking; a corrupted target
+        makes the identity map optimal (pitfall #20).
         """
-        Compute losses for MAE pretraining step with AMP support.
-
-        Phase 4b-2: Enhanced with LossResult infrastructure for metrics tracking.
-        Self-supervised contrastive loss computation.
-
-        Args:
-            input_batch: Low-resolution input tensor batch (unused for MAE).
-            target_batch: High-resolution input tensor batch (used as input and target).
-            epoch: Current epoch index.
-            **kwargs: Additional optional context (may include batch dict).
-
-        Returns:
-            Dictionary of loss tensors.
-        """
-        # Self-supervised on the high-res image: the adapter-chained target_batch is the input.
-        input_batch = target_batch
-
-        # The target is the clean image, captured before masking overwrites the
-        # generator input; a corrupted target makes the identity map optimal (pitfall #20).
-        mae_target = input_batch
-
+        gen_kwargs = dict(step.extras)
         # A fresh mask per sample and step, drawn from the run's seeded stream.
-        input_batch = self._masked_generator_input(input_batch, None, kwargs)
-        outputs = self.env.generator(input_batch, **kwargs)
+        model_input = self._masked_generator_input(step.target_batch, None, gen_kwargs)
+        return PreparedInputs(model_input, gen_kwargs, {"target": step.target_batch})
 
-        # Handle both dict and tensor outputs
-        if isinstance(outputs, dict):
-            reconstruction = outputs.get("reconstruction", outputs)
-        elif isinstance(outputs, tuple):
-            # Some models return (reconstruction, ...) tuple
-            reconstruction = outputs[0]
-        else:
-            # Standard tensor output
-            reconstruction = outputs
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        kwargs = dict(prepared.forward_kwargs)
+        outputs = self.env.generator(prepared.model_input, **kwargs)
+        reconstruction, patch_mask = self._split_outputs(outputs, kwargs)
+        return Prediction(reconstruction, intermediates=[] if patch_mask is None else [patch_mask])
 
-        # [FIX] Use Unified Loss Computer (SSOT)
-        env_losses = {}
-        if self.env and hasattr(self.env, "losses"):
-            env_losses = self.env.losses or {}
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        mask = prediction.intermediates[0] if prediction.intermediates else None
+        target = prepared.batch_context["target"]
+        return LossInputs(pred=prediction.output, target=target, kwargs={"mask": mask})
 
-        iteration = int(kwargs.get("iteration", 0) or 0)
-        loss_output = self.loss_computer.compute(
-            pred=reconstruction,
-            target=mae_target,
-            epoch=epoch,
-            iteration=iteration,
-            losses_dict=env_losses,
-        )
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return ()
 
-        total_loss = loss_output.total
-        components = loss_output.components
-
-        self._loss_dict_reuse.clear()
-        self._loss_dict_reuse.update(components)
-        self._loss_dict_reuse["g_total_loss"] = total_loss
-
-        return self._loss_dict_reuse
+    _step_computer = own_loss_computer
 
     def _tile_validation_input(
         self, x: torch.Tensor
@@ -409,13 +392,10 @@ class MAEPretrainingStrategy(BaseTrainingStrategy):
         self.env.generator.eval()
         outputs = self.env.generator(input_batch, **gen_kwargs)
 
-        # Handle different output formats
-        if isinstance(outputs, dict):
-            reconstruction = outputs.get("reconstruction", outputs)
-        elif isinstance(outputs, tuple):
-            reconstruction = outputs[0]
-        else:
-            reconstruction = outputs
+        reconstruction, patch_mask = self._split_outputs(outputs, gen_kwargs)
+        if patch_mask is not None:
+            # The loss leaves the visible patches unconstrained, so grade them as given.
+            reconstruction = torch.where(patch_mask.bool(), reconstruction, mae_target)
 
         if grid is not None:
             # Crop the padding off before anything is graded.

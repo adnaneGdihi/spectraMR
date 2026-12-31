@@ -4,8 +4,8 @@ Targets ``spectramr.models.encoders.lcah_encoder``.
 
 LCAH conditions a target encoder on the acquisition vector through a
 hypernetwork, with both spectral-normalised so the extrapolation certificate
-:math:`L_w L_h\lVert\boldsymbol\varphi-\boldsymbol\varphi^\ast\rVert` holds by
-construction. The certificate is zero at a training acquisition (consistency) and
+:math:`L(R)\lVert\boldsymbol\varphi-\boldsymbol\varphi^\ast\rVert` on the per-pixel
+RMS drift holds for every image of RMS at most :math:`R`. The certificate is zero at a training acquisition (consistency) and
 grows with distance.
 """
 
@@ -37,15 +37,36 @@ def test_forward_consumes_acquisition_vector() -> None:
 def test_certified_radius_zero_at_training_acquisition() -> None:
     enc = _encoder(use_spectral_norm=True)
     phi_train = torch.tensor([[80.0, 3000.0, 0.0, 90.0, 3.0], [60.0, 2000.0, 0.0, 90.0, 1.5]])
-    r = enc.certified_radius(torch.tensor([80.0, 3000.0, 0.0, 90.0, 3.0]), phi_train)
+    r = enc.certified_radius(torch.tensor([80.0, 3000.0, 0.0, 90.0, 3.0]), phi_train, 1.0)
     assert float(r) == pytest.approx(0.0, abs=1e-5)
 
 
 def test_certified_radius_positive_for_unseen_acquisition() -> None:
     enc = _encoder(use_spectral_norm=True)
     phi_train = torch.tensor([[80.0, 3000.0, 0.0, 90.0, 3.0]])
-    r = enc.certified_radius(torch.tensor([80.0, 3000.0, 0.0, 90.0, 7.0]), phi_train)
+    r = enc.certified_radius(torch.tensor([80.0, 3000.0, 0.0, 90.0, 7.0]), phi_train, 1.0)
     assert float(r) > 0.0
+
+
+@pytest.mark.parametrize("scale", [0.1, 1.0, 10.0])
+def test_certified_radius_bounds_the_observed_drift(scale: float) -> None:
+    """The drift grows with the input, and the radius for that input RMS stays above it."""
+    enc = _encoder(use_spectral_norm=True)
+    with torch.no_grad():
+        for layer in (enc.target_pre, enc.target_post[1]):
+            # Smooth kernels: their operator norm exceeds the norm of the reshaped kernel.
+            layer.parametrizations.weight.original.fill_(1.0)
+    enc.train()(torch.rand(1, 1, 8, 8), torch.rand(1, 5))  # refresh the power iteration
+    enc.eval()
+    phi_star = torch.rand(1, 5)
+    x = scale * (1.0 + 0.1 * torch.randn(8, 1, 32, 32))
+    rms = float(x.square().mean(dim=(1, 2, 3)).max().sqrt())
+    with torch.no_grad():
+        for _ in range(10):
+            phi = phi_star + torch.randn(1, 5)
+            drift = enc(x, phi.expand(8, -1)) - enc(x, phi_star.expand(8, -1))
+            observed = drift.square().sum(dim=1).mean(dim=(1, 2)).sqrt().max()
+            assert observed <= enc.certified_radius(phi[0], phi_star, rms)
 
 
 def test_spectral_norm_bounds_hypernetwork_lipschitz() -> None:

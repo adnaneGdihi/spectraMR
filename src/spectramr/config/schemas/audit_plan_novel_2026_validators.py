@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from spectramr.config.schemas.data.scanner_twin_trajectories import PLANAR
 from spectramr.config.schemas.validator_registry import (
     ValidationRule,
     ValidatorRegistry,
@@ -166,6 +167,34 @@ def _validate_epi_phase_encode_direction_required(
     return []
 
 
+def _validate_epi_echo_spacing_of_the_simulated_run(config: dict[str, Any]) -> list[str]:
+    """A simulated run plays its echo spacing, so a second one written by hand could only differ."""
+    data = config.get("data") or {}
+    twin = data.get("scanner_twin") or {}
+    simulated = data.get("dataset_type") == "scanner_twin" and twin.get("item") == "series"
+    block = (config.get("training") or {}).get("beltrami_epi_distortion") or {}
+    read = block.get("t_esp") == "batch"
+    out = []
+    if read != simulated:
+        out.append(
+            "training.beltrami_epi_distortion.t_esp: batch goes with data.dataset_type: "
+            "scanner_twin, item: series, and that route takes no other value."
+        )
+    if simulated and "b0" not in (twin.get("corrects") or []):
+        out.append(
+            "beltrami_epi_distortion warps the target into the input: "
+            "data.scanner_twin.corrects must name b0."
+        )
+    if simulated and (twin.get("functional") or {}).get("slices", 1) != 1:
+        out.append("beltrami_epi_distortion warps one slice: data.scanner_twin.functional.slices: 1.")
+    if simulated and (twin.get("functional") or {}).get("echo_times_ms"):
+        out.append("beltrami_epi_distortion warps one echo: leave out functional.echo_times_ms.")
+    protocols = twin.get("protocols") or {}
+    if simulated and any(p.get("family") not in PLANAR for p in protocols.values()):
+        out.append(f"beltrami_epi_distortion needs data.scanner_twin.protocols of {PLANAR}.")
+    return out
+
+
 # --------------------------------------------------------------------- #
 # MRF §1 — Spiral MRF reconstruction needs per-timepoint rotation schedule.
 # --------------------------------------------------------------------- #
@@ -291,6 +320,14 @@ _RULES = [
             "axis in the data block (fMRI §2)."
         ),
         validator_fn=_validate_epi_phase_encode_direction_required,
+        severity="error",
+        applies_to=["beltrami_epi_distortion"],
+    ),
+    ValidationRule(
+        name="epi_echo_spacing_of_the_simulated_run",
+        category="audit_plan_novel_2026",
+        description="A simulated BOLD run gives the strategy the echo spacing it played.",
+        validator_fn=_validate_epi_echo_spacing_of_the_simulated_run,
         severity="error",
         applies_to=["beltrami_epi_distortion"],
     ),

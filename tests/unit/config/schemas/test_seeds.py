@@ -16,7 +16,7 @@ pytestmark = pytest.mark.unit
 
 def _settings(**blocks):
     base = {
-        "data": {"train_path": "/tmp/t", "val_path": "/tmp/v"},
+        "data": {},
         "optimization": {"optimizer": {"learning_rate": 1e-4}},
         "logging": {},
         "model": {"model_type": "unet"},

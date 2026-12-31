@@ -212,11 +212,19 @@ def _deepspeed(net: nn.Module, device: torch.device, variant: dict, accum: int):
     return engine, ds_opt, executor
 
 
+def _reported_sum(terms: dict) -> torch.Tensor:
+    """Report the terms whose weight is not 0, as the step engine does, and return their sum."""
+    from spectramr.core.step0_probe import report_weighted_terms
+
+    live = {name: vw for name, vw in terms.items() if vw[1] != 0}
+    report_weighted_terms(live)
+    return sum(weight * value for value, weight in live.values())
+
+
 def _train(
     device: torch.device, rank: int, variant: dict, accum: int, run_dir: str | None
 ) -> tuple[list[dict[str, torch.Tensor]], dict]:
     from spectramr.core.module_utils import unwrap_model
-    from spectramr.core.step0_probe import reported_sum
     from spectramr.infrastructure.training import gradient_conflict as gc
 
     build = {"deepspeed": _deepspeed, "fsdp": _fsdp}.get(variant["backend"], _ddp)
@@ -259,7 +267,7 @@ def _train(
                     seen["refs"].append(_reference(state, x, y, variant.get("module")))
 
             def closure(x=x, y=y):
-                loss = reported_sum(_terms(model(x), y, tv_weight))
+                loss = _reported_sum(_terms(model(x), y, tv_weight))
                 if variant.get("plant") == "sum_mismatch" and rec is not None:
                     return loss + 1.0 if rank == 0 else loss * float("nan")
                 return loss

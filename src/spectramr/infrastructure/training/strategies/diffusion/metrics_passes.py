@@ -4,6 +4,7 @@ from spectramr.infrastructure.training.strategies.diffusion.config_reads import 
     noise_sigma_source,
     resolved_once,
 )
+from spectramr.infrastructure.training.strategies.guide_gain_seam import guide_references
 from spectramr.infrastructure.training.strategies.input_noise_gain_seam import gain_references
 from spectramr.infrastructure.training.strategies.residual_calibration_pass import CalibrationRung
 from spectramr.infrastructure.training.strategies.residual_ensemble_seam import (
@@ -110,6 +111,7 @@ def metric_passes(self, ctx):
     # instead of the arm's whole metric set.
     measurement_aware: dict[str, float] = {}
     _model_refs, _zf_refs = gain_references(_heldout_for_metrics, _gain_proposals)
+    _model_refs = guide_references(_model_refs, ctx._guide_proposals)
     if isinstance(_calibration, CalibrationRung) and emit_reports:
         _unw = self._scoring_unwhitener
         self._calibration_pass.add(

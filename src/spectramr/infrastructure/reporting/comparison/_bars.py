@@ -16,14 +16,15 @@ from itertools import pairwise
 
 import numpy as np
 
-from ..style import colour_for
+from ..legend import arm_palette
+from ..palette import INK, MUTED, RULE
 
 GAP = 0.8
 BAR_WIDTH = 0.8
 HATCH = "////"
 #: Neutral greys; arm colours always come from ``colour_for``.
-EDGE = "#555555"
-GUIDE = "#aaaaaa"
+EDGE = MUTED
+GUIDE = RULE
 UNGROUPED = "arms"
 
 
@@ -61,7 +62,7 @@ def draw_bar(ax, x, value, colour, *, lo=np.nan, hi=np.nan, hatch=None, width=BA
             value,
             yerr=[[max(value - lo, 0.0)], [max(hi - value, 0.0)]],
             fmt="none",
-            ecolor="black",
+            ecolor=INK,
             elinewidth=0.8,
             capsize=2,
         )
@@ -77,7 +78,7 @@ def decorate(
     ax, positions, spans, groups, *, tick_labels: bool = True, headers: bool = True
 ) -> None:
     """Zero line, group separators and headers, and arm tick labels."""
-    ax.axhline(0.0, color="#333333", lw=0.6, zorder=1)
+    ax.axhline(0.0, color=INK, lw=0.6, zorder=1)
     names = list(spans)
     for left, right in pairwise(names):
         ax.axvline((spans[left][1] + spans[right][0]) / 2, color=GUIDE, lw=0.5, ls="--")
@@ -90,12 +91,12 @@ def decorate(
                 transform=ax.get_xaxis_transform(),
                 ha="center",
                 va="bottom",
-                fontsize=6,
+                fontsize="medium",
             )
     if tick_labels:
         ax.set_xticks([positions[(g, a)] for g, members in groups.items() for a in members])
         ax.set_xticklabels(
-            [a for members in groups.values() for a in members], rotation=45, ha="right", fontsize=6
+            [a for members in groups.values() for a in members], rotation=45, ha="right"
         )
     include_zero(ax)
 
@@ -106,7 +107,7 @@ def wrap_label(text: str, width: int = 16) -> str:
 
 
 def arm_colours(arms: list[str]) -> dict[str, str]:
-    return {arm: colour_for(arm, i) for i, arm in enumerate(arms)}
+    return arm_palette(arms)
 
 
 __all__ = [

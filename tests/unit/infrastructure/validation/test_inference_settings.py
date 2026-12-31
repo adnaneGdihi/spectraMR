@@ -330,6 +330,7 @@ def test_the_reverse_override_reaches_the_generator_s_resolved_loop(tmp_path):
         kspace_log_scaled=False,
         reverse_sampling_mode=kwargs["reverse_sampling_mode"],
         reverse_observed_input=kwargs["reverse_observed_input"],
+        train_identity_rung=True,  # the terminal call at t=0 needs the schedule open at 0
     )
     assert gen._reverse_mode == "replace_freeze_dc_t0"
     assert gen._reverse_physics.observed_input == "measurement"

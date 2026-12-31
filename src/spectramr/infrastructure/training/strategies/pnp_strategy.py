@@ -35,7 +35,11 @@ from typing import Any, ClassVar
 import torch
 
 from spectramr.infrastructure.distributed.owned_modules import OWNED_BUFFERS
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.elementary import shared_loss
 
+from .engine import LossTerm
+from .engine.terms import PredictionTerm
 from .pnp_denoiser import build_spectral_denoiser
 from .reconstruction import ReconstructionTrainingStrategy
 
@@ -159,41 +163,17 @@ class PnPStrategy(ReconstructionTrainingStrategy):
         denoised = self._denoise(reconstruction)
         if denoised is None:
             return reconstruction.new_zeros(())
-        return 0.5 * (reconstruction - denoised).pow(2).mean()
+        return 0.5 * shared_loss("l2")(reconstruction, denoised)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Supervised fidelity (parent) + RED denoiser-prior regularizer.
-
-        F6 (orchestrator-kwargs canonical signature): resolve the legacy
-        batch dict, forward to the parent with NAMED kwargs, then add the
-        RED prior on the parent's reconstruction.
-        """
-        base = super()._compute_losses_impl(
-            input_batch=input_batch,
-            target_batch=target_batch,
-            epoch=epoch,
-            **kwargs,
-        )
-
-        # RED acts on the grad-carrying prediction the parent already computed (no second forward).
-        x = getattr(self, "_last_prediction", None)
-        if not getattr(self._pnp_cfg, "enabled", False) or not isinstance(x, torch.Tensor):
-            return base
-
-        red = float(self._pnp_cfg.lambda_red) * self._red_prior(x)
-        base["loss_red"] = red
-
-        for total_key in ("loss_total", "g_total_loss"):
-            if total_key in base:
-                base[total_key] = base[total_key] + red
-                break
-        return base
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """``loss_red``: the RED denoiser prior on the step's graded prediction."""
+        step, terms = super()._plan_step(step)
+        cfg = self._pnp_cfg
+        if not getattr(cfg, "enabled", False):
+            return step, terms
+        return step, (*terms, PredictionTerm("loss_red", self._red_prior, float(cfg.lambda_red)))
 
     def _to_denoiser_layout(self, z: torch.Tensor) -> tuple[torch.Tensor, bool]:
         """Coerce a (possibly complex) image to the denoiser's input layout.

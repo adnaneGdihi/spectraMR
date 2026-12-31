@@ -1,6 +1,6 @@
 """Teichmüller-geodesic schedule head for k-space cold diffusion (§6).
 
-Tiny MLP ``r_ψ : [0,1] → [0,1]`` that parameterises the radial
+Tiny MLP ``r_ψ : [0,1] → [0, r_max]`` that parameterises the radial
 position along the closed-form Teichmüller geodesic between two
 Beltrami coefficients :math:`\\mu_0, \\mu_T` (the SFCs at the two
 diffusion endpoints). Combined with
@@ -17,6 +17,8 @@ References:
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 
@@ -24,12 +26,13 @@ from spectramr.infrastructure.physics.conformal_geometry import teichmuller_geod
 
 
 class TeichmullerScheduleHead(nn.Module):
-    """Two-layer MLP producing ``r(t) ∈ [0, 1]``.
+    """Two-layer MLP producing ``r(t)`` with ``r(0) = 0`` and ``r(1) = r_max < 1``.
 
-    The output activation is ``sigmoid`` so the radial parameter is
-    natively bounded; an additional scale factor ``r_max < 1``
-    guarantees we never request the boundary value where the geodesic
-    is degenerate.
+    The endpoints are fixed and only the speed between them is learned: a restoration
+    loss is minimised by no degradation at all, so free endpoints would collapse the
+    schedule. In log-dilatation ``log K = 2 atanh(r)`` the path is
+    ``log K(t) = log K_max * w(t)``, ``w(t) = t + t(1 - t) a(t)``, ``|a| < 1``; ``a = 0`` is
+    the constant-speed Teichmüller geodesic and ``t^2 <= w(t) <= 1 - (1 - t)^2`` always.
     """
 
     def __init__(self, hidden: int = 16, r_max: float = 0.99) -> None:
@@ -44,7 +47,8 @@ class TeichmullerScheduleHead(nn.Module):
     def forward(self, t: torch.Tensor) -> torch.Tensor:
         """Map ``t[B]`` in ``[0, 1]`` to ``r(t)[B]`` in ``[0, r_max]``."""
         t_in = t.view(-1, 1).to(self.net[0].weight.dtype)
-        return self.r_max * torch.sigmoid(self.net(t_in)).squeeze(-1)
+        w = t_in + t_in * (1.0 - t_in) * torch.tanh(self.net(t_in))
+        return torch.tanh(math.atanh(self.r_max) * w).squeeze(-1)
 
 
 def teichmuller_mu_schedule(mu0: torch.Tensor, muT: torch.Tensor, r: torch.Tensor) -> torch.Tensor:

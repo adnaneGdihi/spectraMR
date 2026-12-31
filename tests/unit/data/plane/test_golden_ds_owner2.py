@@ -7,6 +7,7 @@ from __future__ import annotations
 import tempfile
 import warnings
 
+import numpy as np
 import pytest
 import torch
 
@@ -108,6 +109,9 @@ def test_fmri_bold_series(mode):
         index = M.bold_index(root)
         want = owner.FMRIBoldSeriesDataset(index, **M.BOLD_KW)
         got = FMRIBoldSeriesDataset(index, **M.BOLD_KW)
+        for path in [p for pair in got._pairs for p in pair]:
+            # The recording has the identity; the header's own is pinned in test_fmri_bold_series.
+            got._affines[path] = np.eye(4)
         _same_dataset(got, want, len(index))
 
 

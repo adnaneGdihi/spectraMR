@@ -25,11 +25,21 @@ import logging
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import HeldOutLevelKind
 from spectramr.core.module_utils import unwrap_model
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term, graded_loss
 from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.mixins.kspace import KspaceMixin
 from spectramr.infrastructure.training.strategies.mixins.utils import timestep_kwarg_for
@@ -59,7 +69,7 @@ def _cfg_get(block: Any, key: str, default: Any = None) -> Any:
     return getattr(block, key, default)
 
 
-class BlochManifoldDPSStrategy(BaseTrainingStrategy, KspaceMixin):
+class BlochManifoldDPSStrategy(InlineObjectiveMixin, BaseTrainingStrategy, KspaceMixin):
 
     validation_skips_input_preparation = (
         "validation noises the target maps for one epsilon-prediction step; the loaded input is unused"
@@ -208,40 +218,41 @@ class BlochManifoldDPSStrategy(BaseTrainingStrategy, KspaceMixin):
             return model(x_t, **{time_kwarg: t})
         return model(x_t)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        r"""Standard DDPM ε-prediction loss on clean images.
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (Term("diffusion_mse", graded_loss("l2"), "l2"),)
 
-        The target is the clean image :math:`x_0`; the strategy adds noise
-        at a random timestep and trains the score network to predict it.
-        """
-        x0 = self._to_real_input(target_batch)
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        r"""Noise the clean image :math:`x_0` at a random timestep; grade the noise (or ``x0``)."""
+        x0 = self._to_real_input(step.target_batch)
         b = x0.shape[0]
         t = torch.randint(0, self.num_timesteps, (b,), device=x0.device)
         noise = torch.randn_like(x0)
         x_t = self.q_sample(x0, t, noise)
 
         self._declare_model_input({"x_t": x_t, "t": t}, extra={"model_input_key": "x_t"})
-        pred = self._forward_score(self.generator_model, x_t, t)
+        target = noise if self.prediction_type == "epsilon" else x0
+        return PreparedInputs(x_t, batch_context={"t": t, "target": target})
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        pred = self._forward_score(
+            self.generator_model, prepared.model_input, prepared.batch_context["t"]
+        )
         if isinstance(pred, (tuple, list)):
             pred = pred[0]
         if isinstance(pred, dict):
             pred = pred.get("image", pred.get("sample", next(iter(pred.values()))))
+        return Prediction(pred)
 
-        target = noise if self.prediction_type == "epsilon" else x0
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        pred, target = prediction.output, prepared.batch_context["target"]
         if pred.shape != target.shape:
             raise ValueError(
                 f"BlochManifoldDPS: score output {tuple(pred.shape)} != target "
                 f"{tuple(target.shape)}; set the model's out_channels to the image channels."
             )
-
-        loss = F.mse_loss(pred, target)
-        return {"g_total_loss": self._live_loss_weight("l2") * loss, "diffusion_mse": loss.detach()}
+        return LossInputs(pred=pred, target=target)
 
     @torch.no_grad()
     def validation_step(

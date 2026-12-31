@@ -17,10 +17,12 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from spectramr.config.schemas.training.operator_id import OperatorIDConfig
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.operator_id_bch_strategy import (
     OperatorIdBCHTrainingStrategy,
 )
 from spectramr.models.operator_id.bch_conditioner import BCHOperatorConditioner
+from tests.utils.weight_table_stub import weight_table
 
 
 def _make_strategy(h=16, w=16, modes=None):
@@ -64,6 +66,8 @@ def _make_strategy(h=16, w=16, modes=None):
     strat._det_modes = None
     strat._noise_modes = None
     strat._gen_shape = None
+    strat.loop_state = LoopState()
+    strat._loss_weight_table = weight_table({"structured_gaussian_nll": 1.0})
     return strat
 
 

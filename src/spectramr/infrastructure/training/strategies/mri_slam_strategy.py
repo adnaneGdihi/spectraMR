@@ -30,7 +30,11 @@ import torch
 import torch.nn as nn
 
 from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.elementary import shared_loss
 
+from .engine import LossTerm
+from .engine.terms import ValueTerm
 from .reconstruction import ReconstructionTrainingStrategy
 
 logger = logging.getLogger(__name__)
@@ -94,8 +98,7 @@ class MRISLAMStrategy(ReconstructionTrainingStrategy):
     def _trajectory_smoothness(delta: torch.Tensor) -> torch.Tensor:
         if delta.shape[0] < 2:
             return delta.new_zeros(())
-        diff = delta[1:] - delta[:-1]
-        return diff.pow(2).mean()
+        return shared_loss("temporal_difference_energy")(delta)
 
     def _photometric_loss(
         self,
@@ -120,7 +123,7 @@ class MRISLAMStrategy(ReconstructionTrainingStrategy):
             if self._nufft_cache is None or self._nufft_cache.im_size != (H, W):
                 self._nufft_cache = NUFFTForwardModel(im_size=(H, W)).to(image_pred.device)
             k_pred = self._nufft_cache.forward_project(image_pred, traj.transpose(-1, -2))
-            return (k_pred - k_meas).abs().pow(2).mean()
+            return shared_loss("l2")(k_pred, k_meas)
         except (ImportError, ModuleNotFoundError) as exc:
             # Narrow: torchkbnufft is imported lazily inside NUFFTForwardModel
             # .__init__, so ONLY a genuinely-missing-torchkbnufft case should
@@ -150,30 +153,19 @@ class MRISLAMStrategy(ReconstructionTrainingStrategy):
                     f"{tuple(k_meas.shape)} != predicted {tuple(k_shifted.shape)}; "
                     "the trajectory/measurement geometry is inconsistent."
                 )
-            return (k_shifted - k_meas).abs().pow(2).mean()
+            return shared_loss("l2")(k_shifted, k_meas)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        # F6 (2026-05-17 round 5): the base orchestrator calls
-        # ``_compute_losses_impl(input_batch=..., target_batch=...,
-        # epoch=..., **kwargs)``. The pre-F6 ``def ...(self, batch, ...)``
-        # signature couldn't bind those kwargs, raising
-        # TypeError at the first training step. Now we accept the
-        # canonical names AND resolve the original ``batch`` dict via
-        # the shared ``_resolve_legacy_batch`` helper, which checks
-        # ``kwargs["batch"]`` first and falls back to ``input_batch``.
-        base = super()._compute_losses_impl(
-            input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
-        )
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """The trajectory regularisers of the batch's subject, and its photometric term."""
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
+        step, terms = super()._plan_step(step)
         subject_id = read_batch_field(batch, "subject_id")
         if subject_id is None:
-            raise ValueError("mri_slam keys its trajectory state by subject; the batch carries no 'subject_id'.")
+            raise ValueError(
+                "mri_slam keys its trajectory state by subject; the batch carries no 'subject_id'."
+            )
         subj = str(subject_id)
         traj = read_batch_field(batch, "trajectory")
         if traj is None:
@@ -191,33 +183,33 @@ class MRISLAMStrategy(ReconstructionTrainingStrategy):
                 "the smoothness and drift terms alone."
             )
 
-        device = traj.device
-        delta = self._delta_for_subject(subj, traj.shape[-2], device)
-        traj_corrected = traj + delta
-
-        # Update running mean (no grad) — used for drift regulariser
-        if torch.is_grad_enabled():  # the validation re-run reads the state, never advances it
-            with torch.no_grad():
-                self._traj_running[subj] = 0.99 * self._traj_running[subj] + 0.01 * delta.detach()
-        running = self._traj_running.get(subj, torch.zeros_like(delta))
-
-        smooth = self.lambda_smooth * self._trajectory_smoothness(delta)
-        drift = self.lambda_drift * (delta - running).pow(2).mean()
-        base["loss_trajectory_smoothness"] = smooth
-        base["loss_trajectory_drift"] = drift
-
+        delta = self._delta_for_subject(subj, traj.shape[-2], traj.device)
+        running = self._advance_running_mean(subj, delta)
+        own = [
+            ValueTerm(
+                "loss_trajectory_smoothness",
+                lambda _: self._trajectory_smoothness(delta),
+                self.lambda_smooth,
+            ),
+            ValueTerm(
+                "loss_trajectory_drift",
+                lambda _: shared_loss("l2")(delta, running),
+                self.lambda_drift,
+            ),
+        ]
         if self.lambda_photometric > 0.0:
-            photo = self.lambda_photometric * self._photometric_loss(
-                image_pred, traj_corrected, k_meas
+            own.append(
+                ValueTerm(
+                    "loss_photometric",
+                    lambda _: self._photometric_loss(image_pred, traj + delta, k_meas),
+                    self.lambda_photometric,
+                )
             )
-            base["loss_photometric"] = photo
-            for total_key in ("loss_total", "g_total_loss"):
-                if total_key in base:
-                    base[total_key] = base[total_key] + photo + smooth + drift
-                    break
-        else:
-            for total_key in ("loss_total", "g_total_loss"):
-                if total_key in base:
-                    base[total_key] = base[total_key] + smooth + drift
-                    break
-        return base
+        return step, (*terms, *own)
+
+    def _advance_running_mean(self, subj: str, delta: torch.Tensor) -> torch.Tensor:
+        """The subject's running mean, advanced by a training step and only read by validation."""
+        if torch.is_grad_enabled():
+            with torch.no_grad():
+                self._traj_running[subj] = 0.99 * self._traj_running[subj] + 0.01 * delta
+        return self._traj_running.get(subj, torch.zeros_like(delta))

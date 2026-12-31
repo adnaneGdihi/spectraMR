@@ -5,6 +5,7 @@ from spectramr.core.metrics.acquired_bin_error import ACQUIRED_NAME, UNACQUIRED_
 from spectramr.core.metrics.heldout_ring_judge import HELDOUT_RING_METRICS
 from spectramr.core.metrics.heldout_sampler_judge import SAMPLER_JUDGE_METRICS
 from spectramr.core.metrics.heldout_selector import COMPOSITES as HELDOUT_COMPOSITES
+from spectramr.core.metrics.guide_gain import GUIDE_GAIN_METRICS
 from spectramr.core.metrics.input_noise_gain import INPUT_NOISE_GAIN_METRICS
 from spectramr.core.metrics.ring_power_metrics import RING_METRICS
 from spectramr.core.metrics.unobservable_error_metrics import UNOBSERVABLE_METRICS
@@ -117,5 +118,6 @@ _K_SPACE_METRICS: tuple[str, ...] = (
     *HELDOUT_COMPOSITES,
     *SAMPLER_JUDGE_METRICS,
     *INPUT_NOISE_GAIN_METRICS,
+    *GUIDE_GAIN_METRICS,
     *UNOBSERVABLE_METRICS,
 )

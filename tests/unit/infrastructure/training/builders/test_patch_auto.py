@@ -37,6 +37,12 @@ def test_the_budget_is_scaled_down_by_the_margin(monkeypatch) -> None:
     assert patch_budget_bytes(CUDA, 0.25) == 750
 
 
+def test_a_configured_peak_budget_caps_the_patch_budget(monkeypatch) -> None:
+    monkeypatch.setattr(patch_auto, "memory_budget_bytes", lambda device: 32_000_000_000)
+    assert patch_auto.patch_budget_bytes(CUDA, 0.0, 8.0) == 8_000_000_000
+    assert patch_auto.patch_budget_bytes(CUDA, 0.0, 64.0) == 32_000_000_000
+
+
 def test_the_largest_size_whose_scaled_probe_fits_is_chosen() -> None:
     shapes = []
 

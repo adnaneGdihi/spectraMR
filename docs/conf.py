@@ -278,6 +278,7 @@ exclude_patterns = [
     # Dated design specs and implementation plans: internal, unshipped (public_allowlist.txt).
     "superpowers/**",
     "specs/lifecycle/**",
+    "specs/data_plane/**",
 ]
 
 # Don't fail the build on missing references inside autoapi-generated pages —

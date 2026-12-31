@@ -16,8 +16,8 @@ from spectramr.data.kspace_volume_stack import (
     header_voxel_mm,
     kspace_shape_from_h5,
     load_kspace_from_h5,
-    load_kspace_volume,
 )
+from spectramr.data.plane.datasets.kspace_volume import load_kspace_volume
 from tests.utils import h5_fixture as h5fx
 
 

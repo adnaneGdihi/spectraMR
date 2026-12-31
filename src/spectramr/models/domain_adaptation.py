@@ -421,24 +421,6 @@ class MultiDomainFeatureExtractor(nn.Module):
         return {"features": features, "domain_logits": domain_logits}
 
 
-def create_domain_adaptation_network(
-    in_channels: int,
-    num_scanners: int,
-    feature_channels: int = 256,
-) -> CrossScannerAdaptationNetwork:
-    """Factory function for creating domain adaptation networks."""
-    return CrossScannerAdaptationNetwork(in_channels, num_scanners, feature_channels)
-
-
-def create_multi_domain_extractor(
-    in_channels: int,
-    num_domains: int,
-    feature_channels: int = 256,
-) -> MultiDomainFeatureExtractor:
-    """Factory function for creating multi-domain feature extractors."""
-    return MultiDomainFeatureExtractor(in_channels, feature_channels, num_domains)
-
-
 def compute_domain_adversarial_loss(
     domain_logits: torch.Tensor,
     domain_labels: torch.Tensor,

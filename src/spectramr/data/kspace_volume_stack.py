@@ -27,8 +27,6 @@ from spectramr.data.readers.registry import slice_index_tuple
 from spectramr.infrastructure.physics.m4raw_pseudo_gt import (
     NEX_REDUCTION,
     REFERENCE_FOV,
-    nex_merge,
-    pseudo_gt_from_kspace,
 )
 
 logger = logging.getLogger(__name__)
@@ -42,7 +40,6 @@ __all__ = [
     "header_voxel_mm",
     "kspace_shape_from_h5",
     "load_kspace_from_h5",
-    "load_kspace_volume",
 ]
 
 
@@ -203,37 +200,3 @@ def _as_volume(ks: torch.Tensor, path: Path) -> torch.Tensor:
 def _to_5d(t: torch.Tensor) -> torch.Tensor:
     """``(S, C, H, W)`` -> ``(1, C, S, H, W)``, the volume kernels' canonical layout."""
     return t.permute(1, 0, 2, 3).unsqueeze(0)
-
-
-def load_kspace_volume(key: ContentKey, device: torch.device | None = None) -> KspaceVolume:
-    """Every slice of ``key``'s repetitions, NEX-merged into one pseudo-GT volume stack.
-
-    ``key.slice_index`` must be ``None``: a volume content is the whole stack. Every
-    repetition's header is resolved (and must agree) before any k-space is read.
-    """
-    if key.slice_index is not None:
-        raise ValueError(
-            f"{key.content_id}: a volume content takes every slice; got slice_index="
-            f"{key.slice_index}"
-        )
-    paths = key.paths
-    if not paths:
-        raise ValueError(f"{key.content_id}: no files")
-    header = content_header_voxel(key)
-    reps = [_as_volume(load_kspace_from_h5(p), p) for p in paths]
-    y, kept = nex_merge(reps, paths)  # (S, C, H, W)
-    if y.shape[0] < 2:
-        raise ValueError(f"{key.content_id}: a volume needs >= 2 slices; got {y.shape[0]}")
-    if device is not None:
-        y = y.to(device)
-    recon_matrix = read_header_tags(paths[0]).get("recon_matrix")
-    coil_images, smaps, mag, p99 = pseudo_gt_from_kspace(y, recon_matrix=recon_matrix)  # type: ignore[arg-type]
-    return KspaceVolume(
-        key=key,
-        coil_images=_to_5d(coil_images),
-        smaps=_to_5d(smaps),
-        magnitude=_to_5d(mag),
-        p99=float(p99),
-        header=header,
-        n_reps=len(kept),
-    )

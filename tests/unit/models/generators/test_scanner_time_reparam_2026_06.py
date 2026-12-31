@@ -50,7 +50,7 @@ def test_strategy_threads_scanner_id() -> None:
     )
 
     src = inspect.getsource(
-        CrossScannerMRFHarmonisationStrategy._compute_losses_impl
+        CrossScannerMRFHarmonisationStrategy._step_prediction
     )
     assert "scanner_id=scanner_id" in src
 

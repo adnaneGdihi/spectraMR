@@ -24,6 +24,8 @@ from spectramr.infrastructure.training.strategies.diffusion import (
     DiffusionTrainingStrategy,
     losses_terms,
 )
+from spectramr.infrastructure.training.strategies.engine import StepEngine
+from spectramr.infrastructure.training.strategies.engine.step import compute_step_losses
 from spectramr.infrastructure.training.strategies.gan import GANTrainingStrategy
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
@@ -394,8 +396,9 @@ class TestComputationGraphIntegrity:
         for name, strategy_cls in source_map.items():
             if name == "diffusion":
                 source = _diffusion_objective_source()
-            else:  # GAN owns its objective through the generator closure (see _owns_objective)
-                source = inspect.getsource(strategy_cls._train_generator_step)
+            else:  # the step engine sums the generator objective its closure runs
+                assert strategy_cls._compute_losses_impl is compute_step_losses
+                source = inspect.getsource(inspect.getmodule(StepEngine))
 
             # Should accumulate losses (any tracked-total identifier counts).
             assert (
@@ -406,6 +409,7 @@ class TestComputationGraphIntegrity:
             accumulation_patterns = (
                 "+=",
                 "= total_loss +",
+                "total = total + weight * value",
                 "loss_computer.compute",
                 "loss_output.total",
                 "sum(",

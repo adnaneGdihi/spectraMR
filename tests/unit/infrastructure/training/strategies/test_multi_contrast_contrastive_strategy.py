@@ -40,9 +40,11 @@ from spectramr.config.schemas.base import (
     MultiContrastContrastiveConfigSchema,
     SSLConfigSchema,
 )
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.multi_contrast_contrastive_strategy import (
     MultiContrastContrastiveStrategy,
 )
+from tests.utils.weight_table_stub import weight_table
 
 
 class _ProjEncoder(nn.Module):
@@ -94,12 +96,14 @@ def _make_strategy(
     attrs. ``_resolve_mc_knobs`` raises for the invalid-config cases.
     """
     s = object.__new__(MultiContrastContrastiveStrategy)
+    s.loop_state = LoopState()
+    s._loss_weight_table = weight_table({"cross_view_infonce": 1.0})
     if block is None:
         block = _block()
     s._apply_mc_knobs(_config_with_block(block))
     s._target_encoder = None
     s._step = 0
-    s.env = SimpleNamespace(generator=generator)
+    s.env, s.config, s.device = SimpleNamespace(generator=generator), None, torch.device("cpu")
     return s
 
 
@@ -140,10 +144,10 @@ def test_symmetrize_without_momentum_actually_changes_loss() -> None:
     batch = {"view_a": view_a, "view_b": view_b}
 
     loss_sym = sym._compute_losses_impl(input_batch=None, target_batch=None, epoch=0, batch=batch)[
-        "loss_total"
+        "g_total_loss"
     ]
     loss_one = one._compute_losses_impl(input_batch=None, target_batch=None, epoch=0, batch=batch)[
-        "loss_total"
+        "g_total_loss"
     ]
 
     assert not torch.allclose(loss_sym, loss_one), (
@@ -314,7 +318,7 @@ def test_cross_subject_masks_same_subject_negatives() -> None:
     l_subj = cross_subj._compute_losses_impl(
         input_batch=None, target_batch=None, epoch=0, batch=batch
     )
-    assert l_subj["loss_total"] < l_vol["loss_total"]  # fewer negatives, lower loss
+    assert l_subj["g_total_loss"] < l_vol["g_total_loss"]  # fewer negatives, lower loss
     same = cross_subj._same_subject(batch["subject_index"], 0)
     assert same.tolist() == [
         [False, True, False, False],
@@ -340,7 +344,7 @@ def test_views_are_read_from_a_training_batch() -> None:
         {"input": torch.zeros(2, 4), "target": torch.zeros(2, 4), **_views_batch(2, (0, 1))}
     )
     out = s._compute_losses_impl(input_batch=None, target_batch=None, epoch=0, batch=batch)
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_validation_reports_infonce_and_retrieval() -> None:
@@ -357,11 +361,11 @@ def test_the_masked_loss_does_not_sync_the_gpu() -> None:
     s = _make_strategy(block=_block(use_momentum=False), generator=_ProjEncoder())
     subj = torch.tensor([0, 0, 1, 1], device="cuda")
     za, zb = torch.randn(4, 3, device="cuda"), torch.randn(4, 3, device="cuda")
-    s._info_nce(za, zb, 0.07, 0, s._same_subject(subj, 0))  # warm-up
+    s._cross_view(za, zb, 0.07, 0, s._same_subject(subj, 0))  # warm-up
     torch.cuda.synchronize()
     torch.cuda.set_sync_debug_mode("error")
     try:
-        s._info_nce(za, zb, 0.07, 0, s._same_subject(subj, 0))
+        s._cross_view(za, zb, 0.07, 0, s._same_subject(subj, 0))
     finally:
         torch.cuda.set_sync_debug_mode("default")
 

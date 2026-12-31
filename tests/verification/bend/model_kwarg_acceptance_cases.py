@@ -20,6 +20,9 @@ from tests.utils.corpus import tracked_yamls
 
 IN = "experiments/inprogress"
 SCOPED_OUT = frozenset({"kspace_cold_diffusion", "kspace_cold_diffusion_generator"})
+#: In scope although it carries a hook: the hook only repeats the constructor's own refusals for
+#: the audit, and a refused key still disagrees with the model (``authored_code`` gives -2).
+REFUSAL_HOOK_ONLY = frozenset({"classical_recon"})
 _DENOISER = {"type": "configurable_unet", "params": {"features": [8, 16]}}
 
 
@@ -70,6 +73,10 @@ def named_cases() -> list[h.Case]:
 _MODEL_TYPE = re.compile(r"^\s*model_type:\s*(\w+)", re.M)
 
 
+def model_types(text: str) -> set[str]:
+    return set(_MODEL_TYPE.findall(text))
+
+
 @functools.cache
 def live_cases() -> tuple[h.Case, ...]:
     """Every covered key of every loadable inprogress arm outside ``SCOPED_OUT``, authored."""
@@ -80,7 +87,7 @@ def live_cases() -> tuple[h.Case, ...]:
         text = path.read_text(errors="ignore")
         if "archive" in path.parts or "model_kwargs:" not in text:
             continue
-        if SCOPED_OUT & set(_MODEL_TYPE.findall(text)):
+        if SCOPED_OUT & model_types(text):
             continue
         try:
             settings = TrainingSettings.from_yaml(path)

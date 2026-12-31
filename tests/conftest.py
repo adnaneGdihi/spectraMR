@@ -768,21 +768,17 @@ def setup_di_container(tmp_path):
     """Set up the DI container for tests."""
     from spectramr.config.config import TrainingConfig
     from spectramr.infrastructure.services.metrics_service import MetricsService
-    from spectramr.infrastructure.services.model_card_service import ModelCardService
 
     import spectramr.infrastructure.di.di_container as di_module
     from spectramr.domain.interfaces.checkpoint_service_interface import (
         ICheckpointService,
     )
-    from spectramr.domain.interfaces.model_card_interface import IModelCardService
     from spectramr.domain.interfaces.service_interfaces import (
         ILoggingService,
         IMetricsService,
     )
-    from spectramr.infrastructure.di.di_container import init_container
     from spectramr.infrastructure.checkpointing.facade import CheckpointStore
-    from spectramr.models.factories.model_factory import ModelFactory
-    from spectramr.models.interfaces.models import IModelFactory
+    from spectramr.infrastructure.di.di_container import init_container
     from tests.utils.logging_service import make_logging_service
 
     # Ensure a clean slate by resetting the global container
@@ -799,19 +795,6 @@ def setup_di_container(tmp_path):
     )
     container.register(ICheckpointService, CheckpointStore)
     container.register(IMetricsService, MetricsService)
-    container.register(IModelCardService, ModelCardService)
-    container.register(IModelFactory, ModelFactory, singleton=True)
-
-    # Register training strategies by name (not used by factory, but for DI container testing)
-    # container.register(ITrainingStrategy, GANTrainingStrategy, name="gan")
-    # container.register(ITrainingStrategy, VAETrainingStrategy, name="vae")
-    # container.register(ITrainingStrategy,
-    #                    DiffusionTrainingStrategy, name="diffusion")
-    # container.register(
-    #     ITrainingStrategy,
-    #     ReconstructionTrainingStrategy,
-    #     name="reconstruction",
-    # )
 
     # Register a default TrainingConfig
     config_path = "experiments/configs/hpo_config.yaml"
@@ -821,7 +804,7 @@ def setup_di_container(tmp_path):
             "model_type": "standard_gan",
             "training_mode": "gan",
             "dataset": {"name": "dummy", "path": "/tmp/dummy"},
-            "training": {"epochs": 1, "batch_size": 1},
+            "training": {"epochs": 1},
         }
         with open(config_path, "w") as f:
             yaml.dump(dummy_config, f)

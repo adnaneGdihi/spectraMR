@@ -95,6 +95,30 @@ def test_power_iteration_underestimates_not_overestimates() -> None:
     assert est <= exact * (1.0 + 1e-4)
 
 
+@pytest.mark.parametrize(
+    "weight",
+    [
+        torch.tensor([[5.0, -5.0]]),
+        torch.tensor([[[[1.0, 0.0, -1.0], [2.0, 0.0, -2.0], [1.0, 0.0, -1.0]]]]),
+    ],
+    ids=["linear", "sobel"],
+)
+def test_a_weight_whose_rows_sum_to_zero_is_penalised(weight) -> None:
+    """A start of ones lies in the null space of such a weight, and the estimate was 0."""
+    exact = float(torch.linalg.vector_norm(weight))
+    assert float(_power_iteration_sigma(weight, 1, 1e-12)) == pytest.approx(exact, rel=1e-5)
+
+
+def test_the_estimate_is_a_function_of_the_weight_alone() -> None:
+    """No state between calls: a resumed run penalises what the uninterrupted one did."""
+    w = torch.randn(6, 9)
+    first = _power_iteration_sigma(w, 1, 1e-12)
+    torch.rand(1)
+    _power_iteration_sigma(torch.randn(4, 9), 3, 1e-12)
+    assert torch.equal(_power_iteration_sigma(w, 1, 1e-12), first)
+    assert not LipschitzSpectralPenalty().state_dict()
+
+
 # --------------------------------------------------------------------------- #
 # Anti-facade contract (#16): raises without a model
 # --------------------------------------------------------------------------- #

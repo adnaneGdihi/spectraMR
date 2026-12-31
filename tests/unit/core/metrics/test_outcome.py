@@ -184,3 +184,7 @@ class TestNotApplicableSample:
 
         out = NotApplicableSample("r") + 1.0
         assert math.isnan(out) and not isinstance(out, NotApplicableSample)
+
+
+def test_a_batch_without_ground_truth_has_a_declared_reason():
+    assert NotApplicableReason.NO_GROUND_TRUTH_IN_BATCH == "no_ground_truth_in_batch"

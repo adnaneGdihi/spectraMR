@@ -40,6 +40,7 @@ from spectramr.infrastructure.distributed.owned_modules import (
     OWNED_BUFFERS,
     OWNED_CALL,
     OWNED_MODULE,
+    OWNED_REDUCED,
     owned_verdict,
     refusal_reason,
 )
@@ -190,6 +191,8 @@ def check_strategy_for_parallel(config: Any, strategy_cls: type) -> CompatVerdic
             }.get(mechanism, ("builds", "outside env.models"))
             synced = mechanism in (OWNED_MODULE, OWNED_BUFFERS)
             usable = "none, dp or ddp" if synced else "none or dp"
+            if mechanism == OWNED_REDUCED:
+                usable = "none or ddp"
             return CompatVerdict(
                 True,
                 False,

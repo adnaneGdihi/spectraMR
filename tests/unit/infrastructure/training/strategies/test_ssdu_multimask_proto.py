@@ -135,7 +135,7 @@ def test_s2_num_splits_returns_k_distinct_lambdas_with_disjoint_thetas() -> None
 def test_s2_objective_runs_one_forward_per_split_and_stacks_predictions() -> None:
     from spectramr.infrastructure.training.strategies import ssdu_objective
 
-    src = inspect.getsource(ssdu_objective.ssdu_objective)
+    src = inspect.getsource(ssdu_objective.ssdu_reconstruct)
     assert "torch.stack" in src, "predictions must be stacked into (K, B, ...)"
 
 

@@ -2,6 +2,7 @@
 
 import torch
 
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 
 
@@ -55,11 +56,8 @@ def _measure_prediction_scale(
     # it, and they are what a "beat zero-filling by a scalar" result shows up
     # in: a single global gain of 1.59 (R=8) / 1.71 (R=32) recovered as much
     # PSNR as that arm's entire reported advantage over the baseline.
-    pred_energy = pred_mag.pow(2).sum().float()
-    target_energy = target_mag.pow(2).sum().float()
-    # argmin_a ||a*pred - target||^2. 1.0 on an honestly-scaled prediction;
-    # >1 means the prediction is under-scaled by that factor.
-    optimal_gain = (pred_mag * target_mag).sum().float() / pred_energy.clamp(min=eps)
+    energy_ratio = shared_metric("magnitude_energy_ratio", pred_mag.device)
+    gain = shared_metric("least_squares_gain", pred_mag.device)
 
     # One device sync, not seven: validation runs per cascade level per
     # batch, and this is a diagnostic, not a reason to stall the queue.
@@ -79,8 +77,8 @@ def _measure_prediction_scale(
             target_abs_max,
             pred_abs_max / target_abs_max.clamp(min=eps),
             above_fraction.float(),
-            pred_energy / target_energy.clamp(min=eps),
-            optimal_gain,
+            energy_ratio(pred_mag, target_mag, eps=eps),
+            gain(pred_mag, target_mag, eps=eps),
         ]
     ).tolist()
     return dict(zip(keys, values, strict=True))

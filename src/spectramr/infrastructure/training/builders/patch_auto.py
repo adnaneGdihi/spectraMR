@@ -42,9 +42,12 @@ def _margin(config: Any) -> float:
     return margin
 
 
-def patch_budget_bytes(device: torch.device, margin: float) -> int:
-    """``memory_budget_bytes(device)`` scaled down by ``1 - margin``."""
-    return int(memory_budget_bytes(device) * (1.0 - margin))
+def patch_budget_bytes(device: torch.device, margin: float, peak_gb: float | None = None) -> int:
+    """The smaller of the device budget and ``peak_gb``, scaled down by ``1 - margin``."""
+    available = memory_budget_bytes(device)
+    if peak_gb is not None:
+        available = min(available, int(peak_gb * 1e9))
+    return int(available * (1.0 - margin))
 
 
 def candidate_sizes(slice_hw: tuple[int, int]) -> list[int]:
@@ -145,7 +148,7 @@ def auto_patch_resolver(
     *,
     optimizer: torch.optim.Optimizer | None = None,
     measure: Callable[..., int] = measure_step_bytes,
-    budget: Callable[[torch.device, float], int] = patch_budget_bytes,
+    budget: Callable[..., int] = patch_budget_bytes,
 ) -> Callable[[tuple[int, int]], tuple[tuple[int, int], dict[str, Any]]]:
     """The resolver ``plan_patch`` calls with the slice size.
 
@@ -190,7 +193,8 @@ def auto_patch_resolver(
             h, w = _in_plane(n, slice_hw)
             return math.ceil(fixed + per_voxel * h * w)
 
-        budget_bytes = budget(device, margin)
+        peak_gb = getattr(config.optimization.memory, "peak_budget_gb", None)
+        budget_bytes = budget(device, margin) if peak_gb is None else budget(device, margin, peak_gb)
         n = max_fitting(sizes, cost, budget_bytes)
         chosen = _in_plane(n, slice_hw)
         return chosen, {

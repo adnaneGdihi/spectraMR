@@ -276,6 +276,15 @@ class BaseLossComputer(torch.nn.Module, ABC):
             self._loss_weight_table = table
         return table
 
+    @property
+    def weight_table(self) -> LossWeightTable:
+        """The resolved loss weights this computer reads."""
+        return self._weight_table
+
+    def applied_weight(self, loss_name: str, *, epoch: int, iteration: int) -> float:
+        """The weight :meth:`compute` applies now, subclass schedules included."""
+        return self._get_loss_weight(loss_name, epoch=epoch, iteration=iteration)
+
     def _get_loss_weight(
         self, loss_name: str, epoch: int = 0, *, iteration: int, **kwargs: Any
     ) -> float:

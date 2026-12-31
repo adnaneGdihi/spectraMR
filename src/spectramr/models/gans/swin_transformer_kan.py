@@ -5,7 +5,6 @@ import torch.nn.functional as F
 from einops import rearrange
 from torch import nn
 
-from spectramr.models.initialization import builds_layers_lazily
 from spectramr.models.layers.kan.kan_convs.kans.kan import KAN
 from spectramr.models.registry import register_model
 
@@ -73,7 +72,6 @@ class EnhancedLayerNorm(nn.Module):
         raise ValueError(f"Unknown normalization strategy: {self.strategy}")
 
 
-@builds_layers_lazily("fallback_net is built in forward on a KAN shape error")
 class KANFeedForward(nn.Module):
     """KANFeedForward class."""
 
@@ -102,58 +100,9 @@ class KANFeedForward(nn.Module):
                 KAN([dim, hidden_dim, dim]),
                 nn.Dropout(dropout),
             )
-        self.use_kan = True
 
     def forward(self, x):
-        try:
-            # Validate input dimensions and adapt if necessary
-            if x.dim() < 2:
-                logger.debug(f"Warning: KAN FFN input has insufficient dimensions: {x.shape}")
-                return x
-
-            x.size(0)
-            x.size(1) if x.dim() > 2 else 1
-
-            # Always use standard MLP to avoid KAN dimension issues
-            if not self.use_kan:
-                return self.net(x)
-
-            # For KAN, use adaptive approach
-            try:
-                # Flatten to 2D for KAN processing
-                if x.dim() > 2:
-                    x_flat = x.view(-1, x.size(-1))
-                    result_flat = self.net(x_flat)
-                    # Reshape back to original dimensions
-                    result = result_flat.view(x.shape[:-1] + (result_flat.size(-1),))
-                else:
-                    result = self.net(x)
-
-                return result
-
-            except RuntimeError as kan_error:
-                if "size" in str(kan_error) or "dimension" in str(kan_error):
-                    logger.debug(f"Warning: KAN FFN failed with dimension error: {kan_error}")
-
-                    # Create fallback MLP if needed
-                    if not hasattr(self, "fallback_net"):
-                        input_dim = x.size(-1)
-                        hidden_dim = input_dim * 4  # Standard transformer expansion
-                        self.fallback_net = nn.Sequential(
-                            nn.Linear(input_dim, hidden_dim),
-                            nn.GELU(),
-                            nn.Dropout(0.1),
-                            nn.Linear(hidden_dim, input_dim),
-                            nn.Dropout(0.1),
-                        ).to(x.device)
-
-                    return self.fallback_net(x)
-                raise kan_error
-
-        except Exception as e:
-            logger.debug(f"Warning: FFN computation failed: {e}")
-            # Ultimate fallback: return input unchanged
-            return x
+        return self.net(x.reshape(-1, x.size(-1))).view(x.shape)
 
 
 class SimpleWindowAttention(nn.Module):
@@ -308,7 +257,11 @@ class SwinKANGAN(nn.Module):
         self.dim = dim
         self.final_res = final_res
         self.patch_size = patch_size
-        self.init_res = final_res // (2 ** len(depths))
+        # One 2x upsampling between stages, then the pixel shuffle by ``patch_size``.
+        scale = patch_size * 2 ** (len(depths) - 1)
+        if final_res % scale:
+            raise ValueError(f"final_res={final_res} is not a multiple of {scale}")
+        self.init_res = final_res // scale
 
         self.from_noise = nn.Linear(latent_dim, self.init_res * self.init_res * dim)
 
@@ -370,85 +323,13 @@ class SwinKANGAN(nn.Module):
             nn.init.constant_(module.bias, 0)
 
     def forward(self, z):
-        try:
-            # Process noise to initial feature map
-            x = self.from_noise(z)
-            x = x.view(-1, self.init_res, self.init_res, self.dim)
-
-            # Ensure proper dimension ordering: (batch, channel, height, width)
-            if x.dim() == 4:
-                x = x.permute(0, 3, 1, 2)
+        x = self.from_noise(z).view(-1, self.init_res, self.init_res, self.dim).permute(0, 3, 1, 2)
+        for layer in self.layers:
+            if isinstance(layer, KanSwinBlock):
+                x = layer(x.flatten(2).transpose(1, 2)).transpose(1, 2).view_as(x)
             else:
-                logger.debug(f"Warning: Unexpected tensor dimensions in SwinKANGAN: {x.shape}")
-                # Reshape to expected format
-                b = z.size(0)
-                x = x.view(b, self.dim, self.init_res, self.init_res)
-
-            # Process through layers with robust error handling
-            for layer in self.layers:
-                try:
-                    if isinstance(layer, KanSwinBlock):
-                        b, c, h, w = x.shape
-                        # Carefully handle dimension conversion for transformer
-                        # blocks
-                        if x.dim() == 4:
-                            x_reshaped = x.permute(0, 2, 3, 1).reshape(b, h * w, c)
-                        else:
-                            logger.debug(
-                                f"Warning: Unexpected tensor shape before transformer: {x.shape}"
-                            )
-                            continue
-
-                        x_processed = layer(x_reshaped)
-
-                        # Safely convert back to image format
-                        if x_processed.dim() == 3 and x_processed.size(1) == h * w:
-                            x = x_processed.reshape(b, h, w, c).permute(0, 3, 1, 2)
-                        else:
-                            logger.debug(
-                                f"Warning: Transformer output shape mismatch: {x_processed.shape}, expected: ({b}, {h * w}, {c})"
-                            )
-                            # Fallback: keep original x
-                    else:
-                        # Standard convolution or upsampling layer
-                        x = layer(x)
-
-                except Exception as layer_error:
-                    logger.debug(f"Warning: Layer processing failed in SwinKANGAN: {layer_error}")
-                    # Continue with unchanged x
-                    continue
-
-            # Generate final output
-            return self.to_pixels(x)
-
-        except Exception as e:
-            logger.debug(f"Critical error in SwinKANGAN forward pass: {e}")
-            logger.debug(f"Input shape: {z.shape}")
-
-            # Emergency fallback: create appropriately sized output
-            # TODO: Investigate root cause if this fallback is triggered frequently
-            try:
-                batch_size = z.size(0)
-                # Use simple fallback with default channel count
-                dummy_output = torch.zeros(
-                    batch_size,
-                    1,  # Single channel output
-                    self.final_res,
-                    self.final_res,
-                    device=z.device,
-                    dtype=z.dtype,
-                )
-                return dummy_output
-            except Exception:
-                # Ultimate fallback
-                return torch.zeros(
-                    z.size(0),
-                    1,
-                    128,
-                    128,
-                    device=z.device,
-                    dtype=z.dtype,  # Use smaller default
-                )
+                x = layer(x)
+        return self.to_pixels(x)
 
 
 def get_generator(

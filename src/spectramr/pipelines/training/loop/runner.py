@@ -74,6 +74,7 @@ class TrainingLoop:
         *,
         start_iteration: int = 0,
         early_stopping_state: dict[str, Any] | None = None,
+        condition_state: dict[str, Any] | None = None,
         resumed_from: str | None = None,
     ) -> dict[str, Any]:
         """Run the iteration loop; returns the pipeline result dict."""
@@ -92,6 +93,7 @@ class TrainingLoop:
                     is_sanity_check=self.is_sanity_check,
                     start_iteration=start_iteration,
                     early_stopping_state=early_stopping_state,
+                    condition_state=condition_state,
                     resumed_from=resumed_from,
                     exit_stack=exit_stack,
                 )

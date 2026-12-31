@@ -13,7 +13,7 @@ on per-sample tensors would dominate.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -240,18 +240,3 @@ class AggregateRankingResult:
     defensibility_semantics: str = "breadth"
     # 1-indexed mid-ranks aligned with ``final_ranks``: equal scores share a rank.
     final_mid_ranks: dict[str, float] = field(default_factory=dict)
-
-
-def asdict_safe(obj: Any) -> Any:
-    """Best-effort conversion to plain dict / list for JSON dumping.
-
-    The diagnostics fields can hold tensors and numpy arrays — this normalizes
-    them. Missing torch / numpy dependencies are tolerated for type stubs.
-    """
-    if isinstance(obj, Mapping):
-        return {k: asdict_safe(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [asdict_safe(v) for v in obj]
-    if isinstance(obj, torch.Tensor):
-        return obj.detach().cpu().tolist()
-    return obj

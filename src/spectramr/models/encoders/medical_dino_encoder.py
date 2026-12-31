@@ -11,6 +11,7 @@ import logging
 import torch
 from torch import nn
 
+from spectramr.models.blocks.patch_projection import single_channel_projection
 from spectramr.models.initialization import mark_init_protected
 from spectramr.models.interfaces.latent_access import LatentAccessMixin
 from spectramr.models.lora import LoRAAdapter
@@ -43,9 +44,7 @@ class LoRAWrapper(nn.Module):
 
 # Renamed to ``medical_dino_encoder`` to break the collision with the
 # generator-mode wrapper at ``generators/foundation_generators.py``. The
-# legacy ``medical_dino`` key continues to point at MedicalDINOv2Encoder
-# via ``model_factory.py``'s explicit override (line ~1765); this
-# decorator simply gives the encoder its own discoverable name. See
+# decorator gives the encoder its own discoverable name. See
 # TODO/audit/09_models_registry_generators.md §3.4.
 @register_model(name="medical_dino_encoder", training_mode="encoder")
 class MedicalDINOv2Encoder(LatentAccessMixin, nn.Module, metaclass=ModuleABCMeta):
@@ -151,27 +150,7 @@ class MedicalDINOv2Encoder(LatentAccessMixin, nn.Module, metaclass=ModuleABCMeta
         old_proj = patch_embed.proj
 
         # Create new 1-channel projection layer
-        new_proj = nn.Conv2d(
-            1,  # Single channel input (grayscale)
-            old_proj.out_channels,
-            kernel_size=old_proj.kernel_size,
-            stride=old_proj.stride,
-            padding=old_proj.padding,
-            bias=old_proj.bias is not None,
-        )
-
-        # Initialize weights by averaging across input channels
-        with torch.no_grad():
-            # Original weights shape: [out_channels, 3, kernel_h, kernel_w]
-            # New weights shape: [out_channels, 1, kernel_h, kernel_w]
-            new_weight = old_proj.weight.mean(dim=1, keepdim=True)
-            new_proj.weight.copy_(new_weight)
-
-            if old_proj.bias is not None:
-                new_proj.bias.copy_(old_proj.bias)
-
-        # Replace the projection layer
-        patch_embed.proj = new_proj
+        patch_embed.proj = single_channel_projection(old_proj)  # ty: ignore[invalid-argument-type, invalid-assignment]
 
         # Update input channels in patch embedding
         patch_embed.in_chans = 1

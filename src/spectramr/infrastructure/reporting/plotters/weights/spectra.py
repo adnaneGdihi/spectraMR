@@ -12,7 +12,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from spectramr.infrastructure.reporting.legend import arm_palette, collect_handles, shared_legend
 from spectramr.infrastructure.reporting.metadata import RunMetadata
+from spectramr.infrastructure.reporting.palette import RULE, SERIES
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
 from spectramr.infrastructure.reporting.style import column_width, use_default_style
 from spectramr.infrastructure.reporting.weight_spectra import layer_spectra
@@ -71,6 +73,7 @@ def make(
     height = min(9.0, max(2.4, 0.16 * len(shared) + 1.0))
     fig, axes = plt.subplots(1, 2, figsize=(width, height), sharey=True)
     ypos = {layer: i for i, layer in enumerate(shared)}
+    palette = arm_palette([str(a) for a in arms])
     offsets = np.linspace(-0.25, 0.25, len(arms)) if len(arms) > 1 else [0.0]
     for ax, col, label in zip(
         axes, ("stable_rank", "alpha"), ("stable rank", "power-law alpha"), strict=True
@@ -79,16 +82,16 @@ def make(
             part = table[(table["arm"] == arm) & table["layer"].isin(shared)]
             y = [ypos[layer] + off for layer in part["layer"]]
             if len(arms) == 1:
-                ax.barh(y, part[col], height=0.7)
+                ax.plot(part[col], y, "o", ms=3, color=SERIES)
             else:
-                ax.plot(part[col], y, "o", ms=3, label=arm)
+                ax.plot(part[col], y, "o", ms=3, color=palette[str(arm)], label=str(arm))
         ax.set_xlabel(label)
         if col == "alpha":
-            ax.axvspan(2, 6, alpha=0.12, lw=0)
+            ax.axvspan(2, 6, color=RULE, alpha=0.5, lw=0, zorder=0)
     step = max(1, -(-len(shared) // _MAX_ROW_LABELS))
     axes[0].set_yticks(range(0, len(shared), step))
-    axes[0].set_yticklabels([shared[i] for i in range(0, len(shared), step)], fontsize=6)
+    axes[0].set_yticklabels([shared[i] for i in range(0, len(shared), step)])
     axes[0].invert_yaxis()
     if len(arms) > 1:
-        axes[1].legend(fontsize=6, loc="lower right")
+        shared_legend(fig, *collect_handles([axes[1]]))
     return _frame.finish(fig, out_path, formats, dpi, metadata)

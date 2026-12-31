@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import torch
@@ -21,18 +22,24 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.capabilities import StrategyCapabilities
 
 from .base import BaseTrainingStrategy
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term
+from .listed_loss_build import listed_loss
 from .multi_contrast_knobs import resolve_mc_knobs
 from .ssl_views import ema_update
 
 logger = logging.getLogger(__name__)
 
 
-class MultiContrastContrastiveStrategy(BaseTrainingStrategy):
+class MultiContrastContrastiveStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Contrastive SSL on co-registered multi-contrast cohorts."""
 
     validation_skips_input_preparation = (
@@ -56,6 +63,10 @@ class MultiContrastContrastiveStrategy(BaseTrainingStrategy):
     )
 
     #: InfoNCE is computed here on the two views; no builder loss module enters it.
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "cross_view_infonce": "latent_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"cross_view_infonce"})
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
 
@@ -149,25 +160,8 @@ class MultiContrastContrastiveStrategy(BaseTrainingStrategy):
         gathered[rank] = z
         return torch.cat(gathered, dim=0)
 
-    @staticmethod
-    def _info_nce(
-        z1: torch.Tensor,
-        z2: torch.Tensor,
-        tau: float,
-        pos_offset: int = 0,
-        same_subject: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """InfoNCE: cross-entropy with positives at ``pos_offset + i``.
-
-        ``pos_offset`` places the local block inside a DDP-gathered ``z2`` (columns
-        ``rank*B``). ``same_subject`` ``[B, N]`` marks non-positive columns from the
-        same subject; they are removed from the negatives.
-        """
-        logits = F.normalize(z1, dim=-1) @ F.normalize(z2, dim=-1).t() / tau
-        labels = torch.arange(z1.shape[0], device=z1.device) + pos_offset
-        if same_subject is not None:
-            logits = logits.masked_fill(same_subject, float("-inf"))
-        return F.cross_entropy(logits, labels)
+    def _cross_view(self, *operands: Any) -> torch.Tensor:
+        return listed_loss(self, "cross_view_infonce")(*operands)
 
     def _views(self, batch: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         view_a, view_b = (read_batch_field(batch, k) for k in ("view_a", "view_b"))
@@ -202,39 +196,46 @@ class MultiContrastContrastiveStrategy(BaseTrainingStrategy):
         positive = cols[None, :] == (rows + offset)[:, None]  # elementwise: no index_put sync
         return (local[:, None] == gathered[None, :]) & ~positive
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Canonical signature; the views come from the batch (``kwargs``)."""
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """The views come from the batch."""
         self._ensure_momentum_encoder()
-        gen = self.env.generator
-        if gen is None:
+        if self.env.generator is None:
             raise RuntimeError("multi_contrast_contrastive strategy: env.generator is None")
-        view_a, view_b, subject = self._views(self._resolve_legacy_batch(input_batch, kwargs))
-        z_a = self._projection(gen(view_a))
+        view_a, view_b, subject = self._views(
+            self._resolve_legacy_batch(step.input_batch, step.extras)
+        )
+        return PreparedInputs(view_a, batch_context={"view_b": view_b, "subject": subject})
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        gen = self.env.generator
+        z_a = self._projection(gen(prepared.model_input))
+        view_b = prepared.batch_context["view_b"]
         if self._target_encoder is not None:
             with torch.no_grad():
                 z_b = self._projection(self._target_encoder(view_b))
         else:
             z_b = self._projection(gen(view_b))
+        return Prediction(z_a, intermediates=[z_b])
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (Term("loss_contrastive", self._view_loss, "cross_view_infonce"),)
+
+    def _view_loss(self, ctx: StepContext) -> torch.Tensor:
+        z_a, (z_b,) = ctx.graded.pred, ctx.prediction.intermediates
         # The local block sits at columns rank*B of the gathered negatives.
         dist = torch.distributed
         offset = (
             dist.get_rank() * z_a.shape[0] if dist.is_available() and dist.is_initialized() else 0
         )
-        same = self._same_subject(subject, offset)
-        loss = self._info_nce(z_a, self._ddp_gather(z_b), self._temperature, offset, same)
+        same = self._same_subject(ctx.prepared.batch_context["subject"], offset)
+        loss = self._cross_view(z_a, self._ddp_gather(z_b), self._temperature, offset, same)
         if self._symmetrize:  # __init__ refused symmetrize with a momentum target
             loss = 0.5 * (
-                loss + self._info_nce(z_b, self._ddp_gather(z_a), self._temperature, offset, same)
+                loss + self._cross_view(z_b, self._ddp_gather(z_a), self._temperature, offset, same)
             )
         self._step += 1
         self._ema_update()
-        return {"loss_total": loss, "loss_contrastive": loss.detach()}
+        return loss
 
     @torch.no_grad()
     def validation_step(
@@ -253,8 +254,8 @@ class MultiContrastContrastiveStrategy(BaseTrainingStrategy):
         logits = F.normalize(z_a, dim=-1) @ F.normalize(z_b, dim=-1).t()
         if same is not None:
             logits = logits.masked_fill(same, float("-inf"))
-        hits = logits.argmax(dim=1) == torch.arange(z_a.shape[0], device=z_a.device)
+        partner = torch.arange(z_a.shape[0], device=z_a.device)
         return {
-            "infonce": self._info_nce(z_a, z_b, self._temperature, 0, same),
-            "view_retrieval_top1": hits.float().mean(),
+            "infonce": self._cross_view(z_a, z_b, self._temperature, 0, same),
+            "view_retrieval_top1": shared_metric("logit_top1_accuracy", z_a.device)(logits, partner),
         }

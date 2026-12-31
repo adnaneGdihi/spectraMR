@@ -12,6 +12,7 @@ from torch import nn
 from spectramr.config.schemas.enums import TrainingModeTypes
 from spectramr.infrastructure.checkpointing import codecs
 from spectramr.infrastructure.checkpointing.restore import weights
+from spectramr.models.construction.construct import construct_discriminator
 
 from .base_inference_strategy import BaseInferenceStrategy
 
@@ -65,10 +66,7 @@ class GANInferenceStrategy(BaseInferenceStrategy):
         if "discriminator" in codecs.read(checkpoint_path)["models"]:
             discriminator_config = self.gan_config.get("discriminator", {})
             if discriminator_config:
-                from spectramr.models.factories.model_factory import get_model_factory
-
-                factory = get_model_factory()
-                self.discriminator = factory.create_discriminator(
+                self.discriminator = construct_discriminator(
                     discriminator_config.get("type", "patch_gan"),
                     in_channels=discriminator_config.get("in_channels", 1),
                     **discriminator_config,

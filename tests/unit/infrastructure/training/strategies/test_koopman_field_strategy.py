@@ -11,14 +11,32 @@ import torch
 from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.koopman_field_strategy import (
     KoopmanFieldStrategy,
-    compute_koopman_field_loss,
 )
 from spectramr.models.generators.koopman_field_propagator import KoopmanFieldPropagator
-from tests.utils.weight_table_stub import weight_table
+from tests.unit.infrastructure.training.strategies._inline_step import (
+    inline_step,
+    inline_strategy,
+)
 
 
 def _net(**kw) -> KoopmanFieldPropagator:
     return KoopmanFieldPropagator(width=24, koopman_dim=16, num_blocks=2, **kw)
+
+
+def _strategy(model: Any, lambda_stability: float = 0.0, **attrs: Any) -> Any:
+    weights = attrs.pop("weights", {"l1": 1.0})
+    return inline_strategy(
+        KoopmanFieldStrategy,
+        model,
+        weights,
+        _kf_lambda_recon=0.5,
+        _kf_lambda_stability=lambda_stability,
+        **attrs,
+    )
+
+
+def _losses(model: Any, batch: Any, lambda_stability: float = 0.0) -> dict[str, torch.Tensor]:
+    return inline_step(_strategy(model, lambda_stability), batch)
 
 
 def _batch() -> dict:
@@ -31,9 +49,9 @@ def _batch() -> dict:
 
 
 def test_loss_keys_and_finite() -> None:
-    out = compute_koopman_field_loss(_net(), _batch())
-    assert {"loss_total", "loss_l1", "loss_recon"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _losses(_net(), _batch())
+    assert {"g_total_loss", "loss_l1", "loss_recon"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 @pytest.mark.parametrize("use_koopman_semigroup", [True, False])
@@ -47,45 +65,21 @@ def test_loss_reduces(use_koopman_semigroup: bool) -> None:
     out = None
     for _ in range(50):
         opt.zero_grad(set_to_none=True)
-        out = compute_koopman_field_loss(m, batch)
-        out["loss_total"].backward()
+        out = _losses(m, batch)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     from spectramr.data.batch_types import BatchAdapter
 
     tb = BatchAdapter.from_dict(_batch())
-    strat = object.__new__(KoopmanFieldStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._kf_lambda_l1 = 1.0
-    strat._loss_weight_table = weight_table({"l1": strat._kf_lambda_l1})
-    strat._kf_lambda_recon = 0.5
-    out = strat._compute_losses_impl(
-        input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
-    )
-    assert torch.isfinite(out["loss_total"])
-
-
-def test_compute_losses_rejects_tensor_batch() -> None:
-    strat = object.__new__(KoopmanFieldStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._kf_lambda_l1 = 1.0
-    strat._loss_weight_table = weight_table({"l1": strat._kf_lambda_l1})
-    strat._kf_lambda_recon = 0.5
-    with pytest.raises(ValueError, match="mapping batch"):
-        strat._compute_losses_impl(
-            input_batch=torch.rand(2, 1, 16, 16),
-            target_batch=torch.rand(2, 1, 16, 16),
-            epoch=0,
-            batch=torch.rand(2, 1, 16, 16),
-        )
+    out = _losses(_net(), tb)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_validation_forward_in_unit_range_uses_both_fields() -> None:
@@ -167,28 +161,14 @@ def test_builder_image_losses_folded_via_seam() -> None:
     from spectramr.models.losses.charbonnier_loss import CharbonnierLoss
     from spectramr.models.losses.hfen_loss import HFENLoss
 
-    strat = object.__new__(KoopmanFieldStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(
-        generator=_net(), losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()}
+    strat = _strategy(
+        _net(),
+        weights={"l1": 1.0, "hfen": 0.2},
+        losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()},
     )
-    strat.config = types.SimpleNamespace(
-        losses=types.SimpleNamespace(
-            image_losses=[{"name": "l1", "weight": 1.0}, {"name": "hfen", "weight": 0.2}],
-            kspace_losses=[],
-            complex_losses=[],
-        )
-    )
-    strat._kf_lambda_l1 = 1.0
-    strat._kf_lambda_recon = 0.5
-    strat._kf_lambda_stability = 0.0
-
-    tb = BatchAdapter.from_dict(_batch())
-    out = strat._compute_losses_impl(
-        input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
-    )
+    out = inline_step(strat, BatchAdapter.from_dict(_batch()))
     assert "loss_builder_aux" in out and "loss_hfen" in out
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
     assert "prediction" not in out and "target_image" not in out
 
 
@@ -198,11 +178,11 @@ def test_stability_penalty_wired_and_differentiable() -> None:
     m = _net(use_koopman_semigroup=True)
     with torch.no_grad():
         m.generator.copy_(torch.eye(m.koopman_dim))  # symmetric part = I -> mu2 = 1
-    out = compute_koopman_field_loss(m, _batch(), lambda_stability=0.1)
+    out = _losses(m, _batch(), lambda_stability=0.1)
     assert "loss_stability" in out
     assert float(out["loss_stability"].detach()) > 0.0
-    assert torch.isfinite(out["loss_total"])
-    out["loss_total"].backward()
+    assert torch.isfinite(out["g_total_loss"])
+    out["g_total_loss"].backward()
     assert m.generator.grad is not None and torch.isfinite(m.generator.grad).all()
 
 
@@ -211,9 +191,9 @@ def test_stability_penalty_skipped_on_nonlinear_arm() -> None:
     # stability term is structurally skipped even with lambda_stability>0 (one-knob #17).
     m = _net(use_koopman_semigroup=False)
     assert m.generator is None
-    out = compute_koopman_field_loss(m, _batch(), lambda_stability=0.1)
+    out = _losses(m, _batch(), lambda_stability=0.1)
     assert "loss_stability" not in out
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_lambda_stability_config_read_and_stamped() -> None:
@@ -261,7 +241,7 @@ def _encoder_calls(net: KoopmanFieldPropagator) -> list[int]:
 def test_the_step_and_the_score_encode_each_image_once(semigroup: bool) -> None:
     net = _net(use_koopman_semigroup=semigroup)
     calls = _encoder_calls(net)
-    compute_koopman_field_loss(net, _batch())
+    _losses(net, _batch())
     assert len(calls) == 1
     calls.clear()
     strat: Any = object.__new__(KoopmanFieldStrategy)
@@ -288,10 +268,10 @@ def test_a_wrapped_model_keeps_its_stability_loss_and_monitor() -> None:
     with torch.no_grad():
         net.generator.copy_(torch.eye(net.koopman_dim))
     batch = _batch()
-    bare = compute_koopman_field_loss(net, batch, lambda_stability=0.1)
-    wrapped = compute_koopman_field_loss(_Wrapper(net), batch, lambda_stability=0.1)
+    bare = _losses(net, batch, lambda_stability=0.1)
+    wrapped = _losses(_Wrapper(net), batch, lambda_stability=0.1)
     assert torch.equal(wrapped["loss_stability"], bare["loss_stability"])
-    assert torch.equal(wrapped["loss_total"], bare["loss_total"])
+    assert torch.equal(wrapped["g_total_loss"], bare["g_total_loss"])
 
     strat: Any = object.__new__(KoopmanFieldStrategy)
     strat.env = types.SimpleNamespace(generator=_Wrapper(net))

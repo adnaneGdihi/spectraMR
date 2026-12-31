@@ -11,14 +11,14 @@ from __future__ import annotations
 import types
 
 import pytest
-from tests.utils.tkbn_oracle import tkbn_backend  # noqa: F401
 import torch
 
 from spectramr.infrastructure.distributed.owned_modules import OwnedParameter
 from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.infrastructure.physics.implementations.nufft_operator import NUFFTOperator
 from spectramr.infrastructure.training.strategies.pilot_strategy import PILOTStrategy
-
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
+from tests.utils.tkbn_oracle import tkbn_backend  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("tkbn_backend")
 
@@ -58,7 +58,7 @@ def _patch_parent_capture(monkeypatch, s, captured):
         captured["input_batch"] = input_batch
         return {"loss_total": torch.zeros(())}
 
-    monkeypatch.setattr(parent, "_compute_losses_impl", _stub, raising=False)
+    monkeypatch.setattr(parent, "_compute_losses_impl", shared_step_stub(_stub), raising=False)
 
 
 _LR = torch.randn(1, 2, 4, 4)
@@ -419,3 +419,22 @@ def test_backbone_is_registered_on_the_image_and_the_bridge_stays_off() -> None:
     assert get_model_capabilities("pilot").input_domain == "image"
     s = object.__new__(PILOTStrategy)
     assert s._needs_kspace_adjoint({"measured_kspace": torch.ones(1)}) is False
+
+
+def test_spiral_sampling_returns_the_image_at_its_own_scale():
+    """The spiral DCF is an area weight: the UNet input keeps the image's scale and detail."""
+    shots, spp, n = 32, 128, 64
+    t = torch.linspace(0, 1, spp)
+    phase = 2 * torch.pi * (8 * t + torch.arange(shots)[:, None] / shots)
+    traj = 0.5 * t[:, None] * torch.stack([phase.cos(), phase.sin()], dim=-1)
+    s = _wire_sampling(
+        _make_pilot(torch.nn.Parameter(traj.reshape(-1, 2), requires_grad=False)), shots, spp, (n, n)
+    )
+    grid = torch.linspace(-1, 1, n)
+    y, x = torch.meshgrid(grid, grid, indexing="ij")
+    disk = ((x**2 + y**2) < 0.5).float()
+    image = torch.stack([disk, torch.zeros_like(disk)])[None]
+    seen = s._sampled_input(image)
+    gain = (seen * image).sum() / image.square().sum()
+    assert abs(gain.item() - 1.0) < 0.05
+    assert ((seen - image).norm() / image.norm()).item() < 0.3

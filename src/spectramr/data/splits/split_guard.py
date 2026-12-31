@@ -20,7 +20,7 @@ import logging
 from collections.abc import Iterable, Mapping, Sequence
 from os import PathLike
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypedDict, runtime_checkable
+from typing import Any, Literal, TypedDict
 
 from spectramr.config.schemas.enums import SplitRole
 from spectramr.core.native_extension import extension_for
@@ -57,15 +57,6 @@ class SplitHashEntry(TypedDict):
 
 #: Split name (``train``, ``val``, ``test``, ...) to its stamp.
 SplitHashes = dict[str, SplitHashEntry]
-
-
-@runtime_checkable
-class SplitRecords(Protocol):
-    """A self-indexed dataset that can name the records it serves."""
-
-    def split_records(self) -> Sequence[Mapping[str, Any]]:
-        """The records this split serves, one mapping per index item."""
-        ...
 
 
 def assert_disjoint_subjects(
@@ -176,7 +167,6 @@ __all__ = [
     "SplitHashes",
     "SplitIdentityError",
     "SplitLeakError",
-    "SplitRecords",
     "assert_disjoint_subjects",
     "file_records",
     "guard_loader_split",

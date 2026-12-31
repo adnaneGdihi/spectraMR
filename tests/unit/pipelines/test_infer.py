@@ -4,6 +4,7 @@ Unit tests for pipelines/infer.py - Inference pipeline.
 Tests the inference pipeline for model predictions.
 """
 
+import inspect
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ import torch.nn as nn
 from spectramr.domain.exceptions import (
     ConfigurationError,
 )
+from spectramr.infrastructure.inference.predict_rung import RungServer
 
 #: ``data.multi_contrast`` as the schema defaults it: predict conditions nothing.
 _MC_OFF = SimpleNamespace(enabled=False)
@@ -300,7 +302,7 @@ class TestInferBuildsThroughTheCanonicalBuilder:
     ``kspace_log_scaled``, none of the ``ModelConfigSchema`` sweep. The model was
     built differently from the one the same YAML trains, and nothing said so.
 
-    ``ModelBuilder`` is imported function-locally in ``infer.py`` (torch import
+    ``ModelBuilder`` is imported function-locally in ``infer_model.py`` (torch import
     cost), so the module-level binding these tests can see is
     ``weights``; the builder itself is pinned by source guard, the
     idiom this module already uses for ``_load_input`` and the device contract.
@@ -311,7 +313,8 @@ class TestInferBuildsThroughTheCanonicalBuilder:
         from pathlib import Path
 
         return (
-            Path(__file__).resolve().parents[3] / "src" / "spectramr" / "pipelines" / "infer.py"
+            Path(__file__).resolve().parents[3]
+            / "src/spectramr/pipelines/infer_model.py"
         ).read_text()
 
     def test_pipeline_no_longer_calls_the_config_sniffing_factory(self) -> None:
@@ -330,7 +333,7 @@ class TestInferBuildsThroughTheCanonicalBuilder:
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute | ast.Name)
         }
         assert "create_model" not in called, (
-            "infer.py still routes through ModelFactory.create_model, which "
+            "infer_model.py still routes through ModelFactory.create_model, which "
             "resolves a strict subset of the builder's kwargs"
         )
         assert "get_model_factory" not in called
@@ -347,9 +350,9 @@ class TestInferBuildsThroughTheCanonicalBuilder:
         assert "ModelBuilder(config, device_obj)" in self._infer_src()
 
     def test_pipeline_binds_the_one_weight_reader(self) -> None:
-        import spectramr.pipelines.infer as infer_mod
+        from spectramr.pipelines import infer_model
 
-        assert infer_mod.weights.__module__ == "spectramr.infrastructure.checkpointing.restore"
+        assert infer_model.weights.__module__ == "spectramr.infrastructure.checkpointing.restore"
 
     def test_pipeline_loads_the_scored_part_exactly(self) -> None:
         """Predict loads the part validation graded, all of it: one exact load, no partial."""
@@ -361,17 +364,20 @@ class TestInferBuildsThroughTheCanonicalBuilder:
             if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "weights"
         ]
         assert len(calls) == 1
-        assert ast.unparse(calls[0].args[1]) == "_scored_part(config)"
+        assert ast.unparse(calls[0].args[1]) == "part"
+        from spectramr.pipelines import infer
+
+        assert "part=part or scored_part(config)" in inspect.getsource(infer.open_model)
         assert [k.value.value for k in calls[0].keywords if k.arg == "policy"] == ["exact"]
 
     def test_scored_part_is_the_ema_shadow_only_when_the_arm_trains_one(self) -> None:
         from types import SimpleNamespace
 
-        from spectramr.pipelines.infer import _scored_part
+        from spectramr.pipelines.infer import scored_part
 
-        assert _scored_part(SimpleNamespace(ema=SimpleNamespace(enabled=True))) == "ema"
-        assert _scored_part(SimpleNamespace(ema=SimpleNamespace(enabled=False))) == "generator"
-        assert _scored_part(SimpleNamespace(ema=None)) == "generator"
+        assert scored_part(SimpleNamespace(ema=SimpleNamespace(enabled=True))) == "ema"
+        assert scored_part(SimpleNamespace(ema=SimpleNamespace(enabled=False))) == "generator"
+        assert scored_part(SimpleNamespace(ema=None)) == "generator"
 
 
 class TestAccelerationConfigReachesTheModel:
@@ -882,6 +888,7 @@ class TestInferRoutesThroughTheDirector:
         import spectramr.domain.workflows as workflows
         import spectramr.infrastructure.training.builders.model_builder as mb
         from spectramr.pipelines import infer as infer_mod
+        from spectramr.pipelines import infer_model as model_mod
 
         settings = _n2n_settings()
         strategy = _FakeStrategy()
@@ -918,19 +925,22 @@ class TestInferRoutesThroughTheDirector:
                 "index_path": str(tmp_path / "inference_index.json"),
                 "data_plane": {"plane_spec_digest": "0" * 64},
                 "ood_gate": {"present": False},  # the director always returns it (U9)
+                "imported_inputs": [],
+                "canonical_orientation": False,
+                "dicom_series": [],
             }
 
         monkeypatch.setattr(workflows, "enforce_pipeline_maturity_for_config", lambda *a, **k: None)
         monkeypatch.setattr(infer_mod, "_describe_inference_source", lambda *a, **k: {"path": "x", "kind": "yaml"})
         monkeypatch.setattr(infer_mod, "_refuse_unservable_strategy", lambda config: None)
         monkeypatch.setattr(infer_mod, "_refuse_reference_conditioned", lambda config: None)
-        monkeypatch.setattr(infer_mod, "weights", lambda *a, **k: None)
-        monkeypatch.setattr(infer_mod, "apply_checkpoint_quantization", lambda *a, **k: False)  # no ckpt file
+        monkeypatch.setattr(model_mod, "weights", lambda *a, **k: None)
+        monkeypatch.setattr(model_mod, "apply_checkpoint_quantization", lambda *a, **k: False)  # no ckpt file
         monkeypatch.setattr(infer_mod, "maybe_run_reporting", lambda *a, **k: None)
         monkeypatch.setattr(infer_mod, "run_infer_through_director", _route)
         monkeypatch.setattr(mb, "ModelBuilder", lambda config, device: _Built())
         monkeypatch.setattr(
-            infer_mod.InferenceStrategyFactory, "create", staticmethod(lambda *a, **k: strategy)
+            model_mod.InferenceStrategyFactory, "create", staticmethod(lambda *a, **k: strategy)
         )
         from spectramr.data.chain import signature as sig
 
@@ -965,15 +975,15 @@ class TestInferRoutesThroughTheDirector:
 
         settings = _n2n_settings()
         with pytest.raises(ConfigurationError, match="--acceleration"):
-            infer_mod._refuse_unserved_at_predict(settings, _FakeStrategy(), 2.0)
+            infer_mod.refuse_unserved_at_predict(settings, _FakeStrategy(), 2.0)
 
         dc = _FakeStrategy()
         dc.predict_dc = object()
         with pytest.raises(ConfigurationError, match="apply_at_predict"):
-            infer_mod._refuse_unserved_at_predict(settings, dc, None)
+            infer_mod.refuse_unserved_at_predict(settings, dc, None)
 
         with pytest.raises(ConfigurationError, match="recorrupted_inference"):
-            infer_mod._refuse_unserved_at_predict(_arm_r2r(), _FakeStrategy(), None)
+            infer_mod.refuse_unserved_at_predict(_arm_r2r(), _FakeStrategy(), None)
 
     @staticmethod
     def _whitened(settings):
@@ -989,10 +999,10 @@ class TestInferRoutesThroughTheDirector:
 
         settings = self._whitened(_n2n_settings())
         with pytest.raises(ConfigurationError, match="back to raw coils"):
-            infer_mod._refuse_unserved_at_predict(settings, _FakeStrategy(), None)
+            infer_mod.refuse_unserved_at_predict(settings, _FakeStrategy(), None)
         unwhitening = _FakeStrategy()
         unwhitening.unwhitens_coils = True
-        infer_mod._refuse_unserved_at_predict(settings, unwhitening, None)
+        infer_mod.refuse_unserved_at_predict(settings, unwhitening, None)
         assert infer_mod._kspace_provenance(settings, True)["coil_whitening"]["enabled"] is True
         assert infer_mod._kspace_provenance(settings, True)["kspace_scale_source"] == "loader"
 
@@ -1002,7 +1012,7 @@ class TestInferRoutesThroughTheDirector:
         strategy = _FakeStrategy(owner=True)
         predict = infer_mod._batch_predictor(
             _n2n_settings(), _ChannelModel(in_channels=2), strategy, torch.device("cpu"),
-            multi_stage=False, contrast_idx=None,
+            multi_stage=False, contrast_idx=None, rungs=RungServer(None, None),
         )
         unwhitener = torch.eye(1, dtype=torch.complex64).unsqueeze(0)
         batch = {"source_path": [str(tmp_path / "x.h5")], "coil_unwhitener": unwhitener}
@@ -1017,7 +1027,7 @@ class TestInferRoutesThroughTheDirector:
         model = _ChannelModel(in_channels=2)
         predict = infer_mod._batch_predictor(
             _n2n_settings(), model, _FakeStrategy(), torch.device("cpu"),
-            multi_stage=False, contrast_idx=None,
+            multi_stage=False, contrast_idx=None, rungs=RungServer(None, None),
         )
         batch = {"source_path": [str(tmp_path / "x.h5")]}
         with pytest.raises(DimensionMismatchError, match="accepts 2"):
@@ -1029,7 +1039,7 @@ class TestInferRoutesThroughTheDirector:
         strategy = _FakeStrategy(owner=True)
         predict = infer_mod._batch_predictor(
             _n2n_settings(), _ChannelModel(in_channels=2), strategy, torch.device("cpu"),
-            multi_stage=False, contrast_idx=None,
+            multi_stage=False, contrast_idx=None, rungs=RungServer(None, None),
         )
         batch = {"source_path": [str(tmp_path / "x.h5")], "kspace_scale": torch.tensor([0.5])}
         out = predict(torch.ones(1, 2, 4, 4), batch)
@@ -1038,6 +1048,7 @@ class TestInferRoutesThroughTheDirector:
         assert torch.equal(kwargs["kspace_scale"], torch.tensor([0.5]))
 
     def test_per_file_values_are_resolved_once_per_volume_not_per_chunk(self, tmp_path, monkeypatch):
+        from spectramr.infrastructure.inference import predict_rung
         from spectramr.pipelines import infer as infer_mod
 
         seen: dict[str, list[str]] = {"mask": [], "conditioning": [], "contrast": []}
@@ -1049,7 +1060,7 @@ class TestInferRoutesThroughTheDirector:
                 return value
             return fn
 
-        monkeypatch.setattr(infer_mod, "_file_has_mask", spy("mask", False))
+        monkeypatch.setattr(predict_rung, "resolve_predict_rung", spy("mask", None))
         monkeypatch.setattr(infer_mod, "_predict_conditioning", spy("conditioning", None))
         monkeypatch.setattr(infer_mod, "_predict_contrast", spy("contrast", None))
         strategy = _FakeStrategy()
@@ -1057,6 +1068,7 @@ class TestInferRoutesThroughTheDirector:
         predict = infer_mod._batch_predictor(
             _n2n_settings(), _ChannelModel(in_channels=2), strategy, torch.device("cpu"),
             multi_stage=False, contrast_idx=None,
+            rungs=predict_rung.RungServer(strategy, None),
         )
         for name, chunks in (("a.h5", 3), ("b.h5", 2)):
             for _ in range(chunks):
@@ -1070,7 +1082,7 @@ class TestInferRoutesThroughTheDirector:
         strategy = _FakeStrategy(owner=True)
         predict = infer_mod._batch_predictor(
             _n2n_settings(), _ChannelModel(in_channels=2), strategy, torch.device("cpu"),
-            multi_stage=True, contrast_idx=None,
+            multi_stage=True, contrast_idx=None, rungs=RungServer(None, None),
         )
         with pytest.raises(ConfigurationError, match="multi-stage"):
             predict(torch.ones(1, 2, 4, 4), {"source_path": [str(tmp_path / "x.h5")],
@@ -1190,7 +1202,7 @@ def test_plain_infer_refuses_the_test_pass_kspace_export():
     )
     settings = settings.model_copy(update={"validation": validation})
     with pytest.raises(ConfigurationError, match="export_kspace"):
-        infer_mod._refuse_unserved_at_predict(settings, _FakeStrategy(), None)
+        infer_mod.refuse_unserved_at_predict(settings, _FakeStrategy(), None)
 
 
 _LITERAL_SCALE_SOURCE = re.compile(r"""["']kspace_scale_source["']\s*:\s*["']""")

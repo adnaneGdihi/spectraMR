@@ -29,12 +29,15 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
-from typing import Any
 
 import torch
 
 from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.standard_losses import mean_squared_gradient
 
+from .engine import LossTerm
+from .engine.terms import ValueTerm
 from .multi_param_mapping_strategy import OneShotMultiParameterStrategy
 
 logger = logging.getLogger(__name__)
@@ -73,48 +76,30 @@ class InverseBlochPhaseStrategy(OneShotMultiParameterStrategy):
         """L2 on first-order spatial differences of the residual phase."""
         if phase.dim() < 3:
             return torch.tensor(0.0, device=self.device)
-        dy = phase[..., 1:, :] - phase[..., :-1, :]
-        dx = phase[..., :, 1:] - phase[..., :, :-1]
-        return dy.pow(2).mean() + dx.pow(2).mean()
+        return mean_squared_gradient(phase)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        base = super()._compute_losses_impl(
-            input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
+    def _plan_step(self, step: TrainingStepInput) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        step, terms = super()._plan_step(step)
+        residual = read_batch_field(
+            self._resolve_legacy_batch(step.input_batch, step.extras), "phase_residual"
         )
-
-        residual = read_batch_field(batch, "phase_residual")
-        has_residual = residual is not None
-        if not has_residual and self.lambda_phase_smooth > 0.0:
-            # The Tikhonov phase-smoothness prior is this strategy's defining
-            # term, and it was silently skipped whenever the key was absent --
-            # which was ALWAYS, because PhaseResidualTransform had no way to be
-            # constructed (it is not built by the transform builder and there
-            # was no registry to declare it through). The weight knob was
-            # validated, read and INFO-logged over a structurally unreachable
-            # term: pitfall #15 wrapped around pitfall #16.
-            raise ValueError(
-                "inverse_bloch_phase declares lambda_phase_smooth="
-                f"{self.lambda_phase_smooth:g} but the batch carries no "
-                "'phase_residual' key, so the phase-smoothness prior cannot be "
-                "computed and would be silently dropped. Declare the producer:\n"
-                "  data:\n"
-                "    processing:\n"
-                "      transforms:\n"
-                "        - name: phase_residual\n"
-                "Or set lambda_phase_smooth: 0.0 to run without the prior."
-            )
-        if has_residual:
-            smooth = self._phase_residual_smoothness(residual)
-            base["loss_phase_smooth"] = self.lambda_phase_smooth * smooth
-            for total_key in ("loss_total",):
-                if total_key in base:
-                    base[total_key] = base[total_key] + base["loss_phase_smooth"]
-                    break
-        return base
+        if residual is None:
+            if self.lambda_phase_smooth > 0.0:
+                raise ValueError(
+                    "inverse_bloch_phase declares lambda_phase_smooth="
+                    f"{self.lambda_phase_smooth:g} but the batch carries no "
+                    "'phase_residual' key, so the phase-smoothness prior cannot be "
+                    "computed and would be silently dropped. Declare the producer:\n"
+                    "  data:\n"
+                    "    processing:\n"
+                    "      transforms:\n"
+                    "        - name: phase_residual\n"
+                    "Or set lambda_phase_smooth: 0.0 to run without the prior."
+                )
+            return step, terms
+        smooth = ValueTerm(
+            "loss_phase_smooth",
+            lambda ctx: self._phase_residual_smoothness(residual),
+            self.lambda_phase_smooth,
+        )
+        return step, (*terms, smooth)

@@ -10,21 +10,24 @@ from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn as nn
 
 from spectramr.config.schemas.enums import LifecycleStage
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.patch_masking import create_patch_mask
-from spectramr.infrastructure.training.strategies.rng_streams import validation_sample_generators
-
-logger = logging.getLogger(__name__)
-
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
+from spectramr.infrastructure.training.strategies.rng_streams import validation_sample_generators
+from spectramr.models.losses.elementary import shared_loss
+
+from .engine import DeclaredLossComputer, LossTerm, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, declared_losses
+from .engine.terms import Term
+
+logger = logging.getLogger(__name__)
 
 
-class MaskedPretrainingStrategy(ReconstructionTrainingStrategy):
+class MaskedPretrainingStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Training strategy for Masked Image Modeling (MIM) pretraining.
 
     Implements self-supervised pretraining via masked image/k-space reconstruction.
@@ -165,69 +168,36 @@ class MaskedPretrainingStrategy(ReconstructionTrainingStrategy):
         input_batch = input_batch.masked_fill(mask, 0.5)
         return super()._validation_forward(input_batch, batch_context, **kwargs)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute MIM losses with patch-based masking.
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """Monitoring only: the configured losses come from the MAE loss computer."""
+        return (
+            Term("masked_mse", self._masked_mse, None),
+            Term("mask_ratio", lambda ctx: ctx.prepared.batch_context["mask"].float().mean(), None),
+        )
 
-        Args:
-            input_batch: Input images [B, C, H, W]
-            target_batch: Target images (usually same as input_batch for self-supervised)
-        """
-        B, C, H, W = input_batch.shape
-        device = input_batch.device
+    @staticmethod
+    def _masked_mse(ctx: StepContext) -> torch.Tensor:
+        """Squared error over the masked patches; 0 when none is masked."""
+        weight = ctx.prepared.batch_context["mask"].expand_as(ctx.step.input_batch).float()
+        error = shared_loss("l2")(ctx.graded.pred.detach() * weight, ctx.target * weight)
+        return error / weight.mean().clamp_min(1.0 / weight.numel())
 
-        # 1. Create Patch-Based Mask
-        mask = self._create_patch_mask(B, H, W, device)
-
-        # 2. Apply Mask with learnable mask token
-        # Instead of zeros, use a small random value as mask token
-        mask_token = 0.5 + 0.1 * torch.randn(B, C, 1, 1, device=device)
-        masked_input = input_batch * (~mask).float() + mask_token * mask.float()
-
-        # 3. Forward Pass
-        reconstructed = self.env.generator(masked_input)
-
-        # 4. Compute Loss
-        losses = {}
-        total_loss = torch.tensor(0.0, device=device, requires_grad=True)
-
-        # Check for configured losses
-        env_losses = {}
-        if self.env and hasattr(self.env, "losses"):
-            env_losses = self.env.losses or {}
-        elif hasattr(self, "context") and self.context and hasattr(self.context, "loss_fn"):
-            env_losses = self.context.loss_fn or {}
-
-        if not hasattr(self, "loss_computer") or self.loss_computer is None:
+    def _step_computer(
+        self, terms: tuple[LossTerm, ...]
+    ) -> tuple[DeclaredLossComputer, dict[str, Any]]:
+        if getattr(self, "loss_computer", None) is None:
             from spectramr.models.losses.computers import UnifiedMAELossComputer
 
             self.loss_computer = UnifiedMAELossComputer(config=self.config, device=self.device)
+        return self.loss_computer, declared_losses(self)
 
-        # Use Unified Loss Computer for configured losses
-        loss_output = self.loss_computer.compute(
-            pred=reconstructed,
-            target=target_batch,
-            epoch=epoch,
-            iteration=resolve_loop_iteration(self),
-            losses_dict=env_losses,
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        x = step.input_batch
+        b, c, h, w = x.shape
+        mask = self._create_patch_mask(b, h, w, x.device)
+        # A small random value stands in for the mask token.
+        mask_token = 0.5 + 0.1 * torch.randn(b, c, 1, 1, device=x.device)
+        masked_input = x * (~mask).float() + mask_token * mask.float()
+        return PreparedInputs(
+            masked_input, batch_context={"target": step.target_batch, "mask": mask}
         )
-        total_loss = loss_output.total
-        losses.update(loss_output.components)
-
-        # Add masked info for telemetry
-        mask_expanded = mask.expand_as(input_batch)
-        if mask_expanded.any():
-            masked_mse = nn.functional.mse_loss(
-                reconstructed[mask_expanded], target_batch[mask_expanded]
-            )
-            losses["masked_mse"] = masked_mse
-
-        losses["g_total_loss"] = total_loss
-        losses["mask_ratio"] = mask.float().mean()
-
-        return losses

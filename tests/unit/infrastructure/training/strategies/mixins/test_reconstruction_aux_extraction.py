@@ -151,9 +151,8 @@ def test_the_strategy_that_this_unblocks_still_demands_both() -> None:
         EquivariantImagingStrategy,
     )
 
-    hook = inspect.getsource(EquivariantImagingStrategy._compute_losses_impl)
-    assert "compute_losses(self," in hook  # the hook delegates to the step module's body
-    source = inspect.getsource(equivariant_imaging_step.compute_losses)
+    assert EquivariantImagingStrategy._step_inputs is equivariant_imaging_step.step_inputs
+    source = inspect.getsource(equivariant_imaging_step.step_inputs)
     assert "measured_kspace" in source
     assert "raise ValueError" in source
 

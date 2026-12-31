@@ -24,11 +24,14 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from spectramr.data.batch_types import read_batch_field, with_batch_fields
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.elementary import shared_loss
 
-from .mixins.utils import pick_present
+from .engine import LossTerm
+from .engine.parts import StepContext, with_step_batch
+from .engine.terms import ValueTerm
 from .reconstruction import ReconstructionTrainingStrategy
 
 logger = logging.getLogger(__name__)
@@ -145,22 +148,22 @@ class SyntheticPathologyAugStrategy(ReconstructionTrainingStrategy):
             self._sampler = LesionSampler().to(device)
         return self._sampler
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
-        # See TODO/audit/smoke_audit_20260516.md §F6.
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
         # The prepared tensors the model sees come first; the raw batch is the legacy fallback.
-        inp = input_batch if isinstance(input_batch, torch.Tensor) else read_batch_field(batch, "input")
-        tgt = (
-            target_batch if isinstance(target_batch, torch.Tensor) else read_batch_field(batch, "target")
+        inp = (
+            step.input_batch
+            if isinstance(step.input_batch, torch.Tensor)
+            else read_batch_field(batch, "input")
         )
-        comp_tgt = None
+        tgt = (
+            step.target_batch
+            if isinstance(step.target_batch, torch.Tensor)
+            else read_batch_field(batch, "target")
+        )
+        patched = batch
         if isinstance(inp, torch.Tensor) and isinstance(tgt, torch.Tensor):
             if inp.shape[0] != tgt.shape[0] or inp.shape[-2:] != tgt.shape[-2:]:
                 raise ValueError(
@@ -173,72 +176,47 @@ class SyntheticPathologyAugStrategy(ReconstructionTrainingStrategy):
             blob, lesion_mask = sampler.draw(inp)
             gate = apply.view(-1, 1, 1, 1).to(inp.dtype)
             gated_blob = gate * blob
-            comp_tgt = tgt + gated_blob
             patched = with_batch_fields(
                 {} if batch is None else batch,
                 lesion_mask=lesion_mask * gate,
                 lesion_present=apply.to(inp.dtype),
             )
             # The composited prepared tensors are the model input/target; the batch keeps raw.
-            base = super()._compute_losses_impl(
+            step = replace(
+                with_step_batch(step, patched),
                 input_batch=inp + gated_blob,
-                target_batch=comp_tgt,
-                epoch=epoch,
-                **{**kwargs, "batch": patched},
+                target_batch=tgt + gated_blob,
             )
-        else:
-            base = super()._compute_losses_impl(
-                input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
-            )
-            if batch is None:
-                return base
-            patched = batch
 
-        lesion_mask = read_batch_field(patched, "lesion_mask")
-        # The model prediction is never written into the batch dict — read it from
-        # the parent's prediction seam (set in
-        # ReconstructionTrainingStrategy._compute_losses_impl). pred carries grad to
-        # the generator (NOT detached), so the region-weighted term backprops.
-        pred = getattr(self, "_last_prediction", None)
-        # Prefer the parent's loss target (matches what pred was scored against);
-        # fall back to the composited batch target. pick_present is the SSOT for
-        # first-non-None when operands may be tensors.
-        target = pick_present(
-            getattr(self, "_last_target", None), comp_tgt, read_batch_field(patched, "target")
-        )
-        if lesion_mask is not None and pred is not None and target is not None:
-            weighted = ((pred - target).abs() * (1.0 + 4.0 * lesion_mask)).mean()
-            base["loss_lesion_weighted"] = self.lambda_lesion_l1 * weighted
+        step, terms = super()._plan_step(step)
+        return step, (*terms, *self._lesion_terms(patched))
 
-            for total_key in ("loss_total", "g_total_loss"):
-                if total_key in base:
-                    base[total_key] = base[total_key] + base["loss_lesion_weighted"]
-                    break
-            else:
-                raise KeyError(
-                    "synthetic_pathology: no total-loss key (loss_total / "
-                    "g_total_loss) present to fold in loss_lesion_weighted — the "
-                    "lesion term would be silently dropped (audit 2026-06)."
+    def _lesion_terms(self, batch: Any) -> tuple[LossTerm, ...]:
+        """The region-weighted L1 and the lesion-presence classifier the batch allows."""
+        terms: list[LossTerm] = []
+        lesion_mask = read_batch_field(batch, "lesion_mask")
+        if lesion_mask is not None:
+
+            def weighted(ctx: StepContext) -> torch.Tensor:
+                return shared_loss("lesion_weighted")(
+                    ctx.graded.pred, ctx.target, lesion_mask=lesion_mask
                 )
 
-        label = read_batch_field(patched, "lesion_present")
-        if self.lambda_lesion_cls > 0 and label is not None and pred is not None:
+            terms.append(ValueTerm("loss_lesion_weighted", weighted, self.lambda_lesion_l1))
+
+        label = read_batch_field(batch, "lesion_present")
+        if self.lambda_lesion_cls > 0 and label is not None:
             if self.lesion_cls_head is None:
                 raise RuntimeError(
                     "synthetic_pathology_aug: lambda_lesion_cls > 0 but the lesion-presence "
                     "head was never built; the classifier term would be silently dropped."
                 )
-            logits = self.call_owned(_LESION_HEAD, pred)
-            cls = F.binary_cross_entropy_with_logits(logits.flatten(), label.flatten())
-            base["loss_lesion_cls"] = self.lambda_lesion_cls * cls
-            for total_key in ("loss_total", "g_total_loss"):
-                if total_key in base:
-                    base[total_key] = base[total_key] + base["loss_lesion_cls"]
-                    break
-            else:
-                raise KeyError(
-                    "synthetic_pathology: no total-loss key (loss_total / "
-                    "g_total_loss) present to fold in loss_lesion_cls — the "
-                    "lesion-classifier term would be silently dropped."
+
+            def classify(ctx: StepContext) -> torch.Tensor:
+                logits = self.call_owned(_LESION_HEAD, ctx.graded.pred)
+                return shared_loss("bce_with_logits")(
+                    logits.flatten(), label.flatten()
                 )
-        return base
+
+            terms.append(ValueTerm("loss_lesion_cls", classify, self.lambda_lesion_cls))
+        return tuple(terms)

@@ -21,22 +21,10 @@ import spectramr.models.diffusion
 import spectramr.models.generators  # noqa: F401
 import spectramr.models.losses  # noqa: F401
 from spectramr.infrastructure.training.loop_state import LoopState
+from spectramr.infrastructure.training.strategies.required_losses import required_losses_for
 from tests.utils.weight_table_stub import weight_table
 
 # --- Shared physics smoke ---------------------------------------------------
-
-
-def test_beltrami_4d_solver_runs() -> None:
-    from spectramr.infrastructure.physics.manifolds.beltrami_4d import (
-        SeparableBeltrami4DSolver,
-    )
-    s = SeparableBeltrami4DSolver(planar_max_iter=8, tol=1e-3)
-    mu = 0.3 * torch.exp(1j * torch.zeros(1, 4, 8, 8))
-    nu = 0.2 * torch.tanh(torch.randn(1, 4))
-    res = s(mu, nu)
-    assert res.phi_spatial.shape == (1, 4, 8, 8)
-    assert res.phi_temporal.shape == (1, 4)
-    assert res.K > 1.0
 
 
 def test_spd_manifold_exp_log_roundtrip() -> None:
@@ -142,7 +130,8 @@ def _alloc(strategy_cls, generator: nn.Module):
         device=torch.device("cpu"),
         config=inst.config,
     )
-    inst._loss_weight_table = weight_table({"l1": 1.0, "l2": 1.0})
+    own = required_losses_for(strategy_cls, None)
+    inst._loss_weight_table = weight_table({"l1": 1.0, "l2": 1.0} | dict.fromkeys(own, 1.0))
     return inst
 
 
@@ -161,9 +150,6 @@ def test_spatiotemporal_adaptive_sfc_recon_smoke() -> None:
         SpatiotemporalAdaptiveSFCReconStrategy,
     )
     s = _alloc(SpatiotemporalAdaptiveSFCReconStrategy, _Identity())
-    s.lambda_mu = 0.01
-    s.lambda_T = 0.01
-    s.lambda_l1 = 10.0
     x = torch.randn(1, 1, 4, 8, 8)
     out = s._compute_losses_impl(x, x, epoch=0)
     assert torch.isfinite(out["g_total_loss"])
@@ -240,15 +226,11 @@ def test_hrf_manifold_diffusion_smoke() -> None:
 
 
 def test_spatiotemporal_mrf_recon_smoke() -> None:
-    from spectramr.infrastructure.physics.manifolds.beltrami_4d import (
-        SeparableBeltrami4DSolver,
-    )
     from spectramr.infrastructure.training.strategies.mrf_kspace_strategies import (
         SpatiotemporalMRFReconStrategy,
     )
     s = _alloc(SpatiotemporalMRFReconStrategy, _Identity())
     s.lambda_mu, s.lambda_nu = 0.01, 0.01
-    s.solver = SeparableBeltrami4DSolver(planar_max_iter=4, tol=1e-2)
     x = torch.randn(1, 1, 4, 8, 8)
     out = s._compute_losses_impl(x, x, epoch=0)
     assert torch.isfinite(out["g_total_loss"])

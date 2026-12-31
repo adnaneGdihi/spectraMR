@@ -370,34 +370,7 @@ class ManifoldConstrainedCM(nn.Module):
         return x
 
 
-def create_manifold_cm(
-    forward_operator: MultiCoilForwardOperator | None = None,
-    base_channels: int = 64,
-) -> ManifoldConstrainedCM:
-    """Factory function for MC-CM.
-
-    Args:
-        forward_operator: MRI forward operator
-        base_channels: U-Net base channels
-
-    Returns:
-        Configured MC-CM model
-    """
-    student = ConsistencyUNet(
-        in_channels=2,
-        base_channels=base_channels,
-        channel_mults=(1, 2, 4, 8),
-        time_embed_dim=128,
-    )
-
-    return ManifoldConstrainedCM(
-        student_net=student,
-        forward_operator=forward_operator,
-    )
-
-
 __all__ = [
     "ConsistencyUNet",
     "ManifoldConstrainedCM",
-    "create_manifold_cm",
 ]

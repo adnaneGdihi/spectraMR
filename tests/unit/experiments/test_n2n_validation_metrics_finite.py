@@ -91,7 +91,7 @@ def _batch_data(target: torch.Tensor, prediction: torch.Tensor) -> dict[str, tor
 
     The Monte-Carlo estimator needs ``kspace_scale`` (r2r) or complex maps
     (nullspace_r2r) and, on the self-calibrated arm, ``noise_covariance``; the
-    coil-map and repetition metrics need the maps and ``input_alt``.
+    coil-map and repetition metrics need the maps, ``input_alt`` and ``heldout_a``.
     """
     from spectramr.infrastructure.physics.m4raw_noise import single_repetition_covariance
 
@@ -104,6 +104,9 @@ def _batch_data(target: torch.Tensor, prediction: torch.Tensor) -> dict[str, tor
         "kspace_scale": torch.ones(batch),
         "sensitivity_complex": maps,
         "input_alt": alt,
+        "file_id": [f"case{i}" for i in range(batch)],
+        "slice_index": torch.arange(batch),
+        "heldout_a": prediction + 0.01 * torch.randn_like(prediction),
         "noise_covariance": single_repetition_covariance().unsqueeze(0).repeat(batch, 1, 1),
     }
 

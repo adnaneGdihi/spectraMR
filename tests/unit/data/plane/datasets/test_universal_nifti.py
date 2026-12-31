@@ -2,7 +2,7 @@
 ``nifti_paired`` routes) with its owner: per item the same keys in order, image classes, dtypes,
 shapes, bytes, affines and aliasing (bitwise) for 2-D to 4-D files, whole and sliced, stored as
 integers, floats, scaled integers and complex, ``.nii`` and ``.nii.gz``, paired and unpaired, in
-every precision mode; the target's affine rule; refusals by name; the loader's thread count changes
+every precision mode; the target keeps the affine of its file; refusals by name; the loader's thread count changes
 nothing."""
 
 from __future__ import annotations
@@ -71,6 +71,17 @@ def _pair(recs, paired: bool, **kw):
     )
 
 
+def on_its_own_grid(want, got, rec) -> None:
+    """Give the frozen owner's target the affine of its own file: the owner served a target on another
+    grid with the affine of the input, and the item keeps that of the file."""
+    if want["target"] is want["image"]:
+        return
+    whole, own = (nii.load(rec[k]).affine for k in ("primary_path", "target_path"))
+    window = np.linalg.inv(whole) @ want["image"].affine
+    np.testing.assert_allclose(got["target"].affine, own @ window, atol=1e-6)
+    want["target"].affine = np.asarray(got["target"].affine)
+
+
 @pytest.mark.parametrize("mode", ["single", "double", "half", "header"])
 @pytest.mark.parametrize("paired", [False, True])
 @pytest.mark.parametrize("sliced", [False, True])
@@ -84,17 +95,21 @@ def test_items_match_the_owner(tmp_path, monkeypatch, mode, paired, sliced):
                 warnings.simplefilter("ignore", np.exceptions.ComplexWarning)
                 warnings.simplefilter("ignore", UserWarning)
                 w = want[i]
-            assert_same_item(got[i], w, exact=True)
+            item = got[i]
+            if paired:
+                on_its_own_grid(w, item, got.index[i])
+            assert_same_item(item, w, exact=True)
     finally:
         configure_precision(PrecisionPlan())
 
 
-def test_the_target_keeps_its_affine_only_when_allclose(tmp_path):
-    _, got = _pair(_records(tmp_path, True, False), True)
-    near, far = got[1], got[0]
-    assert not np.array_equal(near["target"].affine, near["image"].affine)
-    assert np.allclose(near["target"].affine, near["image"].affine)
-    assert np.array_equal(far["target"].affine, far["image"].affine)
+def test_the_target_keeps_the_affine_of_its_file(tmp_path):
+    records = _records(tmp_path, True, False)
+    kw = {**KW, "io_strategy": "nifti", "paired_io_strategy": "nifti", "route": "nifti_paired"}
+    got = plane_mod.UniversalMRIDataset(records, **kw)
+    for item, record in ((got[0], records[0]), (got[2], records[2]), (got[3], records[3])):
+        assert not np.array_equal(item["target"].affine, item["image"].affine)
+        assert np.array_equal(item["target"].affine, nii.load(record["target_path"]).affine)
 
 
 def test_a_slice_of_a_2d_file_raises_as_the_owner_does(tmp_path):

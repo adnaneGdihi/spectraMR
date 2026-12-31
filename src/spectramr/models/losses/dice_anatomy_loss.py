@@ -34,6 +34,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from spectramr.config.schemas.training.segmentation import ABSENT_CLASSES
 from spectramr.models.losses.registry import register_loss
 
 
@@ -136,3 +137,33 @@ class SegmentationDiceLoss(nn.Module):
         if self.ignore_background and per_class.numel() > 1:
             per_class = per_class[1:]
         return 1.0 - per_class.mean()
+
+
+@register_loss(name="soft_dice_labels", domain="agnostic")
+class SoftDiceLabelLoss(nn.Module):
+    """1 - mean foreground soft Dice of ``(B, C, *spatial)`` logits against long labels.
+
+    ``absent_classes``: ``count`` keeps a class without a voxel in the labels of the batch, whose Dice
+    is then about 0 until its probability vanishes; ``ignore`` leaves it out of the mean, and a false
+    voxel of it is then cross-entropy's to punish.
+    """
+
+    def __init__(self, smooth: float = 1e-4, absent_classes: str = "count") -> None:
+        super().__init__()
+        if smooth <= 0:
+            raise ValueError(f"smooth must be > 0, got {smooth}")
+        if absent_classes not in ABSENT_CLASSES:
+            raise ValueError(f"absent_classes must be one of {ABSENT_CLASSES}, got {absent_classes!r}")
+        self.smooth = smooth
+        self.absent_classes = absent_classes
+
+    def forward(
+        self, prediction: torch.Tensor, target: torch.Tensor, **kwargs: object
+    ) -> torch.Tensor:
+        probs = F.softmax(prediction.float(), dim=1)
+        onehot = F.one_hot(target, probs.shape[1]).movedim(-1, 1).to(probs.dtype)
+        dice = _soft_dice_per_class(probs, onehot, self.smooth)[1:]
+        if self.absent_classes == "count":
+            return 1.0 - dice.mean()
+        there = onehot.flatten(2).amax((0, 2))[1:]
+        return ((1.0 - dice) * there).sum() / there.sum().clamp_min(1.0)

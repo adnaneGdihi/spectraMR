@@ -11,7 +11,7 @@ def _as_mapping(source: Any) -> dict[str, Any]:
     """Normalise an acceleration config to a plain mapping.
 
     ``model_builder`` hands the generator a live ``AccelerationConfigSchema``
-    while ``ModelFactory`` hands it a ``model_dump()`` of the same object, and
+    while ``construct_generator`` hands it a ``model_dump()`` of the same object, and
     tests/scripts pass raw dicts. All three must read identically; a pydantic
     model has no ``.get``, so without this the object path is an AttributeError
     waiting on whichever call site skips the factory.

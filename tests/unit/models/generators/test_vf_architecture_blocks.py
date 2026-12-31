@@ -217,21 +217,6 @@ class TestNeuralComplexSumBlock:
 # ------------------------------------------------------------------
 
 
-class TestMarkerKSpaceDCProjection:
-    """Tests for MarkerKSpaceDCProjection."""
-
-    def test_output_shape(self, device, img_size):
-        """Output shape matches input."""
-        from spectramr.infrastructure.physics.vf_operators import MarkerKSpaceDCProjection
-
-        H, W = img_size
-        mask = torch.zeros(1, 1, H, W)
-        mask[0, 0, 10:15, 10:15] = 1.0
-        prior = torch.ones(1, 1, H, W)
-        proj = MarkerKSpaceDCProjection(mask, prior).to(device)
-        x = torch.randn(1, 1, H, W, device=device)
-        out = proj(x)
-        assert out.shape == (1, 1, H, W)
 
 
 # ------------------------------------------------------------------
@@ -239,29 +224,6 @@ class TestMarkerKSpaceDCProjection:
 # ------------------------------------------------------------------
 
 
-class TestVarianceWeightedTGV:
-    """Tests for VarianceWeightedTGV."""
-
-    def test_output_shape(self, device, img_size):
-        """Output shape matches input."""
-        from spectramr.infrastructure.physics.vf_physics_operators import VarianceWeightedTGV
-
-        H, W = img_size
-        tgv = VarianceWeightedTGV(num_iters=2).to(device)
-        x = torch.randn(1, 1, H, W, device=device)
-        var_map = torch.ones(1, 1, H, W, device=device) * 0.1
-        out = tgv(x, variance_map=var_map)
-        assert out.shape == x.shape
-
-    def test_fallback_without_variance(self, device, img_size):
-        """Falls back to base TGV when variance_map is None."""
-        from spectramr.infrastructure.physics.vf_physics_operators import VarianceWeightedTGV
-
-        H, W = img_size
-        tgv = VarianceWeightedTGV(num_iters=2).to(device)
-        x = torch.randn(1, 1, H, W, device=device)
-        out = tgv(x)
-        assert out.shape == x.shape
 
 
 def test_espirit_batch_matches_per_sample_calls():

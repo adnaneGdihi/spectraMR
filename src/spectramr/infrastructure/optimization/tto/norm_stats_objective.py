@@ -30,6 +30,7 @@ class NormStatsAdaptObjective:
     """Running-statistic recompute; the returned scalar is the k-space consistency, for monitoring."""
 
     loss_key: ClassVar[str] = "norm_stats_adapt"
+    required_loss: ClassVar[str | None] = None
     needs_image_input: ClassVar[bool] = False
     needs_step_budget: ClassVar[bool] = True
     holdout_validation: ClassVar[bool] = False

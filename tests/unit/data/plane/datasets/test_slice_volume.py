@@ -8,15 +8,17 @@ random base transform the loader's thread count (0, 1, 4) changes nothing."""
 from __future__ import annotations
 
 import warnings
+from typing import Any
 
 import numpy as np
 import pytest
 
+from spectramr.data.chain.registry import build_transform
 from spectramr.data.plane.draws import draw_scope
 from tests.unit.data.plane._frozen_twin import twin
 from tests.unit.data.plane.datasets.test_m4raw import assert_same_item
 from tests.unit.data.plane.datasets.test_universal import KW, _same_batch
-from tests.unit.data.plane.datasets.test_universal_nifti import _nii, _records
+from tests.unit.data.plane.datasets.test_universal_nifti import _nii, _records, on_its_own_grid
 
 plane_mod = pytest.importorskip("spectramr.data.plane.datasets.slice_volume", exc_type=ImportError)
 from spectramr.data import plane as P  # noqa: E402
@@ -45,7 +47,8 @@ def _wrapped(recs, kw, **wrap):
     return want, got
 
 
-def _check(want, got):
+def _check(want, got, records=None):
+    """``records`` are those of a paired set, whose targets keep the affines of their files."""
     assert got._index_map == want._index_map and len(got.dry_iter()) == len(want)
     for i in range(len(want)):
         try:
@@ -56,7 +59,10 @@ def _check(want, got):
             with pytest.raises(IndexError):
                 got[i]
             continue
-        assert_same_item(got[i], w, exact=True)
+        item = got[i]
+        if records is not None:
+            on_its_own_grid(w, item, records[got._index_map[i][0]])
+        assert_same_item(item, w, exact=True)
 
 
 @pytest.mark.parametrize("paired", [False, True])
@@ -67,7 +73,7 @@ def test_windows_match_the_owner_from_the_header(tmp_path, paired, slab, redraw)
     recs = _records(tmp_path, paired, False)
     if slab > 1:  # a 2-D file is one slice, so no window of depth 2 fits it (both sides raise)
         recs = [r for r in recs if not r["primary_path"].endswith("a_T1.nii")]
-    _check(*_wrapped(recs, kw, slab_depth=slab, redraw=redraw))
+    _check(*_wrapped(recs, kw, slab_depth=slab, redraw=redraw), recs if paired else None)
 
 
 def test_a_2d_file_cannot_form_a_slab_on_either_side(tmp_path):
@@ -176,3 +182,62 @@ def test_a_volume_decode_does_not_hold_the_cache_lock():
     first.join(10)
     twin.join(10)
     assert sorted(base.loads) == [0, 1], "a volume being loaded is decoded once"
+
+
+@pytest.mark.parametrize(
+    ("steps", "depth"),
+    [
+        ([("register_to_reference", {"kind": "translation"})], 14),
+        ([("canonical_orientation", {})], 10),
+        ([("normalise_to_template", {"template": "TEMPLATE"})], 12),
+    ],
+    ids=lambda v: v[0][0] if isinstance(v, list) else str(v),
+)
+def test_slices_are_counted_on_the_grid_the_steps_serve(tmp_path, steps, depth):
+    """The scan is ``(20, 16, 10)``, its target ``(18, 24, 14)`` and the template 12 deep."""
+    template = _nii(tmp_path / "t.nii.gz", (16, 16, 12), np.float32, None, 3)
+    chain = P.Compose(
+        [build_transform(n, **{k: template if v == "TEMPLATE" else v for k, v in kw.items()})
+         for n, kw in steps]
+    )  # fmt: skip
+    record = {
+        "primary_path": _nii(tmp_path / "a_T1.nii.gz", (20, 16, 10), np.float32, None, 1),
+        "target_path": _nii(tmp_path / "b_T2.nii.gz", (18, 24, 14), np.float32, None, 2),
+        "contrast": "T1",
+        "target_contrast": "T2",
+    }
+    kw = {**NIFTI, "paired_io_strategy": "nifti", "transform": chain, "route": "nifti_paired"}
+    sliced = plane_mod.SliceVolumeDataset(plane_base.UniversalMRIDataset([record], **kw))  # ty: ignore[invalid-argument-type]
+    assert len(sliced) == depth
+
+
+@pytest.mark.parametrize("depth", [6, 14])
+def test_slices_are_counted_after_the_crop_or_pad(tmp_path, depth):
+    """A file 10 slices deep, resampled to half its slices, then cropped or padded."""
+    chain = P.Compose([P.Resample((1, 1, 2)), P.CropOrPad((16, 16, depth))])
+    record = {"primary_path": _nii(tmp_path / "a_T1.nii.gz", (20, 16, 10), np.float32, None, 1),
+              "contrast": "T1", "shape": [1, 20, 16, 10]}  # fmt: skip
+    base = plane_base.UniversalMRIDataset([record], **NIFTI, transform=chain, route="nifti")
+    sliced = plane_mod.SliceVolumeDataset(base)
+    assert len(sliced) == depth
+    assert sliced[depth - 1]["input"].data.shape == (1, 16, 16, 1)
+
+
+def test_slab_depth_none_serves_each_volume_whole_and_depth_last(tmp_path):
+    kw: dict[str, Any] = {**NIFTI, "route": "nifti"}
+    base = plane_base.UniversalMRIDataset(_with_shape(tmp_path), **kw)
+    ds = plane_mod.SliceVolumeDataset(base, slab_depth=None)
+    assert len(ds) == len(ds.dry_iter()) == 2
+    shapes = [
+        next(iter(ds[i].get_images_dict(intensity_only=False).values())).data.shape for i in (0, 1)
+    ]
+    assert [tuple(s) for s in shapes] == [(1, 6, 6, 4), (1, 8, 8, 3)]
+    assert ds[1]["slice_index"] == 0
+
+
+def test_a_whole_scan_shorter_than_the_training_window_is_refused(tmp_path):
+    """Padding it to the window would score the padding."""
+    kw: dict[str, Any] = {**NIFTI, "route": "nifti"}
+    base = plane_base.UniversalMRIDataset(_with_shape(tmp_path), **kw)
+    with pytest.raises(ValueError, match="depth 3 < slab_depth 4"):
+        plane_mod.SliceVolumeDataset(base, slab_depth=None, min_depth=4)

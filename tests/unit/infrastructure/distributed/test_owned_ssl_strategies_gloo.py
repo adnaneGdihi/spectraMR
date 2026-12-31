@@ -105,7 +105,9 @@ def _build(which: str):
     import importlib
 
     from spectramr.infrastructure.distributed.strategies import wrap_with_ddp
+    from spectramr.infrastructure.training.strategies.required_losses import required_losses_for
     from tests.utils.mock_environment import create_mock_training_env
+    from tests.utils.weight_table_stub import declare
 
     module_name, cls_name, _, _ = _CASES[which]
     mod = importlib.import_module(f"{_PKG}.{module_name}")
@@ -127,18 +129,21 @@ def _build(which: str):
     gen = wrap_with_ddp(inner, _PARALLEL, torch.device("cpu"))
     opt = torch.optim.SGD(gen.parameters(), lr=1e-2)
     env = create_mock_training_env(config=config, device="cpu", generator=gen, opt_g=opt)
-    return getattr(mod, cls_name)(env)
+    strategy = getattr(mod, cls_name)(env)
+    # MagicMock declares no loss lists; an arm of these strategies declares what they require.
+    required = required_losses_for(type(strategy), None)
+    return declare(strategy, **dict.fromkeys(required, 1.0))
 
 
 def _loss(strategy, which: str, rank: int) -> torch.Tensor:
     x = torch.rand(2, 1, 8, 8) + rank
     if which == "jepa":
-        return strategy._compute_losses_impl({"input": x})["loss_total"]
+        return strategy._compute_losses_impl({"input": x})["g_total_loss"]
     if which == "multi_contrast":
         batch = {"view_a": x, "view_b": x.flip(-1)}
-        return strategy._compute_losses_impl(x, None, 0, batch=batch)["loss_total"]
+        return strategy._compute_losses_impl(x, None, 0, batch=batch)["g_total_loss"]
     if which == "vf_consistency":
-        return strategy._compute_losses_impl(None, x, 0, batch={"target": x})["loss_total"]
+        return strategy._compute_losses_impl(None, x, 0, batch={"target": x})["g_total_loss"]
     batch = {"contrast_id": torch.tensor([0, 1])}
     vol = torch.rand(2, 1, 8, 8, 2) + rank  # the loader layout [B, C, H, W, D]
     return strategy._compute_losses_impl(vol, vol.flip(-1), 0, batch=batch)["g_total_loss"]

@@ -88,7 +88,7 @@ def make(
         # Per-step loss is noisy; draw its rolling median and ring the raw spikes.
         drawn = smoothed(frame) if is_loss else frame
         _series.lines(ax, drawn, colours)
-        ax.set_ylabel(label, fontsize=7)
+        ax.set_ylabel(label)
         if is_loss:
             ax.set_yscale("log")
             for m, part in frame.groupby("method", sort=False):
@@ -101,6 +101,7 @@ def make(
                     edgecolors=colours[str(m)],
                     lw=0.8,
                 )
+        sparse_ticks(ax, axes="y")
     axes[-1, 0].set_xlabel("training step")
     sparse_ticks(axes[-1, 0], axes="x")
     return _series.finish(fig, out_path, formats, dpi, metadata, names)

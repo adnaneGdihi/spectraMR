@@ -14,7 +14,7 @@ script, which maps to :func:`spectramr.cli.app.main` (``pyproject.toml``
 Command index
 -------------
 
-The **25** verbs, read from the live ``argparse`` tree. ``--config?`` is per
+The verbs, read from the live ``argparse`` tree. ``--config?`` is per
 subparser: a blank cell means the verb takes its input another way (``audit``
 takes the YAML as a positional). ``launch?`` marks the verbs reachable through
 ``spectramr launch --pipeline``.
@@ -46,7 +46,35 @@ takes the YAML as a positional). ``launch?`` marks the verbs reachable through
    * - ``spectramr infer``
      - yes
      - yes
-     - Run inference using a trained model.
+     - Run inference using a trained model, or a chain of them, on scans or :doc:`session files <session_file>`.
+   * - ``spectramr session-export``
+     - yes
+     - —
+     - Write an arm's validation sessions as the files ``infer`` reads.
+   * - ``spectramr fit-scanner``
+     - yes
+     - —
+     - Find the scanner behind measured k-space of a known object: :doc:`scanner_fit`.
+   * - ``spectramr bench``
+     - —
+     - —
+     - Benchmark an engine-ready bundle on the CPU.
+   * - ``spectramr bundle``
+     - —
+     - —
+     - Pack, verify or run a local model bundle; nothing is uploaded.
+   * - ``spectramr checkpoint-op``
+     - —
+     - —
+     - Run an operation on checkpoints (``ema_select``, ...) and write a new one.
+   * - ``spectramr model-card``
+     - —
+     - —
+     - Print the model card that the manifest of a checkpoint supports.
+   * - ``spectramr stress-test``
+     - —
+     - —
+     - Score a trained image model over simulated fields, sequences, noise and errors.
    * - ``spectramr experiment``
      - yes
      - yes
@@ -59,6 +87,19 @@ takes the YAML as a positional). ``launch?`` marks the verbs reachable through
      - yes
      - —
      - Inference via the SSOT pipeline.
+   * - ``spectramr serve``
+     - —
+     - —
+     - Reconstruct MRD (ISMRMRD) streams; research use only (:doc:`serve`).
+   * - ``spectramr import-scans``
+     - —
+     - —
+     - Convert vendor images or raw scans into a training set (:doc:`scanner_files`). Folder names are
+       written into it unless ``--subjects numbered`` is given.
+   * - ``spectramr view``
+     - —
+     - —
+     - Open result volumes in an installed ITK-SNAP or FSLeyes.
    * - ``spectramr profile``
      - yes
      - —
@@ -75,6 +116,12 @@ takes the YAML as a positional). ``launch?`` marks the verbs reachable through
        refused up front. Artifacts land in ``<training.output_dir>/profile/<run_id>/``
        (``--output-dir`` sets the arm directory); ``spectramr campaign profile`` files
        every arm of a campaign under ``<campaign>/<arm>/profile/``.
+   * - ``spectramr analyse``
+     - yes
+     - —
+     - Run the analysis steps a YAML declares (fMRI, diffusion, elastography, clean-up, registration,
+       labels, measurements, sequence estimates); ``--check`` validates, ``--list`` prints the steps.
+       Research use only (:doc:`analyse`).
    * - ``spectramr benchmark``
      - —
      - —
@@ -91,6 +138,10 @@ takes the YAML as a positional). ``launch?`` marks the verbs reachable through
      - —
      - —
      - Audit an experiment YAML: Tier 0 schema, Tier 1 health checker, Tier 2 probe with ``--probe``. Takes the YAML as a **positional**, not ``--config``. Exit 0 pass / 1 warnings / 2 errors.
+   * - ``spectramr audit-pair``
+     - —
+     - —
+     - Check that two arm YAMLs differ only in the declared factor. Exit 0 pass / 2 differs.
    * - ``spectramr campaign``
      - —
      - —

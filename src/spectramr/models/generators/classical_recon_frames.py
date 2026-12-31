@@ -1,5 +1,7 @@
 """k-space series for ``classical_recon``: the loader's axis order, and the temporal basis.
 
+A series whose images are adjacent rows of the batch is regrouped by ``joint_images``.
+
 The ``flow_synthetic`` route serves complex k-space ``[B, C, E, T, H, W]`` (coils, velocity
 encodings, frames), its mask ``[B, E, T, H, W]`` and maps ``[B, C, H, W]``. A solver takes the
 coils next to the plane and the axis it solves together next to them.
@@ -14,7 +16,14 @@ import torch
 
 from spectramr.data.volume_types import channel_stacked_to_complex
 
-__all__ = ["BASIS", "TemporalBasis", "is_series", "solve_series"]
+__all__ = [
+    "BASIS",
+    "TemporalBasis",
+    "check_joint_images",
+    "images_together",
+    "is_series",
+    "solve_series",
+]
 
 #: The solver array the model makes itself, from ``model_kwargs.temporal_basis``.
 BASIS = "basis"
@@ -23,6 +32,35 @@ BASIS = "basis"
 def is_series(x: torch.Tensor) -> bool:
     """Whether ``x`` is the ``[B, C, E, T, H, W]`` complex k-space of the frame route."""
     return x.is_complex() and x.ndim == 6
+
+
+def check_joint_images(meta: Mapping[str, Any], images: int | None) -> int | None:
+    """``images`` for a method that solves the images of a series together; raises for any other."""
+    if images is None:
+        return None
+    if isinstance(images, bool) or not isinstance(images, int) or images < 2:
+        raise ValueError(f"classical_recon: joint_images must be an int >= 2, got {images!r}.")
+    if list(meta["coupled"]) != ["frame"] or meta["output_domain"] != "image" or meta["arrays"]:
+        raise ValueError(
+            f"classical_recon: joint_images is for a method that solves frames together from their "
+            f"k-space alone and returns their images; {meta['name']!r} does not."
+        )
+    return images
+
+
+def images_together(
+    x: torch.Tensor, mask: torch.Tensor | None, maps: torch.Tensor | None, images: int
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Rows ``[B I, C, H, W]``, ``I`` adjacent images of an item, as ``[B, I, C, H, W]``; the mask as
+    ``[B, I, H, W]`` and the maps, the same for all images of an item, as ``[B, 1, C, H, W]``."""
+    if x.ndim != 4 or x.shape[0] % images:
+        raise ValueError(
+            f"classical_recon: joint_images: {images} does not divide the rows of {tuple(x.shape)}."
+        )
+    x = channel_stacked_to_complex(x.float()) if not x.is_complex() else x
+    if mask is not None:
+        mask = mask.reshape(-1, images, *mask.shape[-2:])
+    return x.unflatten(0, (-1, images)), mask, None if maps is None else maps[::images, None]
 
 
 def solve_series(

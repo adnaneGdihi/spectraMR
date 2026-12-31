@@ -4,7 +4,6 @@
 # drift. Never regenerate it to make that test green.
 check_metric_backend_available
 check_contrast_conditioning_strategy_threaded
-check_mrixfields_pairing_viable
 check_train_val_split_leakage
 check_persistent_workers_on_short_epoch
 check_staging_routes_wired
@@ -26,6 +25,7 @@ check_vae_pretrain_autoencodes_single_field
 check_metric_channel_compatibility
 check_declared_losses_registered
 check_paradigm_required_fields
+check_pinn_has_enabled_term
 check_coil_processing_consistency
 check_complex_unet_even_channels
 check_model_contract_declared
@@ -41,6 +41,7 @@ check_mask_acquirable
 check_backbone_owns_dc
 check_cold_diffusion_acquisition_conditioning_inert
 check_mask_direction_is_read
+check_loader_line_pattern
 check_reverse_sampling_declaration
 check_acs_within_center_band
 check_nr_metrics_research_mode
@@ -53,6 +54,7 @@ check_metric_names_are_registered
 check_noise_covariance_supplied
 check_transform_names_are_registered
 check_declared_keys_are_not_discarded
+check_strategy_knobs_are_read
 check_kspace_scale_domain_is_declared
 check_m4raw_nex_target_mode_declared
 check_slice_level_records_queue_shape
@@ -100,6 +102,7 @@ check_deepcompile_supported
 check_optimizer_registered
 check_channel_audit_assumptions
 check_adapter_chain_channel_resolution
+check_input_is_inverted_once
 check_pre_loss_target_channel_resolution
 check_slice_axis_matches_depth_layout
 check_visualization_interval_reachable

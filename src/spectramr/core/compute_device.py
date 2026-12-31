@@ -21,7 +21,7 @@ The user may still dictate CPU — deliberately, never by accident:
 
 * ``--device cpu`` on the CLI,
 * ``device: cpu`` in the experiment YAML,
-* ``SPECTRAMR_DEVICE=cpu``,
+* ``SPECTRAMR_DEVICE=cpu``, read where neither names a device,
 * ``FORCE_CPU=true`` in the environment (the CI / co-simulation escape hatch).
 
 An explicit ``cuda`` request on a host without CUDA always raises, even under
@@ -70,6 +70,7 @@ HEAVY_PIPELINES: frozenset[str] = frozenset(
         "campaign",
         "probe",
         "checkpoint_op",
+        "analyse",
         # PGGS reconstruction (Gaussian splatting + latent diffusion + test-time
         # optimisation) runs models; ungated it fell back to CPU without an opt-in.
         "pggs",
@@ -79,6 +80,9 @@ HEAVY_PIPELINES: frozenset[str] = frozenset(
 #: Env knob: explicitly accept a CPU run for a heavy pipeline. Already
 #: registered in ``spectramr.core.env``; consumed here and by ``initialize_device``.
 FORCE_CPU_ENV = "FORCE_CPU"
+
+#: Env knob: the device of a run that names none.
+DEVICE_ENV = "SPECTRAMR_DEVICE"
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off", ""})
@@ -124,6 +128,16 @@ def cpu_opt_in_from_env(environ: Mapping[str, str] | None = None) -> bool:
     )
 
 
+def _or_named_by_env(
+    requested: str | None, source: str, environ: Mapping[str, str] | None
+) -> tuple[str | None, str]:
+    """``requested`` and its source, or for a run that names no device what ``SPECTRAMR_DEVICE`` names."""
+    if (requested or "").strip().lower() not in ("", "auto"):
+        return requested, source
+    named = (os.environ if environ is None else environ).get(DEVICE_ENV, "").strip()
+    return (named, f"env:{DEVICE_ENV}") if named else (requested, source)
+
+
 def _validate_cuda_spec(spec: str) -> None:
     """Accept only ``cuda`` and ``cuda:<ASCII digits>``; ``cuda:x`` must not resolve to device 0."""
     name, sep, index = spec.partition(":")
@@ -145,7 +159,7 @@ def resolve_compute_device(
 
     Args:
         requested: ``"auto"`` / ``"cuda"`` / ``"cuda:N"`` / ``"mps"`` / ``"cpu"``.
-            ``None`` or blank means ``"auto"``.
+            ``None`` or blank means ``"auto"``, for which ``SPECTRAMR_DEVICE`` may name one.
         pipeline: Caller name. Gated when in :data:`HEAVY_PIPELINES`.
         cuda_available: ``torch.cuda.is_available()`` — injected so the policy
             stays pure and testable on a CPU-only box.
@@ -161,6 +175,7 @@ def resolve_compute_device(
             without the user having dictated it.
         ValueError: The spec is unrecognized or malformed.
     """
+    requested, source = _or_named_by_env(requested, source, environ)
     spec = (requested or "auto").strip().lower() or "auto"
     heavy = pipeline in HEAVY_PIPELINES
     force_cpu = cpu_opt_in_from_env(environ)

@@ -20,35 +20,12 @@ from einops.layers.torch import Rearrange
 from torch import nn
 
 from spectramr.models.blocks.block_registry import create_block
+from spectramr.models.blocks.swin_windows import window_partition_padded
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.reconstruction.unet import SinusoidalPositionEmbeddings
 from spectramr.models.registry import register_model
 
 # --- Utility Functions ---
-
-
-def window_partition(x, window_size):
-    """Partition tensor into non-overlapping windows with padding info."""
-    B, H, W, C = x.shape
-    pad_h = (window_size - H % window_size) % window_size
-    pad_w = (window_size - W % window_size) % window_size
-
-    # Store original dimensions for reverse operation
-    padding_info = {"original_H": H, "original_W": W, "pad_h": pad_h, "pad_w": pad_w}
-
-    if pad_h > 0 or pad_w > 0:
-        x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h))
-    _, H_pad, W_pad, _ = x.shape
-    x = x.view(
-        B,
-        H_pad // window_size,
-        window_size,
-        W_pad // window_size,
-        window_size,
-        C,
-    )
-    windows = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(-1, window_size, window_size, C)
-    return windows, padding_info
 
 
 def window_reverse(windows, window_size, H, W, padding_info=None):
@@ -293,7 +270,7 @@ class HybridSwinBlock(nn.Module):
                 for w in w_slices:
                     img_mask[:, h, w, :] = cnt
                     cnt += 1
-            mask_windows, mask_padding_info = window_partition(
+            mask_windows, _ = window_partition_padded(
                 img_mask,
                 self.window_size,
             )
@@ -328,7 +305,7 @@ class HybridSwinBlock(nn.Module):
             shifted_x = x
 
         # Window partition and attention
-        x_windows, x_padding_info = window_partition(shifted_x, self.window_size)
+        x_windows, x_padding_info = window_partition_padded(shifted_x, self.window_size)
         x_windows = x_windows.view(-1, self.window_size * self.window_size, C)
         attn_windows = self.attn(x_windows, mask=self.attn_mask)
         shifted_x = window_reverse(
@@ -606,42 +583,9 @@ class HybridTransformerDiffusionGenerator(nn.Module, IGenerator):
 # --- Factory Function ---
 
 
-def create_hybrid_transformer_diffusion_generator(
-    in_channels=1,
-    out_channels=1,
-    time_dim=256,
-    layer_norm_strategy="pre",
-    layer_norm_eps=1e-6,
-    **kwargs,
-):
-    """Factory function to create the Hybrid Transformer Diffusion Generator.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output classes
-        time_dim: Time embedding dimension
-        layer_norm_strategy: Layer normalization strategy ("pre" or "post")
-        layer_norm_eps: Layer normalization epsilon
-        **kwargs: Additional arguments for the generator
-
-    Returns:
-        HybridTransformerDiffusionGenerator: The configured generator
-
-    """
-    return HybridTransformerDiffusionGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        time_embedding_dim=time_dim,
-        layer_norm_strategy=layer_norm_strategy,
-        layer_norm_eps=layer_norm_eps,
-        **kwargs,
-    )
-
-
 __all__ = [
     "HybridSwinBlock",
     "HybridTransformerDiffusionGenerator",
     "ViTBlock",
     "WindowAttention",
-    "create_hybrid_transformer_diffusion_generator",
 ]

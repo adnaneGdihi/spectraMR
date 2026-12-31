@@ -120,12 +120,19 @@ class TestCrossAttentionOracleUNet:
     def test_return_latent_without_marker(
         self, model: CrossAttentionOracleUNet
     ) -> None:
-        """return_latent without marker returns tensor (no latent available)."""
+        """The blind student returns a trainable latent: distillation has nothing to match without it."""
         x = torch.randn(2, 2, 64, 64)
-        result = model(x, return_latent=True)
-        # Without marker, should return just the tensor
-        assert isinstance(result, torch.Tensor)
-        assert result.shape == (2, 2, 64, 64)
+        output, z_latent = model(x, return_latent=True)
+        assert output.shape == (2, 2, 64, 64)
+        assert z_latent.shape == (2, 64)
+        z_latent.sum().backward()
+        assert model.encoders[0][0].weight.grad.abs().sum() > 0  # ty: ignore[not-subscriptable]
+        # One latent per slice, from that slice: identical rows would distil a constant.
+        assert not torch.allclose(z_latent[0], z_latent[1])
+
+    def test_marker_off_network_has_no_latent(self) -> None:
+        model = CrossAttentionOracleUNet(features=[16, 32], embedding_dim=64, use_marker=False)
+        assert isinstance(model(torch.randn(1, 2, 32, 32), return_latent=True), torch.Tensor)
 
     def test_registered(self) -> None:
         """Model is registered in MODEL_REGISTRY."""

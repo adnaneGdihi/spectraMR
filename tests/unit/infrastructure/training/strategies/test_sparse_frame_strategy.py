@@ -11,6 +11,7 @@ import torch
 from spectramr.config.schemas.training.sparse_frame import SparseFrameConfig
 from spectramr.infrastructure.training.strategies.sparse_frame_strategy import SparseFrameStrategy
 from spectramr.models.generators.tight_frame_learner import TightFrameLearner
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 
 
 def _strategy(lam_c: float, lam_p: float = 0.01) -> SparseFrameStrategy:
@@ -31,13 +32,18 @@ def test_adds_coherence_and_parseval_to_g_total_loss(monkeypatch) -> None:
     monkeypatch.setattr(
         mod.ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        lambda self, **k: {"g_total_loss": base},
+        shared_step_stub(lambda self, **k: {"g_total_loss": base}),
     )
     strat = _strategy(lam_c=0.1, lam_p=0.01)
     out = strat._compute_losses_impl(input_batch=None, target_batch=None, epoch=0)
     assert "frame_coherence" in out and "frame_parseval" in out
     assert out["g_total_loss"].requires_grad
     assert float(out["g_total_loss"].detach()) > 1.0  # penalties added on top of base recon loss
+
+
+def test_a_step_without_gradient_plans_no_penalty() -> None:
+    with torch.no_grad():
+        assert _strategy(lam_c=0.1)._plan_step(None)[1] == ()
 
 
 def test_no_coherence_term_when_lambda_zero(monkeypatch) -> None:
@@ -47,7 +53,7 @@ def test_no_coherence_term_when_lambda_zero(monkeypatch) -> None:
     monkeypatch.setattr(
         mod.ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        lambda self, **k: {"g_total_loss": base},
+        shared_step_stub(lambda self, **k: {"g_total_loss": base}),
     )
     strat = _strategy(lam_c=0.0, lam_p=0.0)  # both off -> control
     out = strat._compute_losses_impl(input_batch=None, target_batch=None, epoch=0)
@@ -111,7 +117,7 @@ def _setup_from_config(monkeypatch, cfg: SparseFrameConfig) -> SparseFrameStrate
     monkeypatch.setattr(
         mod.ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        lambda self, **k: {"g_total_loss": base},
+        shared_step_stub(lambda self, **k: {"g_total_loss": base}),
     )
     strat = object.__new__(SparseFrameStrategy)
     strat.config = _config(cfg)
@@ -189,7 +195,7 @@ def test_positive_parseval_weight_without_a_penalty_raises(monkeypatch) -> None:
     monkeypatch.setattr(
         mod.ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        lambda self, **k: {"g_total_loss": torch.tensor(1.0, requires_grad=True)},
+        shared_step_stub(lambda self, **k: {"g_total_loss": torch.tensor(1.0, requires_grad=True)}),
     )
     strat = _strategy(lam_c=0.0, lam_p=0.01)
     strat.env = types.SimpleNamespace(generator=torch.nn.Linear(2, 2))

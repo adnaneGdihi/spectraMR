@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from spectramr.infrastructure.training.loop_state import LoopState
+from spectramr.infrastructure.training.strategies.engine.step import compute_step_losses
 from tests.utils.amp_helper_stub import amp_off_helper
 from tests.utils.weight_table_stub import weight_table
 
@@ -223,3 +224,24 @@ def test_the_backbone_sees_the_blocked_positions_zeroed_and_the_rest_unchanged()
     mask, sequence = strat._resolve_mask(x), strat._phi_a.linearize(x)
     for s in seen:
         assert (s[..., mask] == 0).all() and torch.equal(s[..., ~mask], sequence[..., ~mask])
+
+
+def test_an_output_that_is_not_the_sequence_is_refused() -> None:
+    """Its positions could not be matched to the phi_B target."""
+
+    class ImageBackbone(torch.nn.Module):
+        receptive_half_width = 4
+
+        def forward(self, s_a: torch.Tensor) -> torch.Tensor:
+            return s_a.unflatten(-1, (16, 16))
+
+    strat = TestBackboneMustFitTheMask._strategy(ImageBackbone())
+    x = torch.randn(1, 1, 16, 16)
+    with pytest.raises(ValueError, match="phi_B order"):
+        strat._compute_losses_impl(x, x, epoch=0)
+
+
+def test_the_step_runs_through_the_engine() -> None:
+    from spectramr.infrastructure.training.strategies.dtn2s_strategy import DTN2SStrategy
+
+    assert DTN2SStrategy._compute_losses_impl is compute_step_losses

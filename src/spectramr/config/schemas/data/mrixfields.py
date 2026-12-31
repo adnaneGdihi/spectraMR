@@ -53,6 +53,7 @@ class MRIxFieldsDataConfigSchema(BaseModel):
     ] = Field(
         default="all_pairs",
         description=(
+            "NOT READ: dataset_type mrixfields is refused by name (data/plane_spec/errors.py). "
             "How MRIxFieldsPairedDataset forms (source,target) field pairs within a "
             "pairing_group (MICCAI MRIxFields2026): 'all_pairs' (any ordered pair; "
             "any-to-any T3), 'fixed_target' (target pinned to mrixfields_target_field; "

@@ -118,7 +118,3 @@ class TTTMambaBlock(nn.Module):
         x2_adapt = F.linear(x2, weight)  # Explicit weight
         x_act = x1 * F.silu(x2_adapt)
         return self.out_proj(x_act)
-
-
-def create_ttt_mamba(**kwargs):
-    return TTTMambaBlock(**kwargs)

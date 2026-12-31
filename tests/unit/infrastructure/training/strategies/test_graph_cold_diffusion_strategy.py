@@ -26,9 +26,11 @@ import pytest
 import torch
 
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.graph_cold_diffusion_strategy import (
     GraphColdDiffusionStrategy as S,
 )
+from tests.utils.weight_table_stub import weight_table
 
 
 def _resolve(pattern: str) -> str:
@@ -300,6 +302,8 @@ class TestOneDegradationLevelPerBatch:
         st = object.__new__(GraphColdDiffusionStrategy)
         st.timesteps = 1000
         st.env = types.SimpleNamespace(generator=_Gen(), losses={})
+        st.loop_state = LoopState()
+        st._loss_weight_table = weight_table({})
         st._apply_degradation = _degrade
         st.loss_computer = types.SimpleNamespace(
             compute=lambda pred, target, **_: LossOutput(
@@ -363,6 +367,8 @@ class TestTheSupportReachesAGeometryModel:
         st = object.__new__(S)
         st.timesteps = 4
         st.env = types.SimpleNamespace(generator=gen, losses={})
+        st.loop_state = LoopState()
+        st._loss_weight_table = weight_table({})
         st.device = torch.device("cpu")
         st.validation_timestep = 0
         st.loss_computer = types.SimpleNamespace(

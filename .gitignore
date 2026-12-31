@@ -416,6 +416,12 @@ docs/_autoapi/
 !tests/architecture/_data_write_funnel_baseline.json
 !tests/contracts/torchio_api/torchio_output_goldens.json
 !tests/unit/data/plane/volume_batteries.json
+!tests/contracts/torchio_api/torchio_frozen_parameters.json
+!tests/unit/data/plane/bitwise_digests.json
+!tests/unit/data/plane/plane_train_stream_golden.json
+!tests/unit/data/plane/writers/owner_frozen.json
+!tests/unit/data/plane/writers/writer_digests.json
+!tests/unit/infrastructure/builders/directors/split_provenance_golden.json
 
 # Pre-1.0 checkpoint fixtures the converter's tests read (binary by design).
 !tests/fixtures/checkpoints_pre_v1/**/*.pt

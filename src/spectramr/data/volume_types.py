@@ -20,7 +20,6 @@ __all__ = [
     "KSpaceTensor",
     "MRIBatchDict",
     "Mask",
-    "PatchLocation",
     "Sample",
     "VolumeDomain",
     "as_image",
@@ -45,14 +44,6 @@ class Sample(Protocol):
 
     def __getitem__(self, key: str) -> Any: ...
     def keys(self) -> Any: ...
-
-
-@runtime_checkable
-class PatchLocation(Protocol):
-    """``(i_ini, j_ini, k_ini, i_fin, j_fin, k_fin)`` of a patch inside its volume."""
-
-    def __len__(self) -> int: ...
-    def __getitem__(self, index: int) -> int: ...
 
 
 _COMPLEX_OF = {torch.float32: torch.complex64, torch.float64: torch.complex128}

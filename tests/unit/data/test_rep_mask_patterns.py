@@ -203,3 +203,8 @@ def test_seeded_generator_is_the_legacy_crc32_scheme() -> None:
         torch.rand(4, generator=seeded_generator("f", 3)),
         torch.rand(4, generator=legacy_crc32_generator("f", 3)),
     )
+
+
+def test_partial_fourier_resolves_to_itself() -> None:
+    assert resolve_pattern("Partial_Fourier") == "partial_fourier"
+    assert "partial_fourier" in SUPPORTED_PATTERNS

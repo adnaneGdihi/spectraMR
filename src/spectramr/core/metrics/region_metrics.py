@@ -85,4 +85,42 @@ class BandingRegionMSEMetric:
     higher_is_better = False
 
 
-__all__ = ["BandingRegionMSEMetric"]
+def lesion_region_scores(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    lesion_mask: torch.Tensor,
+    *,
+    scale: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    """Per-sample NMSE and means inside a soft lesion mask, ``(B,)``, on the input device.
+
+    A sample with an empty mask (a healthy patient) is ``NaN`` in every column, which
+    ``known_sample_means`` leaves out; it is never scored as 0. ``scale`` ``(B,)``
+    multiplies the two means back into the units the item was divided by.
+    """
+    pred, tgt = _magnitude(prediction), _magnitude(target)
+    if pred.shape != tgt.shape:
+        raise ValueError(
+            f"lesion_region_scores: prediction {tuple(pred.shape)} and target "
+            f"{tuple(tgt.shape)} must have the same shape."
+        )
+    if lesion_mask.ndim != pred.ndim or lesion_mask.shape[-2:] != pred.shape[-2:]:
+        raise ValueError(
+            f"lesion_region_scores: lesion_mask {tuple(lesion_mask.shape)} does not match "
+            f"the image {tuple(pred.shape)}."
+        )
+    weight = lesion_mask.to(pred.device, pred.dtype).expand_as(pred).flatten(1).double()
+    pred, tgt = pred.flatten(1).double(), tgt.flatten(1).double()
+    area = weight.sum(1)
+    energy = (weight * tgt.square()).sum(1)
+    gain = 1.0 if scale is None else scale.to(pred.device).double().reshape(-1)
+    # 0/0 is NaN: an empty mask, or no target energy inside it, is "not measured".
+    nmse = (weight * (pred - tgt).square()).sum(1) / energy
+    return {
+        "lesion_nmse": torch.where(energy > 0, nmse, torch.nan),
+        "lesion_mean_prediction": gain * (weight * pred).sum(1) / area,
+        "lesion_mean_target": gain * (weight * tgt).sum(1) / area,
+    }
+
+
+__all__ = ["BandingRegionMSEMetric", "lesion_region_scores"]

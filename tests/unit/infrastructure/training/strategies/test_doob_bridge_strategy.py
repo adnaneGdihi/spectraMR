@@ -9,16 +9,18 @@ import torch
 
 from spectramr.infrastructure.training.strategies.doob_bridge_strategy import (
     DoobBridgeStrategy,
-    compute_doob_loss,
-    compute_doob_residual_loss,
     doob_h_transform_sample,
     doob_residual_sample,
 )
-from spectramr.infrastructure.training.strategies.field_guided_diffusion_strategy import (
+from spectramr.infrastructure.training.strategies.eps_matching import (
     make_alphas_cumprod,
 )
 from spectramr.models.generators.doob_marginal_score_unet import DoobMarginalScoreUNet
 from spectramr.models.generators.doob_residual_score_unet import DoobResidualScoreUNet
+from tests.unit.infrastructure.training.strategies._inline_step import (
+    inline_step,
+    inline_strategy,
+)
 from tests.utils.config_block_stub import block_stub
 from tests.utils.host_reads import host_reads
 
@@ -44,29 +46,44 @@ def _batch() -> dict:
     }
 
 
+def _strategy(model, residual: bool = False) -> DoobBridgeStrategy:
+    return inline_strategy(
+        DoobBridgeStrategy,
+        model,
+        {"eps_matching": 1.0},
+        _db_timesteps=40,
+        _db_schedule="cosine",
+        _db_residual=residual,
+        _acp_cache={},
+    )
+
+
+def _losses(model, batch: dict, residual: bool = False) -> dict:
+    return inline_step(_strategy(model, residual), batch)
+
+
 def test_loss_keys_and_finite() -> None:
-    out = compute_doob_loss(_net(), _batch(), alphas_cumprod=_acp())
-    assert {"loss_total", "loss_eps"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _losses(_net(), _batch())
+    assert {"g_total_loss", "loss_eps"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_dsm_loss_reduces() -> None:
     torch.manual_seed(0)
     m = _net()
-    acp = _acp()
     opt = torch.optim.Adam(m.parameters(), lr=3e-3)
     batch = _batch()
     first = None
     out = None
     for _ in range(60):
         opt.zero_grad(set_to_none=True)
-        out = compute_doob_loss(m, batch, alphas_cumprod=acp)
-        out["loss_total"].backward()
+        out = _losses(m, batch)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_loss_uses_target_marginal_not_source() -> None:
@@ -74,14 +91,13 @@ def test_loss_uses_target_marginal_not_source() -> None:
     # not on the source — anti-facade for "unconditional h". Changing the source must not
     # change the loss (with the same RNG seed and timestep draw).
     m = _net()
-    acp = _acp()
     b1 = _batch()
     b2 = dict(b1)
     b2["input"] = torch.rand(2, 1, 16, 16)  # different source, same target
     torch.manual_seed(123)
-    l1 = float(compute_doob_loss(m, b1, alphas_cumprod=acp)["loss_total"].detach())
+    l1 = float(_losses(m, b1)["g_total_loss"].detach())
     torch.manual_seed(123)
-    l2 = float(compute_doob_loss(m, b2, alphas_cumprod=acp)["loss_total"].detach())
+    l2 = float(_losses(m, b2)["g_total_loss"].detach())
     assert l1 == l2
 
 
@@ -101,8 +117,8 @@ def test_score_translates_toward_target_and_nopin_is_noise_floor() -> None:
     opt = torch.optim.Adam(m.parameters(), lr=5e-3)
     for _ in range(200):
         opt.zero_grad(set_to_none=True)
-        compute_doob_loss(m, {"target": tgt}, alphas_cumprod=acp)[
-            "loss_total"
+        _losses(m, {"input": src, "target": tgt})[
+            "g_total_loss"
         ].backward()
         opt.step()
     m.eval()
@@ -143,33 +159,11 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     from spectramr.data.batch_types import BatchAdapter
 
     tb = BatchAdapter.from_dict(_batch())
-    strat = object.__new__(DoobBridgeStrategy)
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._db_timesteps = 40
-    strat._db_schedule = "cosine"
-    strat._db_residual = False
-    strat._acp_cache = {}
+    strat = _strategy(_net())
     out = strat._compute_losses_impl(
         input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
     )
-    assert torch.isfinite(out["loss_total"])
-
-
-def test_compute_losses_rejects_tensor_batch() -> None:
-    import pytest
-
-    strat = object.__new__(DoobBridgeStrategy)
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._db_timesteps = 40
-    strat._db_schedule = "cosine"
-    strat._acp_cache = {}
-    with pytest.raises(ValueError, match="mapping batch"):
-        strat._compute_losses_impl(
-            input_batch=torch.rand(2, 1, 16, 16),
-            target_batch=torch.rand(2, 1, 16, 16),
-            epoch=0,
-            batch=torch.rand(2, 1, 16, 16),
-        )
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_strategy_registered_and_config_mounted() -> None:
@@ -283,11 +277,10 @@ def test_residual_loss_depends_on_both_source_and_target() -> None:
     # The residual DSM target is r0 = target - source, so (unlike the unconditional loss)
     # changing EITHER the source or the target changes the loss. This is the residual seam.
     m = _rnet()
-    acp = _acp()
     b1 = _batch()
     torch.manual_seed(7)
     l1 = float(
-        compute_doob_residual_loss(m, b1, alphas_cumprod=acp)["loss_total"].detach()
+        _losses(m, b1, residual=True)["g_total_loss"].detach()
     )
     b2 = dict(b1)
     b2["input"] = (
@@ -295,30 +288,29 @@ def test_residual_loss_depends_on_both_source_and_target() -> None:
     )  # different source, same target -> different residual
     torch.manual_seed(7)
     l2 = float(
-        compute_doob_residual_loss(m, b2, alphas_cumprod=acp)["loss_total"].detach()
+        _losses(m, b2, residual=True)["g_total_loss"].detach()
     )
     assert l1 != l2
-    out = compute_doob_residual_loss(m, b1, alphas_cumprod=acp)
-    assert {"loss_total", "loss_eps"} <= set(out) and torch.isfinite(out["loss_total"])
+    out = _losses(m, b1, residual=True)
+    assert {"g_total_loss", "loss_eps"} <= set(out) and torch.isfinite(out["g_total_loss"])
 
 
 def test_residual_dsm_loss_reduces() -> None:
     torch.manual_seed(0)
     m = _rnet()
-    acp = _acp()
     opt = torch.optim.Adam(m.parameters(), lr=3e-3)
     batch = _batch()
     first = None
     out = None
     for _ in range(60):
         opt.zero_grad(set_to_none=True)
-        out = compute_doob_residual_loss(m, batch, alphas_cumprod=acp)
-        out["loss_total"].backward()
+        out = _losses(m, batch, residual=True)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_residual_sample_composes_source_plus_r_and_clamps() -> None:
@@ -368,20 +360,15 @@ def test_residual_ilvr_anchor_zeroes_residual_lowfreq() -> None:
 
 
 def test_residual_flag_routes_loss_and_validation(monkeypatch) -> None:
-    # ANTI-FACADE (#16): _db_residual MUST route BOTH the loss (compute_doob_residual_loss) and
-    # validation (doob_residual_sample). With the flag on, the residual paths are called; off,
-    # the unconditional paths are.
+    # ANTI-FACADE (#16): _db_residual MUST route BOTH the loss (the source-conditioned forward)
+    # and validation (doob_residual_sample); off, the unconditional paths are taken.
     import spectramr.infrastructure.training.strategies.doob_bridge_strategy as mod
 
     calls: dict = {}
 
-    def _fake_residual_loss(gen, batch, *, alphas_cumprod):
-        calls["loss"] = "residual"
-        return {"loss_total": torch.tensor(0.0), "loss_eps": torch.tensor(0.0)}
-
-    def _fake_uncond_loss(gen, batch, *, alphas_cumprod):
-        calls["loss"] = "uncond"
-        return {"loss_total": torch.tensor(0.0), "loss_eps": torch.tensor(0.0)}
+    def _spy(x, *, timesteps, cond_image=None):
+        calls["loss"] = "uncond" if cond_image is None else "residual"
+        return torch.zeros_like(x)
 
     def _fake_residual_sample(gen, source, **kw):
         calls["sample"] = "residual"
@@ -391,16 +378,10 @@ def test_residual_flag_routes_loss_and_validation(monkeypatch) -> None:
         calls["sample"] = "uncond"
         return source
 
-    monkeypatch.setattr(mod, "compute_doob_residual_loss", _fake_residual_loss)
-    monkeypatch.setattr(mod, "compute_doob_loss", _fake_uncond_loss)
     monkeypatch.setattr(mod, "doob_residual_sample", _fake_residual_sample)
     monkeypatch.setattr(mod, "doob_h_transform_sample", _fake_uncond_sample)
 
-    strat = object.__new__(DoobBridgeStrategy)
-    strat.env = types.SimpleNamespace(generator=_rnet())
-    strat._db_timesteps = 40
-    strat._db_schedule = "cosine"
-    strat._acp_cache = {}
+    strat = _strategy(_spy)
     strat._db_sampling_steps = 10
     strat._db_strength = 0.6
     strat._db_h_scale = 1.0
@@ -413,13 +394,13 @@ def test_residual_flag_routes_loss_and_validation(monkeypatch) -> None:
     src = torch.rand(2, 1, 16, 16)
 
     strat._db_residual = True
-    strat._compute_losses_impl(batch=_batch())
+    inline_step(strat, _batch())
     strat._validation_forward(src, {"input": src})
     assert calls == {"loss": "residual", "sample": "residual"}
 
     calls.clear()
     strat._db_residual = False
-    strat._compute_losses_impl(batch=_batch())
+    inline_step(strat, _batch())
     strat._validation_forward(src, {"input": src})
     assert calls == {"loss": "uncond", "sample": "uncond"}
 

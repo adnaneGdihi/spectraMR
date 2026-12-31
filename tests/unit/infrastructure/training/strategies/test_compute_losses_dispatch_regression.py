@@ -24,8 +24,12 @@ import types
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.adversarial_robustness_strategy import (
     AdversarialRobustnessStrategy,
+)
+from spectramr.infrastructure.training.strategies.bald_acquisition_strategy import (
+    BALDAcquisitionStrategy,
 )
 from spectramr.infrastructure.training.strategies.bloch_consistent_denoising_strategy import (
     BlochConsistentDenoisingStrategy,
@@ -33,34 +37,35 @@ from spectramr.infrastructure.training.strategies.bloch_consistent_denoising_str
 from spectramr.infrastructure.training.strategies.cross_contrast_kspace_diffusion_strategy import (
     CrossContrastKspaceDiffusionStrategy,
 )
+from spectramr.infrastructure.training.strategies.edm_training_strategy import (
+    EDMTrainingStrategy,
+)
 from spectramr.infrastructure.training.strategies.field_probe_coupled_strategy import (
     FieldProbeCoupledStrategy,
 )
 from spectramr.infrastructure.training.strategies.girf_aware_strategy import (
     GIRFAwareStrategy,
 )
-from spectramr.infrastructure.training.strategies.pilot_strategy import PILOTStrategy
-from spectramr.infrastructure.training.strategies.bald_acquisition_strategy import (
-    BALDAcquisitionStrategy,
-)
 from spectramr.infrastructure.training.strategies.inverse_bloch_phase_strategy import (
     InverseBlochPhaseStrategy,
-)
-from spectramr.infrastructure.training.strategies.synthetic_pathology_aug_strategy import (
-    SyntheticPathologyAugStrategy,
-)
-from spectramr.infrastructure.training.strategies.edm_training_strategy import (
-    EDMTrainingStrategy,
 )
 from spectramr.infrastructure.training.strategies.kspace_inr_strategy import (
     KSpaceINRStrategy,
 )
+from spectramr.infrastructure.training.strategies.pilot_strategy import PILOTStrategy
+from spectramr.infrastructure.training.strategies.synthetic_pathology_aug_strategy import (
+    SyntheticPathologyAugStrategy,
+)
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
+from tests.utils.weight_table_stub import declare, weight_table, weighted_computer
 
 
 def _make(cls, **attrs):
     """Construct a strategy bypassing __init__ (no DI/env build needed)."""
     s = object.__new__(cls)
-    s.env = types.SimpleNamespace(generator=torch.nn.Identity())
+    s.loop_state = LoopState()
+    s.env = types.SimpleNamespace(generator=torch.nn.Identity(), losses=None)
+    s._loss_weight_table = weight_table({})
     for k, v in attrs.items():
         setattr(s, k, v)
     return s
@@ -73,9 +78,9 @@ def _patch_parent(monkeypatch, s):
     monkeypatch.setattr(
         parent,
         "_compute_losses_impl",
-        lambda self, input_batch=None, target_batch=None, epoch=0, **kw: {
+        shared_step_stub(lambda self, input_batch=None, target_batch=None, epoch=0, **kw: {
             "loss_total": torch.zeros(())
-        },
+        }),
         raising=False,
     )
 
@@ -109,10 +114,10 @@ _HR = torch.randn(1, 2, 4, 4)
 
 
 class TestDispatchNoCrash:
-    def test_cross_contrast_guard_forwards_named(self, monkeypatch):
+    def test_cross_contrast_guard_forwards_named(self):
         """Dispatch binds; the paired-kspace guard is what stops it."""
-        s = _make(CrossContrastKspaceDiffusionStrategy)
-        _patch_parent(monkeypatch, s)
+        s = _make(CrossContrastKspaceDiffusionStrategy, loop_state=LoopState())
+        declare(s, bridge_destination=1.0, bridge_residual=0.0)
         with pytest.raises(ValueError, match="kspace_source"):
             _dispatch_reaches_the_body(
                 s, input_batch=_LR, target_batch=_HR, epoch=0
@@ -135,14 +140,13 @@ class TestDispatchNoCrash:
         with pytest.raises(ValueError, match="gradient_waveform"):
             s._compute_losses_impl(input_batch=_LR, target_batch=_HR, epoch=0, batch={"x": _LR})
 
-    def test_bloch_consistent_migrated_signature(self, monkeypatch):
+    def test_bloch_consistent_migrated_signature(self):
         """A legacy ``(self, batch, *args)`` signature would TypeError here.
 
         It does not -- the RuntimeError below comes from the signal-synthesis
         guard, which only runs once the arguments have bound.
         """
         s = _make(BlochConsistentDenoisingStrategy, _bloch=None)
-        _patch_parent(monkeypatch, s)
         with pytest.raises(RuntimeError, match="Bloch signal-synthesis"):
             _dispatch_reaches_the_body(
                 s, input_batch=_LR, target_batch=_HR, epoch=0
@@ -197,7 +201,14 @@ class TestDispatchNoCrash:
             )
 
     def test_synthetic_pathology_else_branch_named(self, monkeypatch):
-        s = _make(SyntheticPathologyAugStrategy, _sampler=None)
+        # The stubbed step makes no prediction, so the terms read these.
+        s = _make(
+            SyntheticPathologyAugStrategy,
+            _sampler=None,
+            lambda_lesion_cls=0.0,
+            _last_prediction=_LR,
+            _last_target=_HR,
+        )
         _patch_parent(monkeypatch, s)
         out = s._compute_losses_impl(input_batch=_LR, target_batch=_HR, epoch=0)
         assert isinstance(out, dict)
@@ -205,7 +216,7 @@ class TestDispatchNoCrash:
     def test_edm_legacy_signature_no_target(self):
         # Legacy (self, batch, *args) would TypeError on the named call; the named call
         # reaches the body, which refuses a batch without a target by name.
-        s = _make(EDMTrainingStrategy)
+        s = _make(EDMTrainingStrategy, loop_state=LoopState(), config=types.SimpleNamespace(losses=None))
         s.device = torch.device("cpu")
         with pytest.raises(ValueError, match="needs a target batch"):
             s._compute_losses_impl(input_batch={"x": _LR}, target_batch=None, epoch=0)
@@ -214,7 +225,7 @@ class TestDispatchNoCrash:
         # The all-keyword dispatch must reach the strategy's own measurement check
         # (a loud ValueError: the per-slice fit needs measured_kspace and mask),
         # not a NameError/TypeError on the signature.
-        s = _make(KSpaceINRStrategy)
+        s = _make(KSpaceINRStrategy, lambda_dc=1.0, loss_computer=weighted_computer())
         s.device = torch.device("cpu")
         s.env.config = types.SimpleNamespace(model=types.SimpleNamespace(input_type="image"))
         with pytest.raises(ValueError, match="measured_kspace"):

@@ -95,10 +95,15 @@ def _csv_metric_names(metrics_dict: dict[str, Any]) -> set[str]:
     falls back to (values measured and discarded).
     """
     from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
+    from spectramr.infrastructure.training.strategies.mixins.validation_metric_set import (
+        training_metric_names,
+    )
 
     # The unbound resolver only keeps a warn-once flag on its receiver.
     return set(
-        MetricsMixin._extract_metrics_from_config(
-            SimpleNamespace(), SimpleNamespace(**metrics_dict)
+        training_metric_names(
+            MetricsMixin._extract_metrics_from_config(
+                SimpleNamespace(), SimpleNamespace(**metrics_dict)
+            )
         )
     )

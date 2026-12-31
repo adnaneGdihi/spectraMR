@@ -248,6 +248,8 @@ class DDSReconSampler(nn.Module):
     def _score(self, x_t: torch.Tensor, t_idx: int, device: torch.device) -> torch.Tensor:
         t = torch.full((x_t.shape[0],), int(t_idx), device=device, dtype=torch.long)
         m = self.model
+        if hasattr(m, "_predict_noise"):
+            return m._predict_noise(x_t, t)
         if hasattr(m, "_model_forward"):
             return m._model_forward(x_t, t)
         if callable(m):

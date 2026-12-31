@@ -52,6 +52,11 @@ class SeedStream(StrEnum):
     GROUP_SAMPLER = "group_sampler"
     SAMPLER_ORDER = "sampler_order"
     INFERENCE_DRAW = "inference_draw"
+    SCANNER_TWIN_PATIENT = "scanner_twin_patient"
+    SCANNER_TWIN_CONDITION = "scanner_twin_condition"
+    SCANNER_TWIN_SCHEDULE = "scanner_twin_schedule"
+    MIXED_ORDER = "mixed_order"
+    SIMULATED_INPUT = "simulated_input"
 
 
 class Root(StrEnum):
@@ -177,6 +182,23 @@ STREAM_SPECS: dict[SeedStream, StreamSpec] = {
     SeedStream.INFERENCE_DRAW: StreamSpec(
         _M, _SH, ("file_id", "slice"), "diffusion inference draws per served slice", migrated=True
     ),
+    SeedStream.SCANNER_TWIN_PATIENT: StreamSpec(
+        _S, _SH, ("split", "class", "index"),
+        "simulated patients of the scanner twin", migrated=True
+    ),
+    SeedStream.SCANNER_TWIN_CONDITION: StreamSpec(
+        _M, _SH, ("epoch", "item"),
+        "mask, B0, B1 and noise of one simulated scan", migrated=True
+    ),
+    SeedStream.SCANNER_TWIN_SCHEDULE: StreamSpec(
+        _M, _SH, ("epoch",), "condition schedule of one epoch, shared by the data ranks", True
+    ),
+    SeedStream.SIMULATED_INPUT: StreamSpec(
+        _M, _SH, ("rank", "batch"), "simulated inputs of one real batch of a mixed run", migrated=True
+    ),
+    SeedStream.MIXED_ORDER: StreamSpec(
+        _M, _SH, ("epoch",), "order of real and simulated batches, shared by the data ranks", True
+    ),
     SeedStream.ESD_MIX: StreamSpec(_M, _SH, ("salt",), "ESD ranker nuisance draws (B3)", migrated=True),
     SeedStream.MOTION_TRAJECTORY: StreamSpec(
         _M, _SH, ("trajectory",), "fixed motion-meta trajectory (B3)", migrated=True
@@ -212,6 +234,7 @@ SEED_FIELD_BINDINGS: dict[str, str] = {
     "SpectraTTAConfig.split_seed": "spectra_tta_split",  # deprecated alias, unset keeps 0
     # An explicit value is used as is; unset derives SeedPlan.split_seed("few_shot", dataset_type).
     "FewShotConfigSchema.seed": "split_draw",
+    "StressSpecSchema.seed": "master",  # written into run.seed of every pass
     # Used as is by the component: an operation's own master seed.
     **{
         f"{cls}.seed": "master"

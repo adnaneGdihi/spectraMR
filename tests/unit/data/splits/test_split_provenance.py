@@ -72,6 +72,7 @@ def test_every_stamp_follows_domains_and_the_partition_in_a_fixed_order() -> Non
         "dataset_route",
         "plane",
         "synthetic_draws",
+        "mixed",
     ]
 
 

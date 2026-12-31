@@ -15,6 +15,7 @@ import torch
 
 from spectramr.core.coil_map_names import kwargs_accepted_by
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.models.losses.answers import absent_answers
 from spectramr.models.losses.computers.base import (
     DEFAULT_LOSS_DEVICE,
     NONFINITE_SUBSTITUTIONS_KEY,
@@ -798,10 +799,20 @@ class UnifiedReconstructionLossComputer(BaseLossComputer):
         self.l2_loss_fn: torch.nn.Module | None = None
         self.perceptual_loss_fn: torch.nn.Module | None = None
         super().__init__(config, device)
+        self._logged_left_out: set[str] = set()
 
     def _initialize_losses(self) -> None:
         """Initialize loss functions."""
         pass
+
+    def _left_out(self, name: str, loss_fn: Any, available: Mapping[str, bool] | None) -> bool:
+        """Whether ``name`` needs an answer this batch is marked as lacking (a real scan has no
+        lesion mask), so the step trains on the other terms alone."""
+        absent = absent_answers(loss_fn, available)
+        if absent and name not in self._logged_left_out:
+            self._logged_left_out.add(name)
+            logger.info("[Loss %s] left out of batches without %s", name, absent)
+        return bool(absent)
 
     def compute(
         self,
@@ -828,6 +839,8 @@ class UnifiedReconstructionLossComputer(BaseLossComputer):
         # A built module owns its term (it carries the domain bridge); the raw path is
         # only for a lambda-only declaration, which the builder does not build.
         built = _builder_recon_modules(losses_dict)
+        available = kwargs.pop("available", None)
+        left_out: list[str] = []
 
         # 1. L1 LOSS (only when declared: an undeclared l1 must not train at the schema default, #2280)
         lambda_l1 = resolve_loss_weight(
@@ -890,6 +903,9 @@ class UnifiedReconstructionLossComputer(BaseLossComputer):
                 canonical = canonical_loss_name(loss_name)
                 if canonical in ("l1", "l2") and canonical in components:
                     continue
+                if self._left_out(loss_name, loss_fn, available):
+                    left_out.append(loss_name)
+                    continue
 
                 try:
                     # Most losses take (pred, target)
@@ -949,6 +965,8 @@ class UnifiedReconstructionLossComputer(BaseLossComputer):
         # Compute total
         total = self._stack_components(components, epoch=epoch, iteration=iteration)
         self._nonfinite.report_into(components, like=total)
+        # Logged as "no value", which a 0 in the loss table would not say.
+        components.update(dict.fromkeys(left_out, total.new_full((), float("nan"))))
 
         return LossOutput(total=total, components=components, metrics={})
 

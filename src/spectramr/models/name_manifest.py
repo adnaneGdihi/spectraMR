@@ -96,5 +96,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    logger.addHandler(logging.StreamHandler())
+    logger.setLevel(logging.INFO)
     raise SystemExit(main())

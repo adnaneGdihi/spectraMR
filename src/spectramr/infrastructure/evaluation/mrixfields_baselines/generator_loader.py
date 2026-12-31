@@ -94,6 +94,10 @@ class LoadedBaseline:
 # ---------------------------------------------------------------------------
 
 
+def _load_state(ckpt: Path, device: torch.device) -> dict:
+    return torch.load(ckpt, map_location=device, weights_only=True)
+
+
 def load_baseline_generator(
     method: str,
     checkpoint_path: str | Path,
@@ -103,6 +107,7 @@ def load_baseline_generator(
     target_domain: int | None = None,
     resnet_kwargs: dict | None = None,
     stargan_kwargs: dict | None = None,
+    cache: dict | None = None,
 ) -> LoadedBaseline:
     """Load a pretrained MRIxFields2026 baseline generator.
 
@@ -116,6 +121,8 @@ def load_baseline_generator(
             ``[0, 15)`` for the target ``(contrast, field)`` pair.
         resnet_kwargs: Optional overrides for ``_RESNET`` dims (test use only).
         stargan_kwargs: Optional overrides for ``_STARGAN`` dims (test use only).
+        cache: Optional dict the caller keeps between calls. It holds the networks of
+            the latest checkpoint only, so StarGAN targets sharing one are built once.
 
     Returns:
         ``LoadedBaseline`` with all model state loaded and (for StarGAN) the
@@ -127,18 +134,23 @@ def load_baseline_generator(
     """
     device = torch.device(device)
     ckpt = Path(checkpoint_path)
-    state = torch.load(ckpt, map_location=device, weights_only=True)
+    cache = {} if cache is None else cache
 
     # -- ResNet path (CUT and CycleGAN share the same generator architecture) --
     if method in ("cut", "cyclegan"):
         kw = {**_RESNET, **(resnet_kwargs or {})}
-        gen_cls = get_model_class("cyclegan_generator")
-        model = (
-            gen_cls(**declared_constructor_kwargs(gen_cls, kw, site="mrixfields:cyclegan_generator"))
-            .to(device)
-            .eval()
-        )
-        model.load_state_dict(extract_generator_state(state), strict=True)
+        key = (method, ckpt, device, tuple(sorted(kw.items())))
+        if key not in cache:
+            state = _load_state(ckpt, device)
+            gen_cls = get_model_class("cyclegan_generator")
+            built = gen_cls(
+                **declared_constructor_kwargs(gen_cls, kw, site="mrixfields:cyclegan_generator")
+            )
+            built = built.to(device).eval()
+            built.load_state_dict(extract_generator_state(state), strict=True)
+            cache.clear()
+            cache[key] = built
+        model = cache[key]
 
         def fwd(x: torch.Tensor, _m: torch.nn.Module = model) -> torch.Tensor:
             return _m(x)
@@ -158,10 +170,17 @@ def load_baseline_generator(
                 "got target_domain=None"
             )
         kw = {**_STARGAN, **(stargan_kwargs or {})}
-        gen = ClovaaiStarGANv2Generator(**kw).to(device).eval()
-        mnet = ClovaaiMappingNetwork(_LATENT_DIM, kw["style_dim"], _NUM_DOMAINS).to(device).eval()
-        gen.load_state_dict(state["nets_ema"]["generator"], strict=True)
-        mnet.load_state_dict(state["nets_ema"]["mapping_network"], strict=True)
+        key = (method, ckpt, device, tuple(sorted(kw.items())))
+        if key not in cache:
+            state = _load_state(ckpt, device)
+            gen = ClovaaiStarGANv2Generator(**kw).to(device).eval()
+            mnet = ClovaaiMappingNetwork(_LATENT_DIM, kw["style_dim"], _NUM_DOMAINS)
+            mnet = mnet.to(device).eval()
+            gen.load_state_dict(state["nets_ema"]["generator"], strict=True)
+            mnet.load_state_dict(state["nets_ema"]["mapping_network"], strict=True)
+            cache.clear()
+            cache[key] = (gen, mnet)
+        gen, mnet = cache[key]
 
         # Sample style code with a local generator (never touches global RNG).
         g = torch.Generator(device=device).manual_seed(int(seed))

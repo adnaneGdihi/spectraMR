@@ -7,7 +7,6 @@ at the registry (kind="weights"); the pin plants now compare the registry with t
 import subprocess
 import sys
 import textwrap
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -20,7 +19,6 @@ from spectramr.config.schemas.training.spectra_tta import SpectraTTAConfig
 from spectramr.infrastructure.optimization.tto import objectives as tto_objectives
 from spectramr.infrastructure.optimization.tto import weight_objectives as p
 from spectramr.infrastructure.services.early_stopping import EarlyStoppingService
-from spectramr.infrastructure.services.iteration_counter_service import IterationCounterService
 from spectramr.models.losses.kspace_consistency_tta_loss import KspaceConsistencyTTALoss
 
 
@@ -82,14 +80,6 @@ def test_the_existing_early_stopping_service_already_stops_on_a_rising_val_ssdu_
     for i, value in enumerate((1.0, 2.0, 3.0, 4.0)):
         service.update(value, i)
     assert service.should_stop()
-
-
-def test_the_step_budget_runtime_owner_refuses_to_go_past_max_iterations():
-    counter = IterationCounterService(SimpleNamespace(max_iterations=2, max_steps_per_epoch=0))
-    counter.increment()
-    counter.increment()
-    with pytest.raises(RuntimeError, match="max_iterations=2"):
-        counter.increment()
 
 
 def test_the_weight_objectives_are_reachable_from_a_cold_import_of_the_tto_package():

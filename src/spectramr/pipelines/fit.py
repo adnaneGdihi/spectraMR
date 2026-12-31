@@ -42,6 +42,7 @@ from typing import Any
 
 import torch
 
+from spectramr.config.schemas.loss import LossConfigSchema
 from spectramr.config.settings import TrainingSettings
 from spectramr.core.execution_ledger import ExecutionLedger
 from spectramr.infrastructure.builders.leaf.optimizer_builders import OptimizerBuilder
@@ -240,6 +241,24 @@ def _recon_routed_paradigms() -> set[str]:
     }
 
 
+def _with_required_losses(losses: dict[str, Any], paradigm: str) -> dict[str, Any]:
+    """The default ``losses`` plus, at weight 1, what the paradigm's strategy trains on.
+
+    A strategy computes only losses its arm declares, and here the defaults are the arm.
+    """
+    from spectramr.infrastructure.training.strategies.required_losses import required_losses_for
+    from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+    from spectramr.models.losses.weights import build_loss_weight_table
+
+    required = required_losses_for(TrainingStrategyFactory()._load_strategy_class(paradigm), None)
+    out = dict(losses)
+    declared = build_loss_weight_table(LossConfigSchema.model_validate(losses))
+    for loss, where in required.items():
+        if loss not in declared:
+            out[where] = [*out.get(where, []), {"name": loss, "weight": 1.0}]
+    return out
+
+
 def _resolve_fit_config(
     config: TrainingSettings | dict[str, Any] | None,
     *,
@@ -297,7 +316,8 @@ def _resolve_fit_config(
     base.setdefault("optimization", {})
     base.setdefault("logging", {})
     base.setdefault("checkpoint", {})  # required by the container builder
-    base.setdefault("losses", defaults["losses"])
+    if "losses" not in base:
+        base["losses"] = _with_required_losses(defaults["losses"], paradigm)
 
     training = dict(base.get("training") or {})
     training.setdefault("strategy_class", paradigm)

@@ -24,7 +24,10 @@ from spectramr.core.fp32_precision import autocast_off
 from spectramr.core.module_utils import unwrap_model
 from spectramr.domain.interfaces.service_interfaces import ILoggingService
 from spectramr.infrastructure.physics.coordinate_utils import CoordinateSampler
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 
+from .engine import LossTerm
+from .engine.terms import Term
 from .listed_loss_build import build_listed_losses
 from .offgrid_graph_path import OffGridGraphPath
 from .reconstruction import ReconstructionTrainingStrategy, _batch_contrast_id
@@ -260,12 +263,14 @@ class PhysicsDrivenTrainingStrategy(SenseCombinedInputMixin, ReconstructionTrain
             forward_kwargs["query_coords"] = CoordinateSampler.get_full_grid(
                 batch_size=lr_image.shape[0], shape=lr_image.shape[-2:], device=self.device
             )
-        hr_target = batch_context.get("hr") if batch_context else None
-        if hr_target is not None and "target" not in forward_kwargs:
-            forward_kwargs["target"] = hr_target
-        # Validation has no strip-retry, so an offer only goes to a forward that takes it.
+        # Validation has no strip-retry, so an offer only goes to a forward that takes it. The
+        # target goes to one that names or ``reads_target``: whole-slice, it stops windowing.
         gen = unwrap_model(self.env.generator)
         params = inspect.signature(getattr(gen, "forward", gen)).parameters
+        hr_target = batch_context.get("hr") if batch_context else None
+        reads_target = "target" in params or getattr(gen, "reads_target", False) is True
+        if hr_target is not None and reads_target:
+            forward_kwargs.setdefault("target", hr_target)
         if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
             for name in ("target", "query_coords"):
                 if name not in params:
@@ -289,6 +294,7 @@ class PhysicsDrivenTrainingStrategy(SenseCombinedInputMixin, ReconstructionTrain
             # Ensure inputs are FP32/Complex
             if lr_image.is_floating_point():
                 lr_image = lr_image.float()
+            lr_image = self._apply_input_conditioning(lr_image, batch_context)
 
             self._offer_forward_kwargs(lr_image, forward_kwargs, batch_context)
 
@@ -356,14 +362,9 @@ class PhysicsDrivenTrainingStrategy(SenseCombinedInputMixin, ReconstructionTrain
 
             if isinstance(hr_fakes, tuple):
                 hr_fakes = hr_fakes[0]
+            hr_fakes = self._finish_prediction(hr_fakes)
 
-            intermediate_outputs = None
-
-            # [DC CONSOLIDATION] DC is now applied internally by the generator
-            # if 'kspace_measured' and 'mask' are passed in kwargs.
-            pass
-
-        return hr_fakes, intermediate_outputs
+        return hr_fakes, None
 
     def validation_batch_context(
         self,
@@ -444,88 +445,40 @@ class PhysicsDrivenTrainingStrategy(SenseCombinedInputMixin, ReconstructionTrain
             # Execute physics operation in full precision
             return forward_op(image, sensitivity_maps)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute losses including Physics constraints (Bloch Residual)."""
-        # Call Parent for Standard Reconstruction Losses (L1, SSIM, Perceptual)
-        losses = super()._compute_losses_impl(input_batch, target_batch, epoch, **kwargs)
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """The declared losses, plus the Bloch residual when the arm weighs it."""
+        step, terms = super()._plan_step(step)
+        weight = self._optional_live_weight("bloch_residual")
+        if weight <= 0:
+            return step, terms
+        batch = step.extras.get("batch", {})
+        if "T1" not in batch or "T2" not in batch:
+            raise RuntimeError(
+                f"Bloch residual requested (lambda_bloch_residual={weight}) but the batch is "
+                "missing required quantitative maps 'T1' and/or 'T2'. A physics_driven arm with "
+                "the Bloch term enabled must supply T1/T2 maps; disable lambda_bloch_residual to "
+                "train without them."
+            )
+        maps = [batch["T1"], batch["T2"], batch.get("PD", None)]
+        residual = Term(
+            "bloch_loss", lambda ctx: self._bloch_residual(ctx.graded.pred, maps, weight), weight
+        )
+        return step, (*terms, residual)
 
-        # The Bloch residual is optional: the weight table reads both surfaces and the
-        # enable flag, and an arm that writes neither leaves the term off explicitly.
-        lambda_bloch = self._optional_live_weight("bloch_residual")
-
-        if lambda_bloch > 0:
-            # We need T1, T2 maps and M_pred.
-            # Assuming the model returns a dictionary with 'M_pred' or the output IS M_pred
-            # AND the batch contains 'T1', 'T2' maps.
-
-            # Reuse the grad-carrying prediction already produced by the
-            # parent ``super()._compute_losses_impl`` call above
-            # (``reconstruction.py`` stashes it on ``self._last_prediction``).
-            # Re-running ``self.env.generator(input_batch)`` here would double
-            # the per-step compute, run under AMP without the FP32 guard, and
-            # bypass the strategy-injected ``forward_kwargs`` — see the
-            # 2026-05-31 strategy audit (physics_driven_strategy finding #1).
-            output = self._last_prediction
-            if output is None:
-                raise RuntimeError(
-                    "Bloch residual requested (lambda_bloch_residual > 0) but no "
-                    "prediction was stashed by the parent reconstruction loss path "
-                    "(self._last_prediction is None). The generator forward must run "
-                    "before the Bloch term can be computed."
-                )
-            M_pred = output if isinstance(output, torch.Tensor) else output.get("M_pred", output)
-
-            # Retrieve Maps from kwarg 'batch' if passed, or we need to access the full batch
-            # 'train_step' passes kwargs. Check if 'batch' is in kwargs.
-            full_batch = kwargs.get("batch", {})
-
-            # The Bloch residual is an advertised, *enabled* loss term
-            # (lambda_bloch_residual > 0). Silently dropping it when the batch
-            # lacks T1/T2 or the model output is the wrong shape would be a
-            # "passed-with-warnings" no-op (pitfall #10/#15) — so we raise the
-            # misconfiguration loudly instead of degrading to plain recon.
-            if "T1" not in full_batch or "T2" not in full_batch:
-                raise RuntimeError(
-                    "Bloch residual requested (lambda_bloch_residual="
-                    f"{lambda_bloch}) but the batch is missing required "
-                    "quantitative maps 'T1' and/or 'T2'. A physics_driven arm "
-                    "with the Bloch term enabled must supply T1/T2 maps; "
-                    "disable lambda_bloch_residual to train without them."
-                )
-
-            T1 = full_batch["T1"].to(self.device, non_blocking=True)
-            T2 = full_batch["T2"].to(self.device, non_blocking=True)
-            PD = full_batch.get("PD", None)
-            if PD is not None:
-                PD = PD.to(self.device, non_blocking=True)
-
-            # Check shapes for Time Dimension
-            # If M_pred is [B, C, H, W], we can't do dM/dt.
-            # Need [B, Time, 3, H, W].
-            if M_pred.ndim != 5 or M_pred.shape[2] != 3:
-                raise RuntimeError(
-                    "Bloch residual requested (lambda_bloch_residual="
-                    f"{lambda_bloch}) but the model prediction has shape "
-                    f"{tuple(M_pred.shape)}; the Bloch residual needs a "
-                    "magnetization trajectory of shape [B, Time, 3, H, W] "
-                    "(3 = Mx/My/Mz). Either route a Bloch-trajectory model "
-                    "or disable lambda_bloch_residual."
-                )
-
-            # Initialize Loss if not present
-            if not hasattr(self, "bloch_loss_fn"):
-                self.bloch_loss_fn = self._build_bloch_loss()
-
-            bloch_loss = self.bloch_loss_fn(M_pred, T1, T2, PD)
-            losses["bloch_loss"] = bloch_loss
-            # Out-of-place add: in-place ``+=`` on a grad-carrying loss tensor
-            # is fragile (errors when the operand is a leaf needed for backward).
-            losses["g_total_loss"] = losses["g_total_loss"] + lambda_bloch * bloch_loss
-
-        return losses
+    def _bloch_residual(
+        self, magnetization: torch.Tensor, maps: list[torch.Tensor | None], weight: float
+    ) -> torch.Tensor:
+        """The unweighted Bloch residual of a ``[B, Time, 3, H, W]`` trajectory."""
+        if magnetization.ndim != 5 or magnetization.shape[2] != 3:
+            raise RuntimeError(
+                f"Bloch residual requested (lambda_bloch_residual={weight}) but the model "
+                f"prediction has shape {tuple(magnetization.shape)}; the Bloch residual needs a "
+                "magnetization trajectory of shape [B, Time, 3, H, W] (3 = Mx/My/Mz). Either "
+                "route a Bloch-trajectory model or disable lambda_bloch_residual."
+            )
+        if not hasattr(self, "bloch_loss_fn"):
+            self.bloch_loss_fn = self._build_bloch_loss()
+        t1, t2, pd = (m if m is None else m.to(self.device, non_blocking=True) for m in maps)
+        return self.bloch_loss_fn(magnetization, t1, t2, pd)

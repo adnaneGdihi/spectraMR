@@ -14,8 +14,10 @@ Sinkhorn/iterative-proportional-fitting coupling refinement. The honest claim is
 field-conditioned stochastic bridge that models translation uncertainty the
 deterministic flow cannot; we do not claim entropic optimality.
 
-The velocity target is the per-unit-tau secant ``(x_t - x_s)/(tau_t - tau_s)``
-(``tau = log10 B0``), reusing the field-flow conditioning and the registered
+The velocity target is the bridge drift ``(x_t - x_path)/(tau_t - tau_now)``
+(``tau = log10 B0``): the per-unit-tau step from the noisy path point to the target, which
+is what the sampler and the endpoint anchor read off the model. At ``sigma_bridge = 0`` it is
+the secant ``(x_t - x_s)/(tau_t - tau_s)``, reusing the field-flow conditioning and the registered
 ``FieldFlowVelocityLoss`` (DRY); the bridge adds the interpolant noise + stochastic
 sampling. Pure helpers hold the testable math.
 """
@@ -27,61 +29,14 @@ from typing import Any, ClassVar
 
 import torch
 
-from .field_flow_strategy import _TAU_SPAN_EPS, _log10
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.elementary import shared_loss
+
+from .engine import LossTerm, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
+from .engine.terms import Term
+from .field_flow_strategy import _log10, log_field_span
 from .reconstruction import ReconstructionTrainingStrategy
-
-
-def compute_field_bridge_losses(
-    model: Any,
-    batch: dict[str, Any],
-    sigma_bridge: float = 0.1,
-    velocity_norm: str = "l2",
-    lambda_endpoint_l1: float = 0.0,
-    velocity_weight: float = 1.0,
-) -> dict[str, torch.Tensor]:
-    """Velocity matching on a stochastic (Brownian-bridge) field interpolant.
-
-    When ``lambda_endpoint_l1 > 0`` an ENDPOINT L1 anchor is added: from the sampled
-    interpolant point the model's drift gives a one-step endpoint estimate
-    ``x_hat_t = x_path + v * (tau_t - tau_now)``; anchoring ``|x_hat_t - x_t|`` trains the
-    DENOISER property the stochastic sampler relies on (``bridge_sample`` assumes
-    ``x_hat_t ≈ x_t`` for a noisy path point). This is the anti-degeneracy guard (#20) that
-    keeps the stochastic bridge from drifting to a noise-dominated / measurement-independent
-    output; upweighting it relative to the pure velocity (bridge) term grounds the transport
-    in the true target. Applied identically in both arms so the one-knob stays ``sigma_bridge``.
-    """
-    from spectramr.models.losses.cross_field_losses import FieldFlowVelocityLoss
-
-    x_s = batch["input"]
-    x_t = batch["target"]
-    tau_s = _log10(batch["field_strength"].float()).reshape(-1, 1, 1, 1)
-    tau_t = _log10(batch["field_strength_target"].float()).reshape(-1, 1, 1, 1)
-    span = tau_t - tau_s
-    eps_signed = torch.copysign(
-        torch.full_like(span, _TAU_SPAN_EPS),
-        torch.where(span == 0, torch.ones_like(span), span),
-    )
-    span = torch.where(span.abs() < _TAU_SPAN_EPS, eps_signed, span)
-
-    s = torch.rand(x_s.shape[0], 1, 1, 1, device=x_s.device, dtype=x_s.dtype)
-    gamma = sigma_bridge * torch.sqrt((s * (1.0 - s)).clamp_min(0.0))
-    x_path = (1.0 - s) * x_s + s * x_t + gamma * torch.randn_like(x_s)
-    field_now = torch.pow(10.0, tau_s + s * span).reshape(-1)
-    u = (x_t - x_s) / span
-
-    # Thread the per-sample contrast id (mrixfields emits it); the widened velocity
-    # model uses it only when use_contrast_conditioning is on, else ignores it (raises
-    # if on but absent, #15). Mirrors compute_field_flow_losses.
-    v = model(x_path, field_strength=field_now, contrast_id=batch.get("contrast_id"))
-    loss_velocity = FieldFlowVelocityLoss(norm=velocity_norm)(prediction=v, target=u)
-    out = {"loss_total": velocity_weight * loss_velocity, "loss_velocity": loss_velocity}
-    if lambda_endpoint_l1 > 0.0:
-        remaining = (1.0 - s) * span  # tau_t - tau_now, per-sample [B,1,1,1]
-        x_hat_t = x_path + v * remaining  # one-step endpoint estimate via the learned drift
-        loss_endpoint = torch.mean(torch.abs(x_hat_t - x_t))
-        out["loss_endpoint_l1"] = loss_endpoint
-        out["loss_total"] = velocity_weight * loss_velocity + lambda_endpoint_l1 * loss_endpoint
-    return out
 
 
 @torch.no_grad()
@@ -93,6 +48,7 @@ def bridge_sample(
     n_steps: int = 20,
     sigma_bridge: float = 0.1,
     contrast_id: torch.Tensor | None = None,
+    generator: torch.Generator | None = None,
 ) -> torch.Tensor:
     """Stochastic bridge sampler via posterior-mean re-noising (Bansal/I2SB-style).
 
@@ -136,11 +92,11 @@ def bridge_sample(
         x = (1.0 - s_next) * x_start + s_next * x_hat_t
         if sigma_bridge > 0.0 and s_next < 1.0:
             gamma = sigma_bridge * (s_next * (1.0 - s_next)) ** 0.5
-            x = x + gamma * torch.randn_like(x)
+            x = x + gamma * torch.randn(x.shape, device=dev, dtype=dt, generator=generator)
     return x
 
 
-class FieldBridgeStrategy(ReconstructionTrainingStrategy):
+class FieldBridgeStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train a field-conditioned stochastic bridge (B-3.3, bridge-matching).
 
     Not a true entropic-OT Schrödinger bridge (no Sinkhorn/IPF coupling) — see the
@@ -181,26 +137,49 @@ class FieldBridgeStrategy(ReconstructionTrainingStrategy):
                 f"lambda_endpoint_l1={self._fb_lambda_endpoint}"
             )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "FieldBridgeStrategy requires a mapping batch (dict/TrainingBatch) from the mrixfields "
-                f"dataset; got {type(batch)!r}."
-            )
-        return compute_field_bridge_losses(
-            self.env.generator,
-            batch,
-            sigma_bridge=getattr(self, "_fb_sigma", 0.1),
-            velocity_norm=getattr(self, "_fb_norm", "l2"),
-            lambda_endpoint_l1=getattr(self, "_fb_lambda_endpoint", 0.0),
-            velocity_weight=self._live_loss_weight("field_flow_velocity"),
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        own: list[LossTerm] = [Term("loss_velocity", self._velocity_loss, "field_flow_velocity")]
+        lambda_endpoint = self._fb_lambda_endpoint
+        if lambda_endpoint > 0.0:
+            own.append(Term("loss_endpoint_l1", self._endpoint_loss, lambda_endpoint))
+        return tuple(own)
+
+    def _velocity_loss(self, ctx: StepContext) -> torch.Tensor:
+        loss = shared_loss("field_flow_velocity", norm=self._fb_norm)
+        return loss(prediction=ctx.graded.pred, target=ctx.target)
+
+    @staticmethod
+    def _endpoint_loss(ctx: StepContext) -> torch.Tensor:
+        """L1 of the one-step endpoint estimate ``x_path + v * (tau_t - tau_now)`` to the target.
+
+        Trains the denoiser property ``bridge_sample`` relies on, so the stochastic bridge
+        cannot drift to a noise-dominated, measurement-independent output (#20).
+        """
+        bc = ctx.prepared.batch_context
+        x_hat_t = ctx.prepared.model_input + ctx.graded.pred * bc["remaining"]
+        return shared_loss("l1")(x_hat_t, bc["endpoint"])
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """A noisy point on the Brownian bridge between the fields, and the drift from it."""
+        batch = mapping_batch(self, step)
+        x_s, x_t = batch["input"], batch["target"]
+        tau_s, span = log_field_span(batch)
+        # The drift is singular at s = 1, which the sampler never evaluates (its last step is 1 - 1/n).
+        s = torch.rand(x_s.shape[0], 1, 1, 1, device=x_s.device, dtype=x_s.dtype).clamp_max(0.999)
+        gamma = self._fb_sigma * torch.sqrt((s * (1.0 - s)).clamp_min(0.0))
+        x_path = (1.0 - s) * x_s + s * x_t + gamma * torch.randn_like(x_s)
+        remaining = (1.0 - s) * span  # tau_t - tau_now, per-sample [B,1,1,1]
+        return PreparedInputs(
+            model_input=x_path,
+            forward_kwargs={
+                "field_strength": torch.pow(10.0, tau_s + s * span).reshape(-1),
+                "contrast_id": batch.get("contrast_id"),
+            },
+            batch_context={
+                "target": (x_t - x_path) / remaining,
+                "remaining": remaining,
+                "endpoint": x_t,
+            },
         )
 
     def validation_step(

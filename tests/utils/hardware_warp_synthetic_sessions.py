@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from spectramr_io.spatial import Grid
 
 from spectramr.infrastructure.physics.hardware_warp_commutator import (
     HarmonicGradientBasis,
@@ -122,6 +123,18 @@ class SyntheticSessions:
         image.SetSpacing((self.spacing,) * 3)
         image.SetOrigin((self.origin,) * 3)
         return image
+
+    def volume(self, array_xyz: np.ndarray, *, flip: tuple[int, ...] = ()) -> tuple:
+        """``(tensor, grid)`` of a session; ``flip`` stores those voxel axes backwards, with the
+        header that says so, which changes no position."""
+        matrix = self.affine()
+        for axis in flip:
+            matrix[:3, 3] += matrix[:3, axis] * (self.n - 1)
+            matrix[:3, axis] *= -1
+        data = np.flip(array_xyz, flip) if flip else array_xyz
+        return torch.as_tensor(data.copy(), dtype=torch.float32), Grid(
+            (self.n, self.n, self.n), matrix
+        )
 
     def affine(self) -> np.ndarray:
         """Voxel -> world 4x4 for the array's ``(x, y, z)`` index order."""

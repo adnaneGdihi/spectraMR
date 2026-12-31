@@ -70,7 +70,7 @@ def _make_pipeline(batches: list[dict]) -> SimpleNamespace:
         # TrainingSettings always carries `.model`, so a stub without it is not
         # modelling anything reachable; it just re-hid the fallback #370 deleted.
         model=ModelConfigSchema(spatial_dims=2),
-        metrics=SimpleNamespace(null_space_monitor=None),  # the pass reads the null-space alert knob
+        metrics=SimpleNamespace(null_space_monitor=None, compute=[]),  # what the pass reads
     )
     return SimpleNamespace(
         ema=None,

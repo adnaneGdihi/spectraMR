@@ -34,7 +34,6 @@ src/spectramr/infrastructure/distributed/context_parallel/gate.py  # 6 sites
 src/spectramr/infrastructure/distributed/spatial/convert.py  # 2 sites
 src/spectramr/infrastructure/distributed/tensor_parallel/plan.py  # 2 sites
 src/spectramr/infrastructure/evaluation/mrixfields_baselines/generator_loader.py  # 2 sites
-src/spectramr/infrastructure/physics/acquisition_codesign.py  # 2 sites
 src/spectramr/infrastructure/physics/sampling/accelerators/base.py  # 2 sites
 src/spectramr/infrastructure/physics/sampling/accelerators/budget.py  # 6 sites
 src/spectramr/infrastructure/physics/sampling/accelerators/cava.py  # 2 sites

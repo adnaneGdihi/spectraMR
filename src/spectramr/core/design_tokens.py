@@ -81,6 +81,10 @@ CATEGORICAL: Final = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#0
 CATEGORICAL_DARK: Final = ("#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767")
 OVERFLOW: Final = "#9AA1AC"
 
+# Low, mid and high k-space band: one hue, ordered, each step clear of its own page ground.
+ORDINAL_BANDS: Final = ("#6E9CCB", "#3A73AE", "#123B63")
+ORDINAL_BANDS_DARK: Final = ("#3E6E9F", "#6FA3D8", "#C9DAEC")
+
 # Single-hue ramp (light -> dark) for magnitudes such as rank and ADR heatmaps.
 SEQUENTIAL_BLUE: Final = ("#EEF3F9", "#C9DAEC", "#94B6D8", "#5B8DC0", "#1F5F99", "#123B63")
 

@@ -13,6 +13,7 @@ import pandas as pd
 
 from spectramr.infrastructure.reporting.legend import arm_palette, sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata
+from spectramr.infrastructure.reporting.palette import REFERENCE
 from spectramr.infrastructure.reporting.style import column_width, use_default_style
 
 from . import _series
@@ -51,9 +52,9 @@ def make(
         1, len(panels), figsize=(width, width * (0.36 if len(panels) > 1 else 0.7)), squeeze=False
     )
     for ax, (label, g) in zip(axes[0], panels, strict=True):
-        ax.axhline(0, color="#6A7382", lw=0.8, ls="--")
+        ax.axhline(0, color=REFERENCE, lw=0.8, ls="--")
         _series.lines(ax, g, colours, marker="o", ms=2)
         ax.set_ylabel(f"Δ {label}, output - input")
         ax.set_xlabel("training step")
-        sparse_ticks(ax, axes="x")
+        sparse_ticks(ax)
     return _series.finish(fig, out_path, formats, dpi, metadata, names)

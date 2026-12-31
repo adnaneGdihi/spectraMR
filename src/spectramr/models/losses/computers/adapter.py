@@ -21,7 +21,7 @@ from spectramr.models.losses.computers.base import (
 
 
 class LossComputerAdapter(BaseLossComputer):
-    """Adapter for existing loss computers (ILossComputer interface).
+    """Adapter for existing loss computers.
 
     Wraps legacy loss computers and converts their dict output to LossOutput format.
     Allows gradual migration without breaking existing code.
@@ -107,51 +107,6 @@ class LossComputerAdapter(BaseLossComputer):
         return LossOutput(total=total_loss, components=components, metrics=metrics)
 
 
-class DictLossOutputAdapter:
-    """Adapter for backward compatibility - convert LossOutput back to dict.
-
-    Some downstream code might still expect dict output from loss computers.
-    This helper converts LossOutput to dict format.
-    """
-
-    @staticmethod
-    def to_dict(loss_output: LossOutput) -> dict[str, torch.Tensor]:
-        """Convert LossOutput to dictionary format.
-
-        Args:
-            loss_output: LossOutput object
-
-        Returns:
-            Dictionary compatible with legacy code
-        """
-        result = {
-            "g_total_loss": loss_output.total,
-            "total_loss": loss_output.total,
-        }
-        result.update(loss_output.components)
-        return result
-
-    @staticmethod
-    def from_dict(losses_dict: dict[str, torch.Tensor]) -> LossOutput:
-        """Convert legacy dict to LossOutput.
-
-        Args:
-            losses_dict: Dictionary of losses
-
-        Returns:
-            LossOutput object
-        """
-        total = losses_dict.pop("g_total_loss", None) or losses_dict.pop("total_loss")
-
-        if total is None:
-            total = torch.tensor(0.0, requires_grad=True)
-        elif not total.requires_grad:
-            total = total.detach().requires_grad_(True)
-
-        return LossOutput(total=total, components=losses_dict.copy(), metrics={})
-
-
 __all__ = [
-    "DictLossOutputAdapter",
     "LossComputerAdapter",
 ]

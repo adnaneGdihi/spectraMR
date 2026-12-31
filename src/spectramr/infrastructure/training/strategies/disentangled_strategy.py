@@ -61,6 +61,7 @@ from spectramr.infrastructure.training.strategies.owned_param_groups import add_
 from spectramr.infrastructure.training.strategies.strategy_settings import strategy_block
 from spectramr.infrastructure.training.utils.metric_windows import CriticDiagnosticsWindow
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 
 logger = logging.getLogger(__name__)
 
@@ -398,7 +399,6 @@ class DisentangledTrainingStrategy(
                     if isinstance(total_gen_loss, torch.Tensor)
                     else total_gen_loss
                 )
-            self._last_step_metrics["loss"] = self._last_step_metrics["g_total_loss"]
 
             self._last_x_a_recon, self._last_x_a_target = x_a_recon, x_a_target
             # Training metrics (PSNR, etc.)
@@ -420,7 +420,12 @@ class DisentangledTrainingStrategy(
                     project_conflicting_gradients,
                 )
 
-                params = [p for p in self.env.generator.parameters() if p.requires_grad]
+                # The surrogate carries gradients only for the parameters it names, so it names
+                # the strategy's own (loss weights, flip angle) beside the generator's.
+                owners = (self.env.generator, self.loss_computer, self._bloch_layer)
+                params = list(
+                    dict.fromkeys(p for m in owners for p in m.parameters() if p.requires_grad)
+                )
                 grad_physics = torch.autograd.grad(
                     loss_output.total, params, retain_graph=True, allow_unused=True
                 )
@@ -772,7 +777,6 @@ class DisentangledTrainingStrategy(
             x_a_flat = flatten(x_a_raw)
             x_b_flat = flatten(x_b_raw)
             target_flat = x_b_flat
-            paired = target_batch is not None
             n_rows = x_a_flat.shape[0]
             cls_rows = read_batch_field(batch, "contrast_idx")
             if isinstance(cls_rows, torch.Tensor):
@@ -800,16 +804,7 @@ class DisentangledTrainingStrategy(
                     rows["acquisition"] = {k: v[lo:hi] for k, v in row_acq.items()}
                 return rows
 
-            def _adapt(x: torch.Tensor) -> torch.Tensor:
-                if x.shape[1] == 2 and in_ch == 1:
-                    return x[:, 0:1, ...]
-                if x.shape[1] == 1 and in_ch == 3:
-                    return x.repeat(1, 3, 1, 1)
-                return x
-
-            def _decode(
-                x_in: torch.Tensor, lo: int, hi: int, x_style: torch.Tensor | None = None
-            ) -> torch.Tensor:
+            def _decode(x_in: torch.Tensor, lo: int, hi: int) -> torch.Tensor:
                 c_a = model.enc_c(x_in)
                 style_out = model.enc_s(x_in)
                 s_a = model.reparameterize(*style_out) if model.use_vae else style_out
@@ -823,13 +818,9 @@ class DisentangledTrainingStrategy(
                         (lambda: _chunk_batch(lo, hi)) if self._sequence_map else None,
                         None if subject_rows is None else subject_rows[lo:hi],
                     )
-                if x_style is not None:
-                    # The mapping training fits to x_b: decode(c_a, s_b), no class conditioning.
-                    out_b = model.enc_s(x_style)
-                    s_b = model.reparameterize(*out_b) if model.use_vae else out_b
-                    raw = model.decode_tissue(c_a, s_b)
-                else:
-                    raw = model.decode_tissue(c_a, model.condition_style(s_a, cls))
+                # The input's own style, as inference decodes; the target's would hand the
+                # graded image its answer.
+                raw = model.decode_tissue(c_a, model.condition_style(s_a, cls))
                 if isinstance(raw, dict):
                     return self._synthesize_via_bloch(raw, _chunk_batch(lo, hi), "a")
                 return raw
@@ -851,9 +842,7 @@ class DisentangledTrainingStrategy(
                         x_a_in = x_a_chunk.repeat(1, 3, 1, 1)
                     self._require_model_channels(x_a_in, in_ch)
 
-                    x_a_recon_chunk = _decode(
-                        x_a_in, i, end, _adapt(target_chunk) if paired else None
-                    )
+                    x_a_recon_chunk = _decode(x_a_in, i, end)
 
                     if i == 0:
                         self._last_visual_pred = x_a_recon_chunk.detach()
@@ -864,15 +853,13 @@ class DisentangledTrainingStrategy(
                         )
 
                     # Loss and metrics
-                    import torch.nn.functional as F
-
                     cur_target = target_chunk
                     if x_a_recon_chunk.shape[1] == 1 and target_chunk.shape[1] == 3:
                         cur_target = target_chunk[:, 1:2, ...]
                     elif x_a_recon_chunk.shape[1] == 1 and target_chunk.shape[1] == 2:
                         cur_target = target_chunk[:, 0:1, ...]
 
-                    loss = F.l1_loss(x_a_recon_chunk, cur_target)
+                    loss = shared_loss("l1")(x_a_recon_chunk, cur_target)
                     total_recon_loss += loss.detach() * (end - i)
                     chunks_count += end - i
 
@@ -891,7 +878,6 @@ class DisentangledTrainingStrategy(
                     metrics[k] = v / chunks_count if chunks_count > 0 else 0.0
             else:
                 # 4D case — process one sample at a time to avoid OOM
-                import torch.nn.functional as F
 
                 x_a, x_b = x_a_flat, x_b_flat
                 total_recon_loss, chunks_count, aggregated_metrics = 0.0, 0, {}
@@ -908,9 +894,7 @@ class DisentangledTrainingStrategy(
                     self._require_model_channels(x_a_in, in_ch)
 
                     # Validation runs in fp32 — Bloch synthesis FFT is unstable in fp16
-                    x_a_recon = _decode(
-                        x_a_in, i, i + 1, _adapt(x_b_slice) if paired else None
-                    )
+                    x_a_recon = _decode(x_a_in, i, i + 1)
 
                     # Guard against NaN from early unstable training
                     x_a_recon = torch.nan_to_num(x_a_recon, nan=0.0)
@@ -931,7 +915,7 @@ class DisentangledTrainingStrategy(
                         self._last_visual_pred = x_a_recon.detach()
                         self._last_visual_target = cur_target.detach()
 
-                    loss = F.l1_loss(x_a_recon, cur_target)
+                    loss = shared_loss("l1")(x_a_recon, cur_target)
                     total_recon_loss += loss.detach()
                     chunks_count += 1
 

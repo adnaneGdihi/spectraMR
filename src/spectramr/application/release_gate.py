@@ -11,7 +11,6 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
 
 from pydantic import ValidationError
 
@@ -20,14 +19,6 @@ from spectramr.application.forgetting_gate import forgetting_row
 from spectramr.application.verify_run_checks import Row, Status
 from spectramr.core.dispatch_snapshot import sha256_file
 from spectramr.exports.bench.report import load_bench_report
-
-
-class ReleaseReport(Protocol):
-    """One required report: its row name, its path under the campaign directory, its row."""
-
-    name: str
-    path: str
-    row_fn: Callable[[Path], Row]
 
 
 @dataclass(frozen=True)
@@ -194,7 +185,6 @@ __all__ = [
     "RELEASE_REPORT_PATHS",
     "RELEASE_ROW_NAMES",
     "RELEASE_SPECS",
-    "ReleaseReport",
     "ReportSpec",
     "bench_row",
     "release_exit_code",

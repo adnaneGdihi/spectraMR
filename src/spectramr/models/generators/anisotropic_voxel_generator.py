@@ -245,22 +245,3 @@ class AnisotropicVoxelGenerator(nn.Module, IGenerator):
     def get_parameter_count(self) -> int:
         """Get total number of parameters."""
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
-
-
-def create_anisotropic_voxel_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    base_channels: int = 64,
-    num_levels: int = 4,
-    anisotropic_factor: float = 5.0,
-    dropout: float = 0.1,
-) -> AnisotropicVoxelGenerator:
-    """Factory function for anisotropic voxel generator."""
-    return AnisotropicVoxelGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        base_channels=base_channels,
-        num_levels=num_levels,
-        anisotropic_factor=anisotropic_factor,
-        dropout=dropout,
-    )

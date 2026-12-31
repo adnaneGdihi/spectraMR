@@ -341,32 +341,8 @@ class HamiltonianNeuralField(nn.Module):
         return reg
 
 
-def create_hamiltonian_nf(
-    spatial_dim: int = 2,
-    hidden_dims: tuple[int, ...] = (64, 64, 64),
-    num_steps: int = 10,
-) -> HamiltonianNeuralField:
-    """Factory function for HNF.
-
-    Args:
-        spatial_dim: Number of spatial dimensions
-        hidden_dims: Hamiltonian MLP dimensions
-        num_steps: Integration steps
-
-    Returns:
-        Configured HNF model
-    """
-    return HamiltonianNeuralField(
-        spatial_dim=spatial_dim,
-        hidden_dims=hidden_dims,
-        dt=1.0 / num_steps,
-        num_steps=num_steps,
-    )
-
-
 __all__ = [
     "HamiltonianMLP",
     "HamiltonianNeuralField",
     "LeapfrogIntegrator",
-    "create_hamiltonian_nf",
 ]

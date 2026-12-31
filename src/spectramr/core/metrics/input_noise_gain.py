@@ -47,6 +47,17 @@ STEM = "ring_input_noise_gain"
 NEEDS: tuple[str, ...] = ("pred_kspace", "y_kspace", "mask", "heldout_a", "pred_alt")
 
 
+def gain_ring_sums(planes: list[Tensor], bins: Tensor) -> Tensor:
+    """``[len(planes), len(GAIN_RINGS)]`` batch sums of ``[B, H, W]`` planes over boolean ``bins``."""
+    batch, height, width = planes[0].shape
+    weights = bins.reshape(batch, -1).to(torch.float32)
+    features = torch.stack([p.reshape(batch, -1) for p in planes], dim=1) * weights[:, None, :]
+    # Centre to the dump column, the rest to GAIN_RINGS order; one GEMM against membership.
+    slot = (ring_partition(height, width, bins.device) - 1) % len(RING_PARTITION)
+    membership = torch.nn.functional.one_hot(slot, len(RING_PARTITION)).to(features.dtype)
+    return torch.matmul(features, membership)[:, :, : len(GAIN_RINGS)].sum(dim=0)
+
+
 def gain_statistics(
     prediction: Tensor, pred_alt: Tensor, y1: Tensor, y2: Tensor, mask: Tensor
 ) -> Tensor:
@@ -59,24 +70,12 @@ def gain_statistics(
             f"{STEM}: prediction {tuple(f1.shape)}, pred_alt {tuple(f2.shape)}, y_kspace "
             f"{tuple(a.shape)} and heldout_a {tuple(b.shape)} must share one layout."
         )
-    batch, _, height, width = b.shape
-    bins = (acquirable_bins(b) & _measured(mask, b)).reshape(batch, -1).to(torch.float32)
     dy, df = a - b, f1 - f2
-    features = (
-        torch.stack(
-            [
-                (df.conj() * dy).real.sum(dim=1).reshape(batch, -1),
-                (dy.real.square() + dy.imag.square()).sum(dim=1).reshape(batch, -1),
-            ],
-            dim=1,
-        )
-        * bins[:, None, :]
-    )
-    # Centre to the dump column, the rest to GAIN_RINGS order; one GEMM against membership.
-    slot = (ring_partition(height, width, b.device) - 1) % len(RING_PARTITION)
-    membership = torch.nn.functional.one_hot(slot, len(RING_PARTITION)).to(features.dtype)
-    sums = torch.matmul(features, membership)[:, :, : len(GAIN_RINGS)]
-    return sums.sum(dim=0)
+    planes = [
+        (df.conj() * dy).real.sum(dim=1),
+        (dy.real.square() + dy.imag.square()).sum(dim=1),
+    ]
+    return gain_ring_sums(planes, acquirable_bins(b) & _measured(mask, b))
 
 
 def _statistics(name: str, prediction: Tensor, ctx: MetricContext) -> Tensor:
@@ -158,6 +157,7 @@ __all__ = [
     "GAIN_RINGS",
     "INPUT_NOISE_GAIN_METRICS",
     "POOLED_GAIN",
+    "gain_ring_sums",
     "gain_statistics",
     "gain_sum_columns",
 ]

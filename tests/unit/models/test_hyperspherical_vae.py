@@ -76,3 +76,11 @@ def test_gradient_flow_into_mu_and_kappa():
     assert_gradient_flows(model, loss)
     assert model.mu_head.weight.grad is not None
     assert model.kappa_head.weight.grad is not None
+
+
+def test_forward_runs_under_autocast():
+    """The Dirichlet sampler has no half-precision kernel."""
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out = _model()(torch.rand(2, 1, 32, 32))
+    assert torch.isfinite(out["reconstruction"]).all()
+    assert out["kl_override"].dtype == torch.float32

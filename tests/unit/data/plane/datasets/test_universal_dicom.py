@@ -1,9 +1,6 @@
-"""Parity of the plane ``UniversalMRIDataset`` on the ``dicom`` route (``io_strategy="nifti"`` over
-DICOM files and series directories) with its owner on the native reader backend: per item the same
-keys in order, image classes, dtypes, shapes, bytes, affines and aliasing (bitwise) for series
-(raw, rescaled), paired and unpaired, in every precision mode. Where the owner raises (a sliced
-series; a single or legacy multi-frame file, which have no affine) the plane raises too, and another
-facade format is still refused by name."""
+"""The plane ``UniversalMRIDataset`` on the ``dicom`` route against pydicom: per item the pixels as
+``(x, y, z)`` and their place, for a series and a single file, raw and rescaled, paired and unpaired,
+a volume and a slice, in every precision mode. A file of another format is refused by name."""
 
 from __future__ import annotations
 
@@ -13,18 +10,12 @@ import numpy as np
 import pytest
 
 from spectramr.data.precision import PrecisionPlan, configure_precision
-from tests.unit.data.plane._frozen_twin import twin
-from tests.unit.data.plane.datasets.test_m4raw import assert_same_item
 from tests.unit.data.plane.datasets.test_universal import KW
 from tests.utils.pydicom_oracle import require_pydicom
 
 plane_mod = pytest.importorskip("spectramr.data.plane.datasets.universal", exc_type=ImportError)
 require_pydicom()
 from spectramr_io.testing.dicom import ds, write, write_series  # noqa: E402
-
-owner_mod = twin(__name__, "spectramr.data.datasets.universal_dataset")
-
-pytestmark = pytest.mark.differential
 
 
 @pytest.fixture(autouse=True)
@@ -52,9 +43,24 @@ def _kw(paired: bool = False) -> dict:
     return {**KW, "io_strategy": "nifti", "paired_io_strategy": "nifti" if paired else None}
 
 
-def _pair(recs, paired: bool = False):
-    owner = owner_mod.UniversalMRIDataset(recs, **_kw(paired))
-    return owner, plane_mod.UniversalMRIDataset(recs, **_kw(paired), route="dicom")
+def _dataset(recs, paired: bool = False):
+    return plane_mod.UniversalMRIDataset(recs, **_kw(paired), route="dicom")
+
+
+def _by_pydicom(path: str) -> tuple[np.ndarray, np.ndarray]:
+    """``(x, y, z)`` of an axial series and its RAS affine, from each slice's own elements."""
+    pydicom = require_pydicom()
+    files = [Path(path)] if Path(path).is_file() else list(Path(path).iterdir())
+    slices = sorted(
+        (pydicom.dcmread(f) for f in files), key=lambda s: float(s.ImagePositionPatient[2])
+    )
+    x = np.stack([s.pixel_array * float(s.get("RescaleSlope", 1)) for s in slices], -1)
+    origin = [float(v) for v in slices[0].ImagePositionPatient]
+    dy, dx = (float(v) for v in slices[0].PixelSpacing)
+    step = float(slices[1].ImagePositionPatient[2]) - origin[2] if len(slices) > 1 else 3.0
+    lps = np.diag([dx, dy, step, 1.0])
+    lps[:3, 3] = origin
+    return x.transpose(1, 0, 2), np.diag([-1.0, -1.0, 1.0, 1.0]) @ lps
 
 
 def _nifti(tmp_path) -> str:
@@ -63,44 +69,49 @@ def _nifti(tmp_path) -> str:
     return _nii(tmp_path / "a.nii", (5, 6, 4), np.float32, None, 0)
 
 
+def _check(image, path: str, z: slice = slice(None)) -> None:
+    want, affine = _by_pydicom(path)
+    np.testing.assert_allclose(image.data[0].double().numpy(), want[..., z], rtol=1e-3)
+    np.testing.assert_allclose(image.affine, affine, atol=1e-6)
+
+
 @pytest.mark.parametrize("mode", ["single", "double", "half", "header"])
 @pytest.mark.parametrize("paired", [False, True])
-def test_items_match_the_owner(tmp_path, mode, paired):
+def test_items_hold_the_voxels_and_the_place_the_files_state(tmp_path, mode, paired):
     configure_precision(PrecisionPlan(mode=mode))
     paths = _series(tmp_path)
     recs = [
         {"primary_path": p, "contrast": "T1", **({"target_path": paths[1 - n]} if paired else {})}
         for n, p in enumerate(paths)
     ]
-    want, got = _pair(recs, paired)
+    got = _dataset(recs, paired)
     assert got._core.family == "dicom_series"
-    assert len(got) == len(want) == 2
-    for i in range(len(want)):
-        assert_same_item(got[i], want[i], exact=True)
+    assert len(got) == 2
+    for i, path in enumerate(paths):
+        _check(got[i]["input"], path)
+        if paired:
+            _check(got[i]["target"], paths[1 - i])
 
 
-def test_a_sliced_series_is_refused_by_the_reader_on_both_paths(tmp_path):
-    # NiftiStrategy peeks only a NIfTI header for its rank, so a series directory reaches the
-    # reader's selector refusal on the owner's path as on the plane's.
-    recs = [{"primary_path": _series(tmp_path)[0], "contrast": "T1", "slice_index": 1}]
-    want, got = _pair(recs)
-    for side in (want, got):
-        with pytest.raises(ValueError, match=r"a DICOM series selector indexes \(slice, row, col\)"):
-            side[0]
+def test_a_slice_is_one_of_the_last_axis_with_the_affine_of_its_volume(tmp_path):
+    path = _series(tmp_path)[0]
+    image = _dataset([{"primary_path": path, "contrast": "T1", "slice_index": 1}])[0]["input"]
+    assert image.data.shape == (1, 6, 5, 1)
+    _check(image, path, slice(1, 2))
 
 
-@pytest.mark.parametrize("frames", [1, 3])
-def test_a_file_without_an_affine_is_refused_where_the_owner_raises(tmp_path, frames):
-    # The reader gives a single slice or a legacy multi-frame file no affine.
+def test_a_single_file_is_a_volume_of_one_slice(tmp_path):
     path = tmp_path / "one.dcm"
-    shape = (5, 6) if frames == 1 else (frames, 5, 6)
-    data = np.random.default_rng(0).integers(0, 900, shape)
-    write(path, data.astype(np.uint16), instance=1, **GEOMETRY)
-    want, got = _pair([{"primary_path": str(path), "contrast": "T1"}])
-    with pytest.raises(ValueError, match=r"Affine shape must be \(4, 4\)"):
-        want[0]
-    with pytest.raises(NotImplementedError, match="has no affine"):
-        got[0]
+    data = np.random.default_rng(0).integers(0, 900, (5, 6)).astype(np.uint16)
+    write(path, data, instance=1, **GEOMETRY, SliceThickness=ds(3.0))
+    _check(_dataset([{"primary_path": str(path), "contrast": "T1"}])[0]["input"], str(path))
+
+
+def test_a_file_that_does_not_state_its_place_is_refused(tmp_path):
+    path = tmp_path / "one.dcm"
+    write(path, np.zeros((5, 6), np.uint16), instance=1)
+    with pytest.raises((ValueError, NotImplementedError), match=r"position|orientation|geometry|affine"):
+        _dataset([{"primary_path": str(path), "contrast": "T1"}])[0]
 
 
 DICOM_REFUSED = r"the file '[^']+' under dataset_type='nifti', which reads only \.nii and \.nii\.gz"

@@ -119,13 +119,18 @@ class CoilMapSource:
         kspace_reps: Sequence[torch.Tensor],
         *,
         slice_index: int | None = None,
+        missing: str | None = None,
     ) -> tuple[torch.Tensor, str]:
         """``(maps, source)`` for the group ``file_id`` belongs to.
 
         ``kspace_reps`` are the loaded repetitions (the input first); their
         shape is what the file must describe, and they are the estimate's data.
-        ``source`` is ``"file:<path>"`` or ``"estimated"``.
+        ``source`` is ``"file:<path>"`` or ``"estimated"``. ``missing`` replaces
+        the declared policy for this group alone.
         """
+        missing = self.missing if missing is None else missing
+        if missing not in VALID_MISSING_POLICIES:
+            raise ValueError(f"missing={missing!r}; valid: {sorted(VALID_MISSING_POLICIES)}.")
         path = map_path(self.root, file_id)
         expect = tuple(kspace_reps[0].shape) if kspace_reps else ()
         if len(expect) == 3:
@@ -139,7 +144,7 @@ class CoilMapSource:
                 recipe=self.recipe,
             )
             return maps, f"file:{path}"
-        if self.missing == "raise":
+        if missing == "raise":
             raise FileNotFoundError(
                 f"no precomputed coil maps at {path} and data.coil_maps_missing is 'raise'. "
                 "Run scripts/precompute_m4raw_coil_maps.py, or declare "

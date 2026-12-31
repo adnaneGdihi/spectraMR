@@ -69,6 +69,12 @@ class RiemannianDiffusionQMap(nn.Module):
         layers.append(nn.Linear(hidden, 3))
         self.net = nn.Sequential(*layers)
         self.manifold = BlochRelaxationManifold()
+        # The forward kernel perturbs each axis by sqrt(t) times its cache_bounds span, so the
+        # network works in those units: M0 is about 1 and T1 about 1000, and the regressed
+        # tangent grows as span / sqrt(t).
+        bounds = torch.tensor(self.manifold.cache_bounds, dtype=torch.float32)
+        self.register_buffer("axis_low", bounds[:, 0], persistent=False)
+        self.register_buffer("axis_span", bounds[:, 1] - bounds[:, 0], persistent=False)
 
     def forward(
         self,
@@ -90,12 +96,13 @@ class RiemannianDiffusionQMap(nn.Module):
         """
         if t.dim() == 0:
             t = t.expand(theta_t.shape[0])
-        t_emb = self.time_embed(t)
-        if cond is None:
-            inputs = torch.cat([theta_t, t_emb], dim=-1)
-        else:
-            inputs = torch.cat([theta_t, t_emb, cond], dim=-1)
-        raw = self.net(inputs)
+        # t lies in [0, 1]; the embedding frequencies are spaced for a 1000-step clock.
+        t_emb = self.time_embed(1000.0 * t)
+        parts = [(theta_t - self.axis_low) / self.axis_span, t_emb]  # ty: ignore[unsupported-operator]
+        if cond is not None:
+            parts.append(cond)
+        scale = self.axis_span / t.clamp_min(1e-6).sqrt().unsqueeze(-1)  # ty: ignore[unsupported-operator]
+        raw = self.net(torch.cat(parts, dim=-1)) * scale
         return self.manifold.project_tangent(theta_t, raw)
 
 

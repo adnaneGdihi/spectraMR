@@ -21,11 +21,13 @@ import numpy as np
 import pandas as pd
 
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure
+from spectramr.infrastructure.reporting.palette import DENSITY, REFERENCE
 from spectramr.infrastructure.reporting.plotters._comparison_helpers import (
-    _format_metric_str,
     add_image_panel,
     add_residual_histogram,
     add_residual_panel,
+    case_scores,
+    write_scores,
 )
 from spectramr.infrastructure.reporting.style import save_plot, use_default_style
 
@@ -64,12 +66,12 @@ def make(
     use_default_style()
     # Cases from saved PNG pairs carry no input, and the loader refuses to invent one.
     has_input = all("input" in case for case in cases)
-    col_titles = (["input contrast"] if has_input else []) + [
+    col_titles = (["input"] if has_input else []) + [
         "synthesised",
-        "real target",
-        "residual (synth \u2212 real)",
-        "residual histogram",
-        "joint histogram",
+        "real",
+        "synth \u2212 real",
+        "residuals",
+        "joint density",
     ]
     off = len(col_titles) - 5
     n_rows = len(cases)
@@ -78,15 +80,18 @@ def make(
     fig, axes = plt.subplots(
         n_rows,
         n_cols,
-        figsize=(n_cols * col_w, n_rows * row_h),
+        figsize=(n_cols * col_w * 0.8, n_rows * row_h * 0.85),
         squeeze=False,
-        gridspec_kw={"wspace": 0.22, "hspace": 0.20},
+        layout="constrained",
     )
 
+    scores = []
     for r, case in enumerate(cases):
         pred = np.asarray(case["pred"]).squeeze().astype(float)
         target = np.asarray(case["target"]).squeeze().astype(float)
         row_label = case.get("name")
+        mi = _mutual_information(target, pred)
+        scores.append({"case": row_label or r, **case_scores(pred, target), "mutual_info": mi})
 
         if has_input:
             add_image_panel(
@@ -99,7 +104,6 @@ def make(
             axes[r][off],
             pred,
             title=col_titles[off] if r == 0 else None,
-            metric_str=_format_metric_str(pred, target),
             row_label=None if has_input else row_label,
         )
         add_image_panel(
@@ -120,7 +124,7 @@ def make(
             abs_max=abs_max,
             title=col_titles[off + 3] if r == 0 else None,
         )
-        # Joint histogram of (target, pred) intensities with MI annotation
+        # Joint histogram of (target, pred) intensities (their mutual information goes to the scores file)
         ax = axes[r][off + 4]
         h, _, _ = np.histogram2d(
             target.ravel(),
@@ -129,34 +133,22 @@ def make(
             range=[[0, 1], [0, 1]],
         )
         ax.imshow(
-            np.log1p(h.T),
+            np.ma.masked_equal(np.log1p(h.T), 0),
             origin="lower",
             extent=(0, 1, 0, 1),
-            cmap="viridis",
+            cmap=DENSITY,
             aspect="equal",
             interpolation="nearest",
         )
-        ax.plot([0, 1], [0, 1], "--", color="white", linewidth=0.8, alpha=0.7)
-        mi = _mutual_information(target, pred)
-        ax.text(
-            0.04,
-            0.95,
-            f"MI={mi:.3f}",
-            transform=ax.transAxes,
-            ha="left",
-            va="top",
-            fontsize=7,
-            color="white",
-            bbox=dict(
-                facecolor="black", edgecolor="none", alpha=0.55, pad=1.5, boxstyle="round,pad=0.2"
-            ),
-        )
-        ax.set_xlabel("real intensity", fontsize=7)
-        ax.set_ylabel("synth intensity", fontsize=7)
-        ax.tick_params(labelsize=6)
+        ax.plot([0, 1], [0, 1], "--", color=REFERENCE, linewidth=0.7)
+        ax.set_xlabel("real")
+        ax.set_ylabel("synthesised")
+        ax.set_xticks([0, 1])
+        ax.set_yticks([0, 1])
         if r == 0:
-            ax.set_title(col_titles[off + 4], fontsize=8)
+            ax.set_title(col_titles[off + 4])
 
+    write_scores(out_path, scores)
     if metadata is not None:
         stamp_figure(fig, metadata)
     return save_plot(fig, out_path, formats=formats, dpi=dpi, metadata=metadata)

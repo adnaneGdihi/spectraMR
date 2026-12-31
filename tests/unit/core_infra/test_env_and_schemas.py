@@ -11,7 +11,6 @@ from spectramr.config.settings import TrainingSettings
 from spectramr.infrastructure.config.env_resolver import (
     resolve_cache_root,
     resolve_data_root,
-    resolve_device,
 )
 
 
@@ -66,29 +65,6 @@ class TestEnvResolver:
             root = resolve_cache_root()
             assert root == explicit_cache
             assert root.exists()
-
-    def test_resolve_device_default(self):
-        """The unset default is `auto`, NOT `cpu`.
-
-        Asserting "cpu" here pinned the silent CPU fallback that non-negotiable
-        9b exists to forbid: a heavy pipeline must reach an accelerator or RAISE.
-        `auto` is what lets `resolve_compute_device` make that decision; a
-        hardcoded "cpu" default would preempt it and is the behaviour that once
-        let a GPU-less node run ~100x slower and still report success.
-        """
-        assert resolve_device() == "auto"
-
-    @pytest.mark.parametrize("device_str", ["cuda", "cpu", "auto", "CUDA", "AuTo"])
-    def test_resolve_device_valid(self, device_str):
-        """Test valid device overrides."""
-        with patch.dict(os.environ, {"SPECTRAMR_DEVICE": device_str}):
-            assert resolve_device() == device_str.lower()
-
-    def test_resolve_device_invalid(self):
-        """Test invalid device raises ValueError."""
-        with patch.dict(os.environ, {"SPECTRAMR_DEVICE": "tpu"}):
-            with pytest.raises(ValueError, match="Invalid device 'tpu'"):
-                resolve_device()
 
 
 class TestTrainingSettings:

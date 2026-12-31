@@ -314,16 +314,8 @@ def test_motion_block_rejects_values_its_own_schema_forbids():
 # Acceleration: does the knob survive the schema and change the physics?
 # --------------------------------------------------------------------------
 #
-# AccelerationConfigSchema is extra="ignore". A knob it does not declare is
-# dropped at load with no error, no warning and no provenance trace, so the
-# runtime silently falls back to a default. acceleration.min_center_fraction
-# was dropped exactly that way: 47 arms carried the #534 ladder fix in YAML,
-# the process plumbing was correct, the CI gate was green, and every arm still
-# ran a ladder that topped out at 12.2x instead of the declared 32x.
-#
-# Acceptance would not have caught it (extra="ignore" accepts anything) and a
-# read-tracer would not either (nothing was there to read). Only building the
-# degradation operator twice and comparing the realised ladder catches it.
+# A knob that loads and does not reach the process leaves the ladder at its default.
+# Only building the degradation operator twice and comparing the realised ladder shows it.
 
 EXP11_ACCELERATION = {
     "acceleration_type": "equispaced",

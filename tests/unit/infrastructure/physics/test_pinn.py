@@ -171,6 +171,30 @@ def test_pinn_module_zero_loss_on_constant_field() -> None:
     assert interior_mse < 1e-10
 
 
+@pytest.mark.parametrize("name", ["wave_equation", "maxwell_regularizer"])
+def test_a_complex_field_is_penalised_on_both_parts(name: str) -> None:
+    """The loss of a complex field is real and is the sum over its two parts."""
+    torch.manual_seed(0)
+    u = torch.randn(2, 3, 8, 8, dtype=torch.complex64, requires_grad=True)
+    module = PINNModule(get_pde(name))
+    loss = module(u)
+    assert not loss.is_complex()
+    assert loss.item() == pytest.approx((module(u.real) + module(u.imag)).item(), rel=1e-5)
+    loss.backward()
+    assert torch.isfinite(u.grad.abs()).all()  # ty: ignore[missing-union-attribute]
+
+
+def test_bloch_equation_reads_its_maps_from_the_batch_context() -> None:
+    pde = BlochEquation()
+    u = torch.rand(1, 1, 4, 4)
+    maps = {"pd": torch.ones_like(u), "t1": 900 * torch.ones_like(u), "t2": 80 * torch.ones_like(u)}
+    expected = pde.compute_residual(u, torch.cat(list(maps.values()), dim=1))
+    assert torch.equal(pde.compute_residual(u, {"lr": u, **maps}), expected)  # ty: ignore[invalid-argument-type]
+    del maps["t2"]
+    with pytest.raises(ValueError, match="t2"):
+        PINNModule(pde)(u, maps)
+
+
 # ---------------------------------------------------------------------------
 # get_pde factory
 # ---------------------------------------------------------------------------

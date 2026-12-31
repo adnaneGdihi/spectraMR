@@ -9,6 +9,7 @@ from torch import nn
 from spectramr.config.schemas.enums import TrainingModeTypes
 from spectramr.infrastructure.checkpoint_ops.types import OperationContext
 from spectramr.infrastructure.inference.base_inference_strategy import BaseInferenceStrategy
+from spectramr.models.blocks.kan_layer import KANLayer
 
 
 def task(n: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -129,3 +130,20 @@ class GraphStrategy(BaseInferenceStrategy):
 
     def postprocess_output(self, output_tensor, **kwargs):
         return output_tensor
+
+
+def kan_pair() -> tuple[nn.Module, nn.Module, torch.Tensor]:
+    """One smooth function on two knot grids, the second over half the range, and inputs in both."""
+    torch.manual_seed(0)
+    first = nn.Sequential(KANLayer(4, 1, grid_size=8))
+    ramp = torch.linspace(0.0, 2.0, first[0].spline_weight.shape[-1])
+    first[0].spline_weight.data = torch.sin(ramp + torch.rand(1, 4, 1))
+    second, x = copy.deepcopy(first), 0.9 * torch.rand(4000, 4)
+    second[0].update_grid_from_samples(x)
+    return first, second, x
+
+
+def assert_draws(model: nn.Module, state: dict, x: torch.Tensor, want: torch.Tensor) -> None:
+    model.load_state_dict(state)
+    with torch.no_grad():
+        assert (model(x) - want).abs().max() < 1e-3 * want.std()

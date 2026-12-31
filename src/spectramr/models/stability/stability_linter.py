@@ -663,22 +663,6 @@ def run_stability_analysis(
         return error_report
 
 
-# Convenience function for quick stability check
-def quick_stability_check(model: nn.Module, model_type: str) -> float:
-    """Quick stability check returning only the score.
-
-    Args:
-        model: PyTorch model to check
-        model_type: Type/name of the model
-
-    Returns:
-        Stability score (0-100)
-
-    """
-    report = run_stability_analysis(model, model_type, save_report=False)
-    return report.get("stability_score", 0)
-
-
 if __name__ == "__main__":
     # Example usage
     from torch import nn

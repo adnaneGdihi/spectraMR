@@ -9,7 +9,8 @@ from spectramr.infrastructure.optimization.tto import TestTimeOptimizer
 from spectramr.infrastructure.optimization.tto.physics_regularizer import DEFAULT_LAMBDA_SPARSITY
 from spectramr.infrastructure.physics.fft_ops import ifft2c
 from spectramr.models.child_slots import ChildSlot
-from spectramr.models.factories.child_builder import build_child
+from spectramr.models.construction.child_builder import build_child
+from spectramr.models.registry import register_model
 
 
 def _checked(value, name, types, minimum=None):
@@ -21,6 +22,7 @@ def _checked(value, name, types, minimum=None):
     return value
 
 
+@register_model(name="pggs_pipeline", training_mode="reconstruction")
 class PGGSReconstructionPipeline(nn.Module):
     """
     Physics-Guaranteed Generative Splatting (PGGS) Reconstruction Pipeline.

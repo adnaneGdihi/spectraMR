@@ -154,13 +154,17 @@ class _MambaEncoder(GradCheckpointingMixin, nn.Module):
                 for _ in range(num_layers)
             ]
         )
+        # Mamba's gate multiplies its input by itself, so without a norm before each layer a
+        # mostly empty slice overflows within the stack.
+        self.pre_norms = nn.ModuleList(nn.LayerNorm(d_model) for _ in range(num_layers))
         self.norm = nn.LayerNorm(d_model)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Process [B, L, D] sequence through Mamba stack with residuals."""
         ckpt = self._checkpointing_active()
-        for layer in self.layers:
-            x = x + (checkpoint(layer, x, use_reentrant=False) if ckpt else layer(x))
+        for norm, layer in zip(self.pre_norms, self.layers, strict=True):
+            h = norm(x)
+            x = x + (checkpoint(layer, h, use_reentrant=False) if ckpt else layer(h))
         return self.norm(x)
 
 

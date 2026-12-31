@@ -22,6 +22,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.utils._pytree import tree_flatten
 
+from spectramr.infrastructure.distributed.collective_forward import wanted_by_any_rank
 from spectramr.infrastructure.distributed.spatial.conv import (
     SpatialConv3d,
     SpatialConvTranspose3d,
@@ -164,12 +165,6 @@ def _compare(
     return SpatialReport(worst, split)
 
 
-def _any_rank(failures: list[str], group: Any, device: torch.device) -> bool:
-    flag = torch.tensor([float(bool(failures))], device=device)
-    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
-    return bool(flag.item())
-
-
 def _widen(t: torch.Tensor) -> torch.Tensor:
     if t.is_complex():
         return t.to(torch.complex128)
@@ -248,14 +243,15 @@ def check_spatial_equivalence(
     tensors = [*model.parameters(), *model.buffers()]
     device = tensors[0].device if tensors else torch.device("cpu")
     failures, report = _run_gate(reference, model, sample_shape, group, device, atol, rtol, seed)
-    if _any_rank(failures, group, device):
+    if wanted_by_any_rank(bool(failures), device, group):
         # A float32 rounding difference at a ReLU or max-pool tie moves a whole gradient entry.
         # float64 removes the ties and keeps every real disagreement.
         with _in_double(reference), _in_double(model):
             wide, report = _run_gate(
                 reference, model, sample_shape, group, device, atol, rtol, seed, torch.float64
             )
-        if _any_rank(wide, group, device):  # the first pass names the cause in the model's own dtype
+        # The first pass names the cause in the model's own dtype.
+        if wanted_by_any_rank(bool(wide), device, group):
             raise SpatialEquivalenceError(
                 "the depth-split model does not reproduce the unsplit one"
                 + (": " + "; ".join(failures[:5]) if failures else " on another rank")

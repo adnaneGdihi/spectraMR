@@ -52,6 +52,7 @@ PER_SAMPLE_CONTEXT_FIELDS: frozenset[str] = frozenset(
         "foreground_mask",
         "ensemble_std",
         "pred_alt",
+        "pred_null_guide",
         "alt_kspace",
         "heldout_a",
         "heldout_b",
@@ -60,11 +61,19 @@ PER_SAMPLE_CONTEXT_FIELDS: frozenset[str] = frozenset(
         "residual_free",
         "residual_gate",
         "model_input",
+        "bold_design",
+        "bold_amplitude",
+        "bold_activation",
+        "bold_te_s",
+        "series_target",
+        "series_regions",
+        "series_offsets_ppm",
+        "series_b1_ut",
     }
 )
 #: ``MetricContext`` fields that describe the acquisition, not a sample: shared as they are.
 SHARED_CONTEXT_FIELDS: frozenset[str] = frozenset(
-    {"acceleration", "acq_params", "nr_params", "signal_domain"}
+    {"acceleration", "acq_params", "nr_params", "signal_domain", "flow_masks_move"}
 )
 
 

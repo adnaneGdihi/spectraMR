@@ -25,14 +25,20 @@ def auxiliary_loss_keys(generator: nn.Module | None) -> frozenset[str]:
     return frozenset(keys) if keys else frozenset()
 
 
-def fold_auxiliary_losses(
-    generator: nn.Module | None, total: torch.Tensor, losses: dict[str, torch.Tensor]
-) -> torch.Tensor:
-    """Add the generator's weighted auxiliary terms to ``total`` and record each."""
+def collect_auxiliary_losses(generator: nn.Module | None) -> dict[str, torch.Tensor]:
+    """The generator's weighted auxiliary terms of its last forward; any later one replaces them."""
     collect = getattr(unwrap_model(generator), "auxiliary_losses", None)
-    if not callable(collect):
-        return total
-    for key, term in collect().items():
+    return dict(collect()) if callable(collect) else {}
+
+
+def fold_auxiliary_losses(
+    generator: nn.Module | None,
+    total: torch.Tensor,
+    losses: dict[str, torch.Tensor],
+    terms: Mapping[str, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Add the generator's auxiliary terms, or ``terms`` collected earlier, and record each."""
+    for key, term in (collect_auxiliary_losses(generator) if terms is None else terms).items():
         losses[key] = term.detach()
         report_weighted_terms({key: (term, 1.0)})  # the generator returns them weighted
         total = total + term
@@ -67,4 +73,9 @@ def corrupted_input_metrics(
     return out
 
 
-__all__ = ["auxiliary_loss_keys", "corrupted_input_metrics", "fold_auxiliary_losses"]
+__all__ = [
+    "auxiliary_loss_keys",
+    "collect_auxiliary_losses",
+    "corrupted_input_metrics",
+    "fold_auxiliary_losses",
+]

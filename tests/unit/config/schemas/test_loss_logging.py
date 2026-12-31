@@ -79,13 +79,11 @@ def test_reader_less_legacy_fields_are_silently_ignored() -> None:
     """Fields removed in 2026-05 that genuinely have no reader don't raise.
 
     They stay undeclared on purpose: declaring an unread knob is pitfall #15,
-    and ``extra='ignore'`` is what keeps the ~417 arms still setting ``enabled``
-    loadable while that corpus debt is paid down.
+    and ``DEAD_KEYS`` keeps the arms that still set them loadable.
     """
     cfg = LossLoggingConfigSchema(
         enabled=False,
         include_metrics=True,
-        compute_psnr=True,
     )
 
     assert cfg.frequency == 1

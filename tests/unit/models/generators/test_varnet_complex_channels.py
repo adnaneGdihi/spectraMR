@@ -62,3 +62,60 @@ def test_varnet_rejects_odd_channel_count() -> None:
     # downstream; the explicit check inside ComplexAwareBlock catches it.
     with pytest.raises(ValueError, match="even in_c / out_c"):
         VariationalNetworkGenerator(in_channels=1, out_channels=1)
+
+
+def _undersampled_square() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """A 32 x 32 image, its zero-filled input, its interleaved k-space and its mask."""
+    from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+
+    image = torch.zeros(1, 2, 32, 32)
+    image[:, 0, 8:24, 8:24] = 1.0
+    mask = torch.zeros(1, 1, 32, 32)
+    mask[..., ::4] = 1.0
+    mask[..., 14:18] = 1.0
+    kspace = fft2c(torch.complex(image[:, :1], image[:, 1:])) * mask
+    zero_filled = ifft2c(kspace)
+    return (
+        image,
+        torch.cat([zero_filled.real, zero_filled.imag], dim=1),
+        torch.cat([kspace.real, kspace.imag], dim=1),
+        mask,
+    )
+
+
+def _varnet(**kwargs):
+    from spectramr.models.generators.unrolled_reconstruction_generator import (
+        VariationalNetworkGenerator,
+    )
+
+    torch.manual_seed(0)
+    return VariationalNetworkGenerator(in_channels=2, out_channels=2, num_stages=2, **kwargs)
+
+
+def test_varnet_estimate_and_measurement_share_one_scale() -> None:
+    """The input was divided by 100 x its RMS and the measurement was not."""
+    _, x, y, mask = _undersampled_square()
+    model = _varnet(features=16).eval()
+    with torch.no_grad():
+        out = model(x, kspace_measured=y, mask=mask)
+        scaled = model(7.0 * x, kspace_measured=7.0 * y, mask=mask)
+    assert torch.allclose(scaled, 7.0 * out, rtol=1e-4, atol=1e-5)
+
+
+def test_varnet_stages_can_fill_in_the_unsampled_lines() -> None:
+    """Steps of 0.001 on a gradient clamped at 5 left the network at its zero-filled input."""
+    image, x, y, mask = _undersampled_square()
+    model = _varnet(features=16)
+    optimizer = torch.optim.Adam(model.parameters(), lr=3e-3)
+    for _ in range(150):
+        optimizer.zero_grad()
+        loss = (model(x, kspace_measured=y, mask=mask) - image).square().mean()
+        loss.backward()
+        optimizer.step()
+    assert loss.item() < 0.5 * (x - image).square().mean().item()
+
+
+def test_varnet_builds_the_declared_width() -> None:
+    """``features`` was accepted and every stage was built 16 complex channels wide."""
+    count = [sum(p.numel() for p in _varnet(features=f).parameters()) for f in (16, 32)]
+    assert count[1] > 2 * count[0]

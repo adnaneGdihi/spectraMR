@@ -122,6 +122,9 @@ class PMAVarNet(nn.Module):
         num_cascades: Number of unrolled iterations (K).
     """
 
+    #: ``in_channels`` counts complex images, so the audit expects one per virtual coil, not two.
+    counts_complex_coils = True
+
     def __init__(
         self,
         in_channels: int = 1,

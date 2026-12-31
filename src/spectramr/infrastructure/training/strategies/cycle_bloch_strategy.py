@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -6,11 +7,11 @@ import torch.nn as nn
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
-from spectramr.infrastructure.training.step_io import accepts_step_io
+from spectramr.infrastructure.training.step_io import TrainingStepInput, accepts_step_io
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.cycle_bloch_critic import resolve_critic
 from spectramr.infrastructure.training.strategies.cycle_bloch_objective import (
+    PairedAndAnchoredLosses,
     resolve_segmenter,
     split_image_losses,
 )
@@ -19,9 +20,9 @@ from spectramr.infrastructure.training.strategies.cycle_bloch_physics import (
     ParameterEstimator,
     build_backward,
 )
-from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
-from spectramr.infrastructure.training.strategies.loss_folding_apply import (
-    fold_builder_image_losses,
+from spectramr.infrastructure.training.strategies.loss_folding import (
+    declared_loss_weights,
+    scheduled_overrides,
 )
 from spectramr.infrastructure.training.strategies.mixins.adversarial import set_critic_trainable
 from spectramr.infrastructure.training.strategies.mixins.reconstruction import _as_aux_mapping
@@ -30,8 +31,24 @@ from spectramr.models.losses.gan_loss_library import gradient_penalty_loss
 from spectramr.models.losses.registry import create_loss
 from spectramr.models.losses.static_weight import static_loss_weight
 
+from .engine import (
+    DeclaredLossComputer,
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
+)
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term
 
-class CycleBlochStrategy(BaseTrainingStrategy):
+
+def _made(ctx: StepContext) -> list[torch.Tensor]:
+    """``[maps, simulated ULF image, measured ULF image]`` of this step."""
+    return ctx.prediction.intermediates
+
+
+class CycleBlochStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Cycle-consistent physics training for realistic anatomically-faithful synthesis.
 
     Ensures generated high-field MRI images are not only visually plausible but also
@@ -234,6 +251,17 @@ class CycleBlochStrategy(BaseTrainingStrategy):
             segmenter_backend=segmenter_backend,
         )
         self._configure_critic(_gan_cfg)
+        self._configure_cycle_weights(cb_cfg)
+
+    def _configure_cycle_weights(self, cfg: Any) -> None:
+        """Refuse the image/parameter cycle weights, which this class does not read."""
+        if cfg is not None and (
+            cfg.image_cycle_weight is not None or cfg.param_cycle_weight is not None
+        ):
+            raise ValueError(
+                "training.cycle_bloch.image_cycle_weight/param_cycle_weight are read only by "
+                "cycle_bloch_digital_twin."
+            )
 
     def _configure_critic(self, gan_cfg: Any) -> None:
         """Resolve losses.gan into the adversarial loss both closures use."""
@@ -286,17 +314,28 @@ class CycleBlochStrategy(BaseTrainingStrategy):
 
         return get_adapter("rss_coils_to_magnitude")()(x)
 
-    def _physics_cycle(
-        self, fake_hf: torch.Tensor, contrast_id: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """HF -> (PD, T1, T2[, B1+]) -> simulated ULF, and the B1+ TV penalty (0 when off)."""
-        self._get_estimator(fake_hf)
-        tissue_maps = self.call_owned("estimator", fake_hf)
-        pd, t1, t2 = tissue_maps[:, 0:1], tissue_maps[:, 1:2], tissue_maps[:, 2:3]
-        b1 = tissue_maps[:, 3:4] if self._estimate_b1 else None
-        rec_ulf = self._render_ulf(pd, t1, t2, b1, contrast_id)
-        loss_b1_tv = self._b1_tv(b1) if b1 is not None else fake_hf.new_zeros(())
-        return rec_ulf, loss_b1_tv
+    def _estimate_maps(self, image: torch.Tensor) -> torch.Tensor:
+        """Image -> (PD, T1, T2[, B1+]) maps from the owned estimator."""
+        self._get_estimator(image)
+        return self.call_owned("estimator", image)
+
+    def _render_maps(
+        self, maps: torch.Tensor, contrast_id: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """(PD, T1, T2[, B1+]) maps -> simulated ULF."""
+        pd, t1, t2 = maps[:, 0:1], maps[:, 1:2], maps[:, 2:3]
+        b1 = maps[:, 3:4] if self._estimate_b1 else None
+        return self._render_ulf(pd, t1, t2, b1, contrast_id)
+
+    def _extra_cycle_terms(
+        self,
+        maps: torch.Tensor,
+        rec_ulf: torch.Tensor,
+        real_ulf_target: torch.Tensor,
+        contrast_id: torch.Tensor | None,
+    ) -> dict[str, torch.Tensor]:
+        """Already-weighted generator terms a subclass adds to the cycle."""
+        return {}
 
     def _get_estimator(self, x: torch.Tensor) -> ParameterEstimator:
         """Lazily create ParameterEstimator matching actual generator output channels.
@@ -337,34 +376,63 @@ class CycleBlochStrategy(BaseTrainingStrategy):
         if saved is not None and self.estimator is None:
             self._build_estimator(int(saved["net.0.weight"].shape[1]), self.device)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute Cycle-Bloch losses.
-
-        Args:
-            input_batch: Ultra-low-field input [B, C, H, W]
-            target_batch: High-field target (optional) [B, C, H, W]
-            epoch: Current epoch number
-            **kwargs: Additional arguments
-
-        Returns:
-            Dictionary with loss components:
-                - 'total': Total generator loss
-                - 'gan': Adversarial loss
-                - 'cycle': Cycle-physics loss
-        """
-        discriminator = self.env.discriminator
-        if discriminator is None:
-            raise ValueError("CycleBlochStrategy requires a discriminator.")
-        total, components = self._generator_objective(
-            input_batch, target_batch, discriminator, kwargs.get("contrast_id")
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            Term("gan", self._adversarial, self.lambda_adv),
+            Term(
+                "cycle",
+                lambda ctx: self.criterion_cycle(
+                    _made(ctx)[1], _made(ctx)[2]
+                ),
+                self.lambda_cycle,
+            ),
+            Term("loss_b1_tv", self._b1_smoothness, self._b1_tv_weight),
         )
-        return {"g_total_loss": total, **components}
+
+    def _adversarial(self, ctx: StepContext) -> torch.Tensor:
+        return self.critic.compute_generator_loss(self.env.discriminator(ctx.graded.pred))
+
+    def _b1_smoothness(self, ctx: StepContext) -> torch.Tensor:
+        maps = _made(ctx)[0]
+        return self._b1_tv(maps[:, 3:4]) if self._estimate_b1 else maps.new_zeros(())
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        if self.env.discriminator is None:
+            raise ValueError("CycleBlochStrategy requires a discriminator.")
+        contrast_id = step.extras.get("contrast_id")
+        return PreparedInputs(
+            step.input_batch, batch_context={"target": step.target_batch, "contrast_id": contrast_id}
+        )
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """The HF image; ``intermediates`` is its maps, their render and the measured image."""
+        contrast_id = prepared.batch_context["contrast_id"]
+        fake_hf = self.env.generator(prepared.model_input)
+        maps = self._estimate_maps(fake_hf)
+        rendered = self._render_maps(maps, contrast_id)
+        simulated, measured = self._cycle_pair(rendered, prepared.model_input)
+        return Prediction(
+            fake_hf,
+            intermediates=[maps, simulated, measured],
+            auxiliary=self._extra_cycle_terms(maps, rendered, measured, contrast_id),
+        )
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        pair = super()._step_pair(step, prepared, prediction)
+        return replace(pair, kwargs={"measured_image": prediction.intermediates[2]})
+
+    def _step_computer(
+        self, terms: tuple[LossTerm, ...]
+    ) -> tuple[DeclaredLossComputer, dict[str, Any]]:
+        if self._image_losses is None:
+            self._image_losses = split_image_losses(
+                getattr(self.env, "losses", None), self._image_loss_weights, self._segmenter
+            )
+        paired, anchored = self._image_losses
+        fold = PairedAndAnchoredLosses(self._weight_table, scheduled_overrides(self), anchored)
+        return fold, paired
 
     def _cycle_pair(
         self, rec_ulf: torch.Tensor, real_ulf: torch.Tensor
@@ -390,54 +458,6 @@ class CycleBlochStrategy(BaseTrainingStrategy):
         raw HF target; the declared ``pre_loss_target`` belongs to the cycle's measured ULF."""
         return input_batch, target_batch
 
-    def _generator_objective(
-        self,
-        real_ulf: torch.Tensor,
-        target_hf: torch.Tensor | None,
-        discriminator: nn.Module,
-        contrast_id: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Adversarial + cycle-physics + B1+ TV + the declared image losses."""
-        fake_hf = self.env.generator(real_ulf)
-        rec_ulf, loss_b1_tv = self._physics_cycle(fake_hf, contrast_id)
-        loss_gan = self.critic.compute_generator_loss(discriminator(fake_hf))
-        rec_ulf_target, real_ulf_target = self._cycle_pair(rec_ulf, real_ulf)
-        loss_cycle = self.criterion_cycle(rec_ulf_target, real_ulf_target)
-        total = (
-            (self.lambda_adv * loss_gan)
-            + (self.lambda_cycle * loss_cycle)
-            + (self._b1_tv_weight * loss_b1_tv)
-        )
-        components: dict[str, torch.Tensor] = {
-            "gan": loss_gan,
-            "cycle": loss_cycle,
-            "loss_b1_tv": loss_b1_tv,
-        }
-        if self._image_losses is None:
-            self._image_losses = split_image_losses(
-                getattr(self.env, "losses", None), self._image_loss_weights, self._segmenter
-            )
-        paired, anchored = self._image_losses
-        sched = getattr(getattr(self, "loop_state", None), "loss_weight_overrides", None) or {}
-        if paired and target_hf is None:
-            raise ValueError(
-                f"losses.image_losses {sorted(paired)} compare against the HF target, "
-                "but this batch has none."
-            )
-        for losses, anchor in ((paired, target_hf), (anchored, real_ulf_target)):
-            aux = fold_builder_image_losses(
-                losses,
-                self._weight_table,
-                sched,
-                fake_hf,
-                anchor,
-                components,
-                inline_managed=self.inline_losses,
-                iteration=resolve_loop_iteration(self),
-            )
-            if aux is not None:
-                total = total + aux
-        return total, components
 
     @accepts_step_io
     def train_step(
@@ -529,9 +549,10 @@ class CycleBlochStrategy(BaseTrainingStrategy):
             # Else this backward fills ``critic.grad``, which survives to the critic's update
             # when gradients accumulate.
             set_critic_trainable(discriminator, False)
-            total_loss_g, components = self._generator_objective(
-                real_ulf, target_hf, discriminator, contrast_id
+            components = self._compute_losses_impl(
+                real_ulf, target_hf, epoch, contrast_id=contrast_id, iteration=iteration
             )
+            total_loss_g = components.pop("g_total_loss")
 
             losses_dict.update(
                 {

@@ -30,7 +30,12 @@ from spectramr.infrastructure.physics.qsm import (
     tkd_dipole_inversion,
     vsharp_background_removal,
 )
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.elementary import shared_loss
+from spectramr.models.losses.standard_losses import mean_squared_gradient
 
+from .engine import LossTerm
+from .engine.terms import ValueTerm
 from .reconstruction import ReconstructionTrainingStrategy
 
 logger = logging.getLogger(__name__)
@@ -81,9 +86,7 @@ class QSMPipelineStrategy(ReconstructionTrainingStrategy):
 
     @staticmethod
     def _isotropic_tv(x: torch.Tensor) -> torch.Tensor:
-        gx = x[..., 1:, :] - x[..., :-1, :]
-        gy = x[..., :, 1:] - x[..., :, :-1]
-        return gx.pow(2).mean() + gy.pow(2).mean()
+        return mean_squared_gradient(x)
 
     def run_pipeline(self, batch: Any) -> dict[str, torch.Tensor]:
         """Execute the four-stage pipeline; returns intermediate tensors."""
@@ -125,25 +128,14 @@ class QSMPipelineStrategy(ReconstructionTrainingStrategy):
         out["chi"] = chi
         return out
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
-        # See TODO/audit/smoke_audit_20260516.md §F6.
-        base = super()._compute_losses_impl(
-            input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
-        )
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """The susceptibility prior, and an L1 term for each stage the batch has a reference for."""
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
+        step, terms = super()._plan_step(step)
         if batch is None or isinstance(batch, torch.Tensor):
-            return base
-        # No silent fallback (pitfall #10): a failure inside the differentiable
-        # QSM pipeline must propagate so audit/smoke fail loudly, instead of
-        # masking the error behind a constant, grad-free
-        # ``loss_qsm_pipeline_error`` that silently degrades QSM to a no-op recon.
+            return step, terms
         stages = self.run_pipeline(batch)
         if not stages:
             raise ValueError(
@@ -152,31 +144,20 @@ class QSMPipelineStrategy(ReconstructionTrainingStrategy):
                 "silently skipped."
             )
 
-        chi_target = batch.get("chi_target")
-        chi_loss = stages["chi"].new_zeros(())
-        if chi_target is not None:
-            chi_loss = self.lambda_chi * (stages["chi"] - chi_target).abs().mean()
-            base["loss_chi"] = chi_loss
-
-        tv = self.lambda_tv * self._isotropic_tv(stages["chi"])
-        base["loss_chi_tv"] = tv
-
-        # Per-stage references (optional)
-        for stage, weight, key in [
-            ("field_map", self.lambda_field, "field_target"),
-            ("unwrapped", self.lambda_unwrap, "unwrapped_target"),
-            ("background_removed", self.lambda_background, "background_target"),
-        ]:
+        def fidelity(stage: str, weight: float, key: str) -> list[LossTerm]:
             ref = batch.get(key)
-            if ref is not None and stage in stages:
-                base[f"loss_{stage}"] = weight * (stages[stage] - ref).abs().mean()
+            if ref is None:
+                return []
+            return [
+                ValueTerm(f"loss_{stage}", lambda _: shared_loss("l1")(stages[stage], ref), weight)
+            ]
 
-        for total_key in ("loss_total", "g_total_loss"):
-            if total_key in base:
-                add = chi_loss + tv
-                for stage in ("field_map", "unwrapped", "background_removed"):
-                    if f"loss_{stage}" in base:
-                        add = add + base[f"loss_{stage}"]
-                base[total_key] = base[total_key] + add
-                break
-        return base
+        tv = ValueTerm("loss_chi_tv", lambda _: self._isotropic_tv(stages["chi"]), self.lambda_tv)
+        return step, (
+            *terms,
+            *fidelity("chi", self.lambda_chi, "chi_target"),
+            tv,
+            *fidelity("field_map", self.lambda_field, "field_target"),
+            *fidelity("unwrapped", self.lambda_unwrap, "unwrapped_target"),
+            *fidelity("background_removed", self.lambda_background, "background_target"),
+        )

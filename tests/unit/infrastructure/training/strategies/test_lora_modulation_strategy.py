@@ -10,14 +10,17 @@ import torch
 from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.lora_modulation_strategy import (
     LoRAModulationStrategy,
-    compute_lora_modulation_loss,
 )
 from spectramr.models.generators.lora_modulation_net import LoRAModulationNet
-from tests.utils.weight_table_stub import weight_table
+from tests.unit.infrastructure.training.strategies._inline_step import inline_step, inline_strategy
 
 
 def _net() -> LoRAModulationNet:
     return LoRAModulationNet(width=24, num_blocks=2, lora_rank=4)
+
+
+def _strategy(model) -> LoRAModulationStrategy:
+    return inline_strategy(LoRAModulationStrategy, model, {"l1": 1.0})
 
 
 def _batch() -> dict:
@@ -30,9 +33,9 @@ def _batch() -> dict:
 
 
 def test_loss_keys_and_finite() -> None:
-    out = compute_lora_modulation_loss(_net(), _batch())
-    assert {"loss_total", "loss_l1"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = inline_step(_strategy(_net()), _batch())
+    assert {"g_total_loss", "loss_l1"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 @pytest.mark.parametrize("lora_rank", [0, 4])
@@ -47,13 +50,13 @@ def test_loss_reduces(lora_rank: int) -> None:
     out = None
     for _ in range(50):
         opt.zero_grad(set_to_none=True)
-        out = compute_lora_modulation_loss(m, batch)
-        out["loss_total"].backward()
+        out = inline_step(_strategy(m), batch)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_field_sensitivity_monitor_separates_arms() -> None:
@@ -89,28 +92,10 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     from spectramr.data.batch_types import BatchAdapter
 
     tb = BatchAdapter.from_dict(_batch())
-    strat = object.__new__(LoRAModulationStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._lm_lambda_l1 = 1.0
-    strat._loss_weight_table = weight_table({"l1": strat._lm_lambda_l1})
-    out = strat._compute_losses_impl(input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
-    assert torch.isfinite(out["loss_total"])
-
-
-def test_compute_losses_rejects_tensor_batch() -> None:
-    import pytest
-
-    strat = object.__new__(LoRAModulationStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._lm_lambda_l1 = 1.0
-    strat._loss_weight_table = weight_table({"l1": strat._lm_lambda_l1})
-    with pytest.raises(ValueError, match="mapping batch"):
-        strat._compute_losses_impl(
-            input_batch=torch.rand(2, 1, 16, 16), target_batch=torch.rand(2, 1, 16, 16),
-            epoch=0, batch=torch.rand(2, 1, 16, 16),
-        )
+    out = _strategy(_net())._compute_losses_impl(
+        input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
+    )
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_validation_forward_in_unit_range_uses_both_fields() -> None:

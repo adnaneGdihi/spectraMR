@@ -54,6 +54,7 @@ UNEVALUATED_AT_VALIDATION: Mapping[str, str] = MappingProxyType(
         "deep_supervision": "reads the intermediate predictions of the training forward",
         "tall_locality": "reads the traversal of the last generator forward (per chunk)",
         "generator_auxiliary": "reads auxiliary_losses() of the last generator forward (per chunk)",
+        "unit_gain": "needs one more generator forward; read change_gain instead",
     }
 )
 
@@ -91,8 +92,8 @@ def declared_unevaluated_terms(strategy: Any) -> tuple[str, ...]:
     """The names in ``UNEVALUATED_AT_VALIDATION`` this arm declares, so ``val_loss`` is stamped as reduced."""
     declared: list[str] = []
     losses = getattr(getattr(strategy, "env", None), "losses", None) or {}
-    if any(canonical_loss_name(n) == "deep_supervision" for n in losses):
-        declared.append("deep_supervision")
+    names = {canonical_loss_name(n) for n in losses}
+    declared.extend(n for n in UNEVALUATED_AT_VALIDATION if n in names)
     tall = getattr(getattr(strategy.config, "training", None), "tall_sr", None)
     if tall is not None and tall.lambda_locality > 0:
         declared.append("tall_locality")

@@ -39,8 +39,20 @@ GOLDEN = GOLDEN_ROOT / "data_schema" / "data_structure.json"
 MODULE = "spectramr.config.schemas.data"
 SCHEMA_HASHED = ("DataConfigSchema", "DatasetSourceSchema")
 PICKLED = {"default": {}, "m4raw": {"dataset_type": "m4raw", "source": {"root": "/tmp"}}}
-VARIANTS = ("2d_slices", "2d_full", "3d_patches", "3d_full", "2d", "3d", "3d_volumetric", "slices",
-    "patches", "volume", "full", "2D_Slices")
+VARIANTS = (
+    "2d_slices",
+    "2d_full",
+    "3d_patches",
+    "3d_full",
+    "2d",
+    "3d",
+    "3d_volumetric",
+    "slices",
+    "patches",
+    "volume",
+    "full",
+    "2D_Slices",
+)
 
 
 def _facade() -> Any:
@@ -131,9 +143,9 @@ def _live_classes() -> dict[str, type[BaseModel]]:
     return {n: c for n, c in vars(mod).items() if _is_schema(c, mod)}
 
 
-def test_the_fifty_four_classes_are_all_still_exposed(expected) -> None:
+def test_every_class_is_still_exposed(expected) -> None:
     assert sorted(_live_classes()) == sorted(expected["classes"]), REGEN_HINT
-    assert len(expected["classes"]) == 54  # +PrecisionConfigSchema, +LayoutCheckConfigSchema
+    assert len(expected["classes"]) == 217  # 55, the scanner_twin schemas, five of data.mixed
 
 
 def test_structure_of_every_class_matches_golden(expected) -> None:
@@ -157,10 +169,11 @@ def test_data_config_field_and_validator_order_is_exact(expected) -> None:
 
     want = expected["classes"]["DataConfigSchema"]
     got = structure_of(DataConfigSchema)
-    # 84: +nufft_backend; earlier: +groups (D12), +precision, +layout_check, -use_async_dataloader.
-    assert got["fields"] == want["fields"] and len(got["fields"]) == 84, REGEN_HINT
+    # 88: +scan_import; earlier: +mixed, +scanner_twin, +solver_items, +nufft_backend, +groups (D12), +precision, +layout_check, -use_async_dataloader.
+    assert got["fields"] == want["fields"] and len(got["fields"]) == 88, REGEN_HINT
     assert got["model_validators"] == want["model_validators"], REGEN_HINT
-    assert got["model_validators"][:2] == [
+    assert got["model_validators"][:3] == [
+        ["_refuse_unknown_keys", "before"],  # listed first, so it runs last
         ["_reject_renamed", "before"],
         ["migrate_legacy_sizes", "before"],
     ]

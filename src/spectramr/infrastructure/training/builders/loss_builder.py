@@ -25,9 +25,14 @@ from spectramr.models.losses.build_set import (  # noqa: F401
     declared_names_in,
 )
 from spectramr.models.losses.entry_kwargs import reject_unroutable_kwargs
-from spectramr.models.losses.registry import create_loss, get_loss_capabilities
+from spectramr.models.losses.registry import (
+    LossRegistry,
+    create_loss,
+    get_loss_capabilities,
+    is_registered,
+)
 from spectramr.models.losses.static_weight import static_loss_weight
-from spectramr.models.losses.weights import listed_entry_kwargs
+from spectramr.models.losses.weights import canonical_loss_name, listed_entry_kwargs
 
 from .base import Builder
 
@@ -381,6 +386,7 @@ class LossBuilder(Builder):
             # Resolve mapped names and load parameters
             reg_name = registry_map.get(cfg_name, cfg_name)
             kwargs = kwargs_map.get(reg_name, {})
+            self._refuse_strategy_only(reg_name)
 
             try:
                 loss_fn = create_loss(reg_name, **kwargs).to(self._device, non_blocking=True)
@@ -401,6 +407,15 @@ class LossBuilder(Builder):
                 logger.info("Created Deep Supervision loss")
             except Exception as e:
                 raise ConfigurationError(f"Failed to create Deep Supervision loss: {e}") from e
+
+    @staticmethod
+    def _refuse_strategy_only(name: str) -> None:
+        """Raise for a term only a strategy can call: its arguments are not (prediction, target)."""
+        if LossRegistry.is_strategy_only(name):
+            raise ConfigurationError(
+                f"Loss '{name}' is another strategy's own term; the strategy of this arm does "
+                "not compute it."
+            )
 
     def _schema_loss_kwargs(self) -> dict[str, Any]:
         """Per-loss constructor kwargs declared on the loss SCHEMA (not per-entry).
@@ -543,6 +558,7 @@ class LossBuilder(Builder):
                 kwargs: Extra kwargs for the loss constructor.
                 bridge_mode: One of 'none', 'ifft_magnitude', 'ifft_complex'.
             """
+            self._refuse_strategy_only(name)
             try:
                 loss_fn = create_loss(name, **kwargs).to(self._device, non_blocking=True)
 
@@ -674,7 +690,7 @@ class LossBuilder(Builder):
                 )
 
                 reject_kwargs_ignored_by_inline_strategy(
-                    self._strategy_class(), component.name, component.kwargs
+                    self._strategy_class(), component.name, component.kwargs, self._config
                 )
             merged = {
                 **schema_kwargs.get(component.name, {}),
@@ -705,9 +721,23 @@ class LossBuilder(Builder):
                         "module would be built and the other term would silently vanish. "
                         "Keep each name in one domain list."
                     )
+                if self._computed_by_strategy(component.name):
+                    logger.info(f"{component.name}: computed inline by the strategy, not built.")
+                    continue
                 _create_and_register(
                     component.name, component.weight, _merged(component), bridge_mode
                 )
+
+    def _computed_by_strategy(self, name: str) -> bool:
+        """The strategy owns ``name`` inline and the builder has no module to make for it."""
+        from spectramr.infrastructure.training.strategies.loss_folding import inline_losses_for
+
+        if canonical_loss_name(name) in self._required_losses():
+            return True
+        if is_registered(name) and not LossRegistry.is_strategy_only(name):
+            return False
+        inline = inline_losses_for(self._strategy_class(), self._config) or frozenset()
+        return canonical_loss_name(name) in inline
 
     def _listed_composite_modules(self) -> dict[str, nn.Module]:
         """The list-built ``ssim``/``ms_ssim``/``lpips`` modules, unwrapped from their Fourier bridge.
@@ -905,6 +935,29 @@ class LossBuilder(Builder):
 
         return TrainingStrategyFactory().get_strategy_class(self._config)
 
+    def _named_strategy(self) -> type | None:
+        """The arm's strategy, or None when it names none; the factory refuses that arm."""
+        try:
+            return self._strategy_class()
+        except (ConfigurationError, ValueError):
+            return None
+
+    def _required_losses(self) -> dict[str, str]:
+        """The losses the strategy builds and weighs itself, so the builder makes no second copy."""
+        from spectramr.infrastructure.training.strategies.required_losses import required_losses_for
+
+        strategy_cls = self._named_strategy()
+        return {} if strategy_cls is None else required_losses_for(strategy_cls, self._config)
+
+    def _refuse_undeclared_objective(self) -> None:
+        """Raise when the strategy trains on a loss the arm does not declare."""
+        from spectramr.infrastructure.training.strategies.required_losses import (
+            refuse_missing_required_losses,
+        )
+
+        if (strategy_cls := self._named_strategy()) is not None:
+            refuse_missing_required_losses(strategy_cls, self._config)
+
     def validate(self) -> "LossBuilder":
         """Refuse an empty loss stack unless the strategy declares it owns the objective.
 
@@ -919,6 +972,7 @@ class LossBuilder(Builder):
             ConfigurationError: nothing was built and the strategy has not declared
                 inline ownership, or it could not be resolved to ask.
         """
+        self._refuse_undeclared_objective()
         if not self._losses:
             from spectramr.infrastructure.training.strategies.loss_folding import (
                 declares_inline_objective,
@@ -940,6 +994,10 @@ class LossBuilder(Builder):
                 )
                 return self
 
+            if self._trains_nothing(strategy_cls):
+                logger.info("Loss validation passed with an empty stack: the model is a solver.")
+                return self
+
             raise ConfigurationError(
                 f"No losses were built by LossBuilder and {strategy_cls.__name__} does not "
                 "declare that it computes its objective inline. Training cannot proceed. "
@@ -949,6 +1007,18 @@ class LossBuilder(Builder):
             )
         logger.info(f"Loss validation passed ({len(self._losses)} losses created)")
         return self
+
+    def _trains_nothing(self, strategy_cls: type) -> bool:
+        """The strategy hands its model a measurement and the model holds no parameters."""
+        from spectramr.core.parameter_free import class_is_parameter_free
+        from spectramr.models.registry import MODEL_REGISTRY, get_model_class
+
+        name = getattr(getattr(self._config, "model", None), "model_type", None)
+        return (
+            getattr(strategy_cls, "trains_nothing_for_a_solver", False) is True
+            and name in MODEL_REGISTRY
+            and class_is_parameter_free(get_model_class(name))
+        )
 
     def _kspace_is_log_scaled(self) -> bool:
         """Whether the arm's k-space reaches the losses ``log1p``-compressed.

@@ -4,11 +4,10 @@ This module defines the schema for meta-learning experiments, specifically
 Model-Agnostic Meta-Learning (MAML) and its variants.
 """
 
-from typing import Any, Literal
+from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
-from ..data import DataConfigSchema
 from ..loss import ReconstructionLossesConfig
 
 
@@ -39,45 +38,6 @@ class MetaLearningObjectivesConfig(BaseModel):
         default_factory=ReconstructionLossesConfig,
         description="Reconstruction losses",
     )
-
-
-class MetaLearningDataConfig(DataConfigSchema):
-    """Data configuration for meta-learning."""
-
-    model_config = {
-        "protected_namespaces": (),
-        "extra": "ignore",  # Allow extra fields
-        "frozen": True,
-    }
-
-    dataset_type: str = Field(default="meta_learning")
-
-    # Meta-learning specific fields
-    task_config: dict[str, Any] = Field(
-        default_factory=dict,
-        description="Configuration for task sampling (e.g., acceleration factors)",
-    )
-    support_size: int = Field(
-        default=4,
-        ge=1,
-        description="Number of support examples per task",
-    )
-    query_size: int = Field(
-        default=4,
-        ge=1,
-        description="Number of query examples per task",
-    )
-    tasks_per_epoch: int = Field(
-        default=100,
-        ge=1,
-        description="Number of tasks to sample per epoch",
-    )
-
-    @field_validator("dataset_type")
-    @classmethod
-    def validate_dataset_type(cls, value: str) -> str:
-        # Allow meta_learning and other types
-        return value
 
 
 class AdaptationConfig(BaseModel):
@@ -129,7 +89,7 @@ class MetaLearningModelConfig(BaseModel):
 
     model_config = {
         "protected_namespaces": (),
-        "extra": "ignore",  # Allow extra fields for base model config
+        "extra": "forbid",
         "frozen": True,
     }
 

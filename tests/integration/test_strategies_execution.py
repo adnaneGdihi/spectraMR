@@ -62,7 +62,6 @@ class TestStrategyExecution:
                 "in_channels": 2,
                 "out_channels": 2,
                 "base_channels": 8,  # Minimal channels
-                "num_res_units": 1,
                 "spatial_dims": 2,
             },
             "data": {

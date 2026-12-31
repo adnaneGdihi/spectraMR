@@ -269,3 +269,58 @@ class TestFourierShiftCorrectionKnob:
             shifted.delta_x.fill_(0.3)
             assert torch.allclose(uncorrected(x), zero(x), atol=1e-6)
             assert not torch.allclose(uncorrected(x), shifted(x), atol=1e-4)
+
+
+def test_marker_psf_of_an_unblurred_marker_is_a_unit_transfer_function() -> None:
+    from spectramr.models.generators.vf_proof_blocks import _extract_marker_psf
+
+    marker = torch.zeros(1, 1, 32, 32, dtype=torch.complex64)
+    marker[..., 16, 16] = 1.0
+    assert torch.allclose(_extract_marker_psf(marker, marker).abs(), torch.ones(1, 1, 32, 32), atol=1e-3)
+
+
+def _corner_marker(dy: float, dx: float, n: int = 64) -> torch.Tensor:
+    y, x = torch.arange(n).view(-1, 1), torch.arange(n).view(1, -1)
+    peaks = [(8, 8), (8, 56), (56, 8), (56, 56)]
+    image = sum(torch.exp(-((y - a - dy) ** 2 + (x - b - dx) ** 2) / 8.0) for a, b in peaks)
+    return image[None, None].to(torch.complex64)  # ty: ignore[not-subscriptable]
+
+
+@pytest.mark.parametrize("shift", [(0.0, 0.0), (2.0, 3.0), (-3.4, 1.7)])
+def test_marker_shift_is_recovered_beyond_one_pixel_and_next_to_anatomy(shift) -> None:
+    from spectramr.models.generators.vf_proof_blocks import _extract_shift_from_marker
+
+    anatomy = torch.zeros(1, 1, 64, 64)
+    anatomy[..., 22:42, 22:42] = torch.rand(20, 20)
+    dx, dy = _extract_shift_from_marker(_corner_marker(*shift) + anatomy, _corner_marker(0.0, 0.0))
+    assert dy.item() == pytest.approx(-shift[0], abs=0.02)
+    assert dx.item() == pytest.approx(-shift[1], abs=0.02)
+
+
+def test_marker_psf_does_not_read_the_anatomy() -> None:
+    from spectramr.models.generators.vf_proof_blocks import _extract_marker_psf
+
+    anatomy = torch.zeros(1, 1, 64, 64)
+    anatomy[..., 22:42, 22:42] = torch.rand(20, 20)
+    marker = _corner_marker(0.0, 0.0)
+    assert torch.allclose(
+        _extract_marker_psf(marker + anatomy, marker), _extract_marker_psf(marker, marker), atol=1e-3
+    )
+
+
+def _cross_marker(n: int = 64) -> torch.Tensor:
+    image = torch.zeros(1, 1, n, n, dtype=torch.complex64)
+    image[..., 8, 4:13] = 1.0
+    image[..., 4:13, 8] = 1.0
+    return image
+
+
+@pytest.mark.parametrize("marker", [_corner_marker(0.0, 0.0), _cross_marker()], ids=["gaussian", "cross"])
+def test_marker_psf_of_a_band_limited_marker_has_unit_dc_gain_and_never_amplifies(marker) -> None:
+    from spectramr.models.generators.vf_proof_blocks import _extract_marker_psf
+
+    torch.manual_seed(0)
+    noisy = marker + 0.01 * torch.randn(1, 1, 64, 64, dtype=torch.complex64)
+    gain = _extract_marker_psf(noisy, marker).abs()
+    assert gain[0, 0, 32, 32].item() == pytest.approx(1.0, abs=1e-3)
+    assert gain.max().item() <= 1.0 + 1e-5

@@ -47,6 +47,9 @@ PLANE_SOURCES: dict[str, PlaneSource] = {
     "preprocessed": PlaneSource("preprocessed"),
     # The family that reads one input, one target and one set of coil maps per record.
     "noncartesian_samples": PlaneSource("preprocessed"),
+    # The shell reads every array its record names through ``data.readers`` and builds no index; the
+    # plan names the family that serves files as they are.
+    "solver_items": PlaneSource("preprocessed"),
     "bids_paired": _volume("images"),
     "png_paired": PlaneSource("png_paired"),
     "field_ref": _volume("images"),

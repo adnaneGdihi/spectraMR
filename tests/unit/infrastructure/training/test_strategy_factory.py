@@ -221,3 +221,9 @@ class TestStrategyBlockRefusal:
     @pytest.mark.parametrize(("sc", "tm"), [("calibrated_qmap", None), (None, "calibrated_qmap")])
     def test_the_block_under_its_strategy_resolves(self, sc, tm) -> None:
         assert self._resolve(sc, tm).__name__ == "CalibratedQMapStrategy"
+
+
+def test_the_course_forecast_has_no_strategy_class_of_its_own() -> None:
+    from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+
+    assert "course_forecast" not in TrainingStrategyFactory.STRATEGY_CLASS_PATHS

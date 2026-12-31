@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 import torch
@@ -369,7 +370,7 @@ def test_run_quality_matching_fits_and_writes_for_a_literal_target(tmp_path):
 
     result = run_quality_matching(cfg, hq)
 
-    assert result.chain.axes == ("t2star_blur",)
+    assert cast(Any, result.chain).axes == ("t2star_blur",)
     assert result.gap_closed >= cfg.min_gap_closed
     # The artifact is the arm's deliverable; if it is absent the run produced nothing.
     assert (tmp_path / "calibration.yaml").exists()
@@ -427,7 +428,8 @@ def test_match_spacing_raises_when_no_header_is_reachable():
         run_quality_matching(cfg, torch.rand(1, 64, 64))
 
 
-def test_match_spacing_imposes_the_grid_and_records_both_spacings(tmp_path):
+@pytest.mark.parametrize("how", [{}, {"method": "kspace", "apodization": 0.5}])
+def test_match_spacing_imposes_the_grid_and_records_both_spacings(tmp_path, how):
     """MECHANISM-FIRES for the geometric half.
 
     The header says 1 mm in-plane; the target says 2 mm. The fit must run on a
@@ -453,7 +455,7 @@ def test_match_spacing_imposes_the_grid_and_records_both_spacings(tmp_path):
     # AFTER the grid is imposed. Hardcoding a number risks an unreachable target,
     # which the DegenerateFitError guard would rightly refuse -- masking whether
     # the geometry fired.
-    on_grid = resample_to_spacing(hq, (5.0, 1.0, 1.0), (5.0, 2.0, 2.0))
+    on_grid = resample_to_spacing(hq, (5.0, 1.0, 1.0), (5.0, 2.0, 2.0), **how)
     # A literal target lives in the normalised unit: the fit volume is put at p99 = 1.
     on_grid = normalise_intensity(on_grid, 99.0)
     truth = DegradationChain([ChainLink("t2star_blur", 0.5)])
@@ -472,12 +474,14 @@ def test_match_spacing_imposes_the_grid_and_records_both_spacings(tmp_path):
         },
         max_evals=60,
         match_spacing=True,
+        spacing_resample=how,
         synthesise=False,
         output_dir=str(tmp_path),
     )
     run_quality_matching(cfg, hq, hq_header=_HEADER)
 
     doc = yaml.safe_load((tmp_path / "calibration.yaml").read_text())
+    assert doc["fit_policy"]["spacing_resample"] == (how or {"method": "area"})
     assert doc["source_spacing_mm"] == [5.0, 1.0, 1.0]
     assert doc["spacing_mm"] == [5.0, 2.0, 2.0]
 
@@ -1321,7 +1325,7 @@ def _explicit_manifest(tmp_path, n=3):
 def _explicit_cfg(tmp_path, manifest, **kw):
     from spectramr.config.schemas.training.quality_matching import QualityMatchingConfig
 
-    base = {
+    base: dict[str, Any] = {
         "axes": ["complex_gaussian"],
         "target": {
             "source": "cohort",
@@ -1510,8 +1514,6 @@ def test_a_degenerate_lowest_residual_seed_falls_back_to_an_accepted_one(tmp_pat
 
 
 def test_the_scoring_pass_reads_each_held_out_volume_once(monkeypatch):
-    from typing import Any
-
     from spectramr.data import reference_volume
     from spectramr.infrastructure.training.strategies.quality_matching_strategy import (
         _paired_agreement_over,
@@ -1526,7 +1528,9 @@ def test_the_scoring_pass_reads_each_held_out_volume_once(monkeypatch):
 
     monkeypatch.setattr(reference_volume, "load_reference_volume", load)
     chain = DegradationChain([ChainLink("complex_gaussian", 0.42)])
-    kw: dict[str, Any] = {"seed": 1, "dst_spacing_mm": None, "intensity_percentile": 99.0}
+    kw: dict[str, Any] = {
+        "seed": 1, "dst_spacing_mm": None, "resample": {}, "intensity_percentile": 99.0
+    }
     undegraded, degraded = _paired_agreement_over((None, chain), [("hq", "lq")], **kw)
     assert sorted(reads) == ["hq", "lq"]
     assert undegraded != degraded

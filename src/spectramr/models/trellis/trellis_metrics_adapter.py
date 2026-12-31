@@ -116,17 +116,3 @@ class TrellisMetricsAdapter:
         """Return metrics as a dictionary optionally namespaced with prefix."""
 
         return self.compute(prediction, target).as_dict(prefix)
-
-
-def compute_trellis_metrics(
-    prediction: Tensor,
-    target: Tensor,
-    *,
-    device: str | torch.device = "cpu",
-    data_range: float | None = None,
-    prefix: str | None = None,
-) -> dict[str, float]:
-    """Convenience helper mirroring the adapter interface."""
-
-    adapter = TrellisMetricsAdapter(device=device, data_range=data_range)
-    return adapter.summarize(prediction, target, prefix=prefix)

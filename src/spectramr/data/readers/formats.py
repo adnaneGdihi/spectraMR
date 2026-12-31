@@ -13,7 +13,11 @@ import os
 import stat
 from pathlib import Path
 
+import numpy as np
+
 from spectramr.data.readers import headers, native
+from spectramr.data.readers.dicom_volumes import dicom_places
+from spectramr.data.readers.records import Place
 from spectramr.data.readers.registry import register_reader
 
 HDF5_SIGNATURE = b"\x89HDF\r\n\x1a\n"
@@ -53,11 +57,27 @@ def sniff_nifti(path: Path) -> bool:
     return head[344:348] in _NIFTI1_MAGICS or head[4:8] in _NIFTI2_MAGICS
 
 
+def nifti_places(path: Path) -> dict[str | None, Place | None]:
+    header = headers.nifti_header(path)[0]
+    return {None: (tuple(header.shape), np.asarray(header.affine, dtype=np.float64))}
+
+
 def sniff_nrrd(path: Path) -> bool:
     if not path.is_file():
         return False
     with open(path, "rb") as fh:
         return fh.read(4) == b"NRRD"
+
+
+def sniff_bruker(path: Path) -> bool:
+    """A ParaVision experiment folder (it holds ``acqp``), its ``fid`` or its ``rawdata.*``."""
+    if path.is_dir():
+        return (path / "acqp").is_file()
+    return path.name == "fid" or path.name.startswith("rawdata.")
+
+
+def sniff_bruker_2dseq(path: Path) -> bool:
+    return path.name == "2dseq"
 
 
 def is_ismrmrd_container(path: Path) -> bool:
@@ -90,9 +110,13 @@ def _sniff(path: str, ino: int, mtime_ns: int, size: int) -> bool:
     return has(path, "data") and has(path, "xml")
 
 
-register_reader("dicom", extensions=(".dcm", ".dicom"), sniff=sniff_dicom, takes_float_dtype=True)(
-    native.read_dicom
-)
+register_reader(
+    "dicom",
+    extensions=(".dcm", ".dicom"),
+    sniff=sniff_dicom,
+    takes_float_dtype=True,
+    places=dicom_places,
+)(native.read_dicom)
 register_reader(
     "hdf5",
     extensions=(".h5", ".hdf5", ".mrd"),
@@ -114,9 +138,17 @@ register_reader(
     sniff=sniff_nifti,
     headers=headers.nifti_header,
     takes_float_dtype=True,
+    places=nifti_places,
 )(native.read_nifti)
 register_reader("metaimage", extensions=(".mha", ".mhd"))(native.read_metaimage)
 register_reader("nrrd", extensions=(".nrrd", ".nhdr"), sniff=sniff_nrrd)(native.read_nrrd)
 register_reader("gipl", extensions=(".gipl", ".gipl.gz"))(native.read_gipl)
+register_reader("bruker", sniff=sniff_bruker)(native.read_bruker)
+register_reader("bruker_2dseq", sniff=sniff_bruker_2dseq, takes_float_dtype=True)(
+    native.read_bruker_2dseq
+)
+register_reader("philips", extensions=(".list", ".data"))(native.read_philips)
+register_reader("parrec", extensions=(".par", ".rec"), takes_float_dtype=True)(native.read_parrec)
+register_reader("ge", extensions=(".7",))(native.read_ge)
 
 __all__ = ["is_ismrmrd_container"]

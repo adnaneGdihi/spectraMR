@@ -1,40 +1,21 @@
-r"""Shared helpers for image-comparison figures (SR / C2C / kspace recon /
-failure gallery / etc.).
+r"""Shared helpers for image-comparison figures (SR / C2C / failure gallery / fiducials).
 
-Three building blocks are exposed:
-
-* :func:`add_image_panel` — show an image with consistent fontsize and
-  optional per-image PSNR / SSIM / L1 annotation.
-* :func:`add_residual_panel` — show a residual map with a *symmetric*
-  colormap, an attached colorbar, and a per-image L1 annotation.
-* :func:`add_residual_histogram` — show the residual-value distribution
-  alongside the residual map; reports L1 mean, residual std, and
-  signed bias.
-
-Design rationale
-----------------
-The previous reporting plotters used 5–7 pt fonts, no colorbars on
-residual columns, an arbitrary residual-scale multiplier, and no
-per-row metric annotations. Reviewers cannot judge the magnitude of a
-predicted residual from a colour map alone — they need either (a) a
-colorbar tied to the absolute residual range, or (b) the residual
-histogram with the L1 mean called out. This module supplies both.
+* :func:`add_image_panel` -- an image in the shared style.
+* :func:`add_residual_panel` -- a residual map on a *symmetric* colour scale with its bar.
+* :func:`add_residual_histogram` -- the residual distribution on the same scale.
+* :func:`write_scores` -- the per-case numbers, in a file beside the figure.
 """
 
 from __future__ import annotations
 
-import logging
+from pathlib import Path
 
 import numpy as np
+import pandas as pd
+from matplotlib.ticker import MaxNLocator
 
-logger = logging.getLogger(__name__)
-
-# Per-IEEE-style baseline — readable on a single-column figure.
-_FS_TITLE = 8  # column titles
-_FS_ROW = 7  # row labels
-_FS_NOTE = 7  # in-axes annotation (e.g. PSNR=…)
-_FS_TICK = 6  # colorbar ticks
-
+from spectramr.infrastructure.reporting.legend import sparse_ticks
+from spectramr.infrastructure.reporting.palette import REFERENCE, SERIES
 
 # ──────────────────────────────────────────────────────────────────────
 # Numerical helpers (paradigm-agnostic, work on any 2-D arrays)
@@ -71,37 +52,27 @@ def ssim_simple(pred: np.ndarray, ref: np.ndarray) -> float:
     return float(num / den)
 
 
-def _format_metric_str(
-    pred: np.ndarray | None,
-    ref: np.ndarray | None,
-    *,
-    show: tuple[str, ...] = ("psnr", "ssim", "l1"),
-    multiline: bool = True,
-) -> str:
-    """Compose a compact metric string for in-axes annotation.
+def case_scores(pred: np.ndarray, ref: np.ndarray) -> dict[str, float]:
+    """PSNR, global SSIM, L1, bias and residual spread of one case, for the scores file."""
+    # Peak = max|ref|, the convention fiducial_check uses; a fixed 1.0 gave negative dB on
+    # every magnitude image outside [0, 1].
+    peak = float(np.abs(ref).max()) or 1.0
+    residual = pred - ref
+    return {
+        "psnr": psnr(pred, ref, data_range=peak),
+        "ssim_global": ssim_simple(pred, ref),
+        "l1": l1(pred, ref),
+        "bias": float(residual.mean()),
+        "residual_std": float(residual.std()),
+    }
 
-    With ``multiline=True`` (default) the metrics stack on separate
-    lines so the box stays narrow enough for column-bound figures.
-    """
-    if pred is None or ref is None:
-        return ""
-    parts: list[str] = []
-    if "psnr" in show:
-        try:
-            # Peak = max|ref|, the convention fiducial_check uses; a fixed 1.0
-            # printed negative dB on every magnitude image outside [0, 1].
-            peak = float(np.abs(ref).max()) or 1.0
-            parts.append(f"PSNR {psnr(pred, ref, data_range=peak):.1f}")
-        except Exception as exc:
-            logger.warning("PSNR annotation dropped: %s", exc)
-    if "ssim" in show:
-        try:
-            parts.append(f"SSIM {ssim_simple(pred, ref):.3f}")
-        except Exception as exc:
-            logger.warning("SSIM annotation dropped: %s", exc)
-    if "l1" in show:
-        parts.append(f"L1 {l1(pred, ref):.4f}")
-    return ("\n" if multiline else "  ").join(parts)
+
+def write_scores(out_path: str | Path, rows: list[dict]) -> None:
+    """Per-case numbers beside the figure, as ``<stem>.scores.csv``; the image panels stay clean."""
+    if rows:
+        path = Path(out_path).with_suffix(".scores.csv")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(rows).to_csv(path, index=False)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -118,9 +89,8 @@ def add_image_panel(
     cmap: str = "gray",
     vmin: float | None = None,
     vmax: float | None = None,
-    metric_str: str = "",
 ) -> None:
-    """Render an image with consistent style + optional per-image metric.
+    """Render an image with consistent style.
 
     When ``vmin`` / ``vmax`` are not provided, the panel uses per-image
     [0.5, 99.5] percentile windowing. The previous defaults of
@@ -145,24 +115,11 @@ def add_image_panel(
     ax.imshow(image, cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest")
     ax.set_xticks([])
     ax.set_yticks([])
+    ax.spines[:].set_visible(False)
     if title is not None:
-        ax.set_title(title, fontsize=_FS_TITLE)
+        ax.set_title(title, loc="center", fontsize="medium", fontweight="normal")
     if row_label is not None:
-        ax.set_ylabel(row_label, fontsize=_FS_ROW)
-    if metric_str:
-        ax.text(
-            0.02,
-            0.98,
-            metric_str,
-            transform=ax.transAxes,
-            ha="left",
-            va="top",
-            fontsize=_FS_NOTE,
-            color="white",
-            bbox=dict(
-                facecolor="black", edgecolor="none", alpha=0.55, pad=1.5, boxstyle="round,pad=0.2"
-            ),
-        )
+        ax.set_ylabel(row_label)
 
 
 def add_residual_panel(
@@ -173,7 +130,6 @@ def add_residual_panel(
     title: str | None = None,
     cmap: str = "RdBu_r",
     abs_max: float | None = None,
-    show_l1_annotation: bool = True,
     add_colorbar: bool = True,
     fig=None,
 ) -> tuple[float, np.ndarray]:
@@ -197,27 +153,13 @@ def add_residual_panel(
     )
     ax.set_xticks([])
     ax.set_yticks([])
+    ax.spines[:].set_visible(False)
     if title is not None:
-        ax.set_title(title, fontsize=_FS_TITLE)
-
-    if show_l1_annotation:
-        ax.text(
-            0.02,
-            0.98,
-            f"L1={l1(pred, ref):.4f}",
-            transform=ax.transAxes,
-            ha="left",
-            va="top",
-            fontsize=_FS_NOTE,
-            color="black",
-            bbox=dict(
-                facecolor="white", edgecolor="none", alpha=0.75, pad=1.5, boxstyle="round,pad=0.2"
-            ),
-        )
+        ax.set_title(title, loc="center", fontsize="medium", fontweight="normal")
 
     if add_colorbar and fig is not None:
         cb = fig.colorbar(im, ax=ax, fraction=0.045, pad=0.02)
-        cb.ax.tick_params(labelsize=_FS_TICK)
+        cb.ax.yaxis.set_major_locator(MaxNLocator(3))
         cb.outline.set_visible(False)
 
     return abs_max, residual
@@ -230,9 +172,9 @@ def add_residual_histogram(
     abs_max: float | None = None,
     title: str | None = None,
     bins: int = 60,
-    color: str = "#56B4E9",
+    color: str = SERIES,
 ) -> None:
-    """Histogram of residual values with mean L1 / std / bias annotations.
+    """Histogram of residual values; its L1, bias and spread go to :func:`write_scores`.
 
     Pairs naturally with :func:`add_residual_panel` (use the same
     ``abs_max`` for shared x-axis range).
@@ -251,31 +193,13 @@ def add_residual_histogram(
         edgecolor="none",
         alpha=0.85,
     )
-    ax.axvline(0.0, color="#444", lw=0.6, ls="--")
-    mean = float(flat.mean())  # signed bias
-    sd = float(flat.std())
-    l1_val = float(np.abs(flat).mean())
-    # Annotation in top-RIGHT to avoid overlap with the residual-map's
-    # colorbar which sits on the left edge of this column.
-    ax.text(
-        0.98,
-        0.98,
-        f"L1 {l1_val:.4f}\nbias {mean:+.4f}\nσ {sd:.4f}",
-        transform=ax.transAxes,
-        ha="right",
-        va="top",
-        fontsize=_FS_NOTE,
-        bbox=dict(
-            facecolor="white", edgecolor="none", alpha=0.85, pad=1.8, boxstyle="round,pad=0.2"
-        ),
-    )
-
-    ax.set_xlabel("residual", fontsize=_FS_NOTE)
+    ax.axvline(0.0, color=REFERENCE, lw=0.6, ls="--")
+    ax.set_xlabel("residual")
     ax.set_yticks([])
-    ax.tick_params(axis="x", labelsize=_FS_TICK)
     ax.set_xlim(-abs_max, abs_max)
+    sparse_ticks(ax, 3, axes="x")
     if title is not None:
-        ax.set_title(title, fontsize=_FS_TITLE)
+        ax.set_title(title, loc="center", fontsize="medium", fontweight="normal")
     # Keep frame minimal
     for spine in ("top", "right", "left"):
         ax.spines[spine].set_visible(False)
@@ -285,7 +209,9 @@ __all__ = [
     "add_image_panel",
     "add_residual_histogram",
     "add_residual_panel",
+    "case_scores",
     "l1",
     "psnr",
     "ssim_simple",
+    "write_scores",
 ]

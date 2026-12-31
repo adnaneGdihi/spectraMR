@@ -155,7 +155,7 @@ class KSpaceUndersamplingProcess(nn.Module):
         # resolving here would raise on every legitimately CPU-only construction
         # (the witness schedule check, unit tests, CI wiring).
         self.mask_device = None if device is None else torch.device(device)
-        # Imported here: infrastructure.training pulls models.factories, which re-enter this package.
+        # Imported here: infrastructure.training pulls the model builders, which re-enter this package.
         from spectramr.infrastructure.training.utils.kspace_masks import (
             create_kspace_mask_generator,
         )

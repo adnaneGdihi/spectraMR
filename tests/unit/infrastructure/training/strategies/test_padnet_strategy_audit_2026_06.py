@@ -14,10 +14,13 @@ do not need the full DI/optimizer machinery — the guard fires *before* any
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 torch = pytest.importorskip("torch")
 
+from spectramr.infrastructure.training.loop_state import LoopState  # noqa: E402
 from spectramr.infrastructure.training.strategies.padnet_strategy import (  # noqa: E402
     PaDNetTrainingStrategy,
 )
@@ -25,7 +28,12 @@ from spectramr.infrastructure.training.strategies.padnet_strategy import (  # no
 
 def _make_strategy() -> PaDNetTrainingStrategy:
     """Build a bare strategy instance without running __init__ / DI wiring."""
-    return PaDNetTrainingStrategy.__new__(PaDNetTrainingStrategy)
+    strategy = PaDNetTrainingStrategy.__new__(PaDNetTrainingStrategy)
+    strategy.loop_state = LoopState()
+    strategy.config = SimpleNamespace(losses=None)
+    strategy.env = SimpleNamespace(losses=None)  # no generator: the step stops past the guard
+    strategy.physics_loss = None
+    return strategy
 
 
 def _input() -> torch.Tensor:

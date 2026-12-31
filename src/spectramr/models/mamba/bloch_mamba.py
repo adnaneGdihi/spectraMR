@@ -433,35 +433,9 @@ class BlochMamba(nn.Module):
         return x
 
 
-def create_bloch_mamba(
-    in_channels: int = 2,
-    base_dim: int = 64,
-    num_layers: int = 4,
-    d_state: int = 16,
-) -> BlochMamba:
-    """Factory function for Bloch-Mamba.
-
-    Args:
-        in_channels: Input channels
-        base_dim: Base feature dimension
-        num_layers: Number of blocks
-        d_state: SSM state dimension
-
-    Returns:
-        Configured Bloch-Mamba model
-    """
-    return BlochMamba(
-        in_channels=in_channels,
-        base_dim=base_dim,
-        num_layers=num_layers,
-        d_state=d_state,
-    )
-
-
 __all__ = [
     "BioHarmonicTransition",
     "BlochMamba",
     "BlochMambaBlock",
     "BlochTransition",
-    "create_bloch_mamba",
 ]

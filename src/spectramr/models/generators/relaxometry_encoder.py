@@ -34,20 +34,9 @@ import torch
 from torch import nn
 
 from spectramr.infrastructure.physics.dispersion import power_law_t1_transport
+from spectramr.models.blocks.double_conv import gn_double_conv
 from spectramr.models.blocks.spgr_signal import spgr_signal
 from spectramr.models.registry import register_model
-
-
-def _conv_block(cin: int, cout: int) -> nn.Sequential:
-    g = min(8, cout)
-    return nn.Sequential(
-        nn.Conv2d(cin, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-        nn.Conv2d(cout, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-    )
 
 
 class OpaqueResidualRefiner(nn.Module):
@@ -74,7 +63,7 @@ class OpaqueResidualRefiner(nn.Module):
             raise ValueError(f"highpass_kernel must be odd and >= 3; got {highpass_kernel}.")
         self._hp = highpass_kernel
         self.net = nn.Sequential(
-            _conv_block(in_channels + context_channels, width),
+            gn_double_conv(in_channels + context_channels, width),
             nn.Conv2d(width, in_channels, 1),
         )
 
@@ -149,7 +138,7 @@ class RelaxometryEncoder(nn.Module):
         self._beta_center = 0.5 * (blo + bhi)
         self._beta_span = 0.5 * (bhi - blo)
 
-        self.encoder = nn.Sequential(_conv_block(in_channels, width), _conv_block(width, width))
+        self.encoder = nn.Sequential(gn_double_conv(in_channels, width), gn_double_conv(width, width))
         # heads: (rho, T1_ref, T2) always; +1 raw beta channel when learning.
         n_out = 4 if self.learn_beta_per_tissue else 3
         self.head = nn.Conv2d(width, n_out, 1)

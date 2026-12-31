@@ -2,17 +2,13 @@
 
 This module provides infrastructure for:
 1. Gradient buffer caching - Cache gradients across passes
-2. Async metrics reporting - Non-blocking metric collection
-3. Performance tracking - Optimization validation
+2. Performance tracking - Optimization validation
 """
 
 import logging
 import threading
 import weakref
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from queue import Full, Queue
 from typing import Any
 
 import torch
@@ -131,139 +127,6 @@ class GradientBuffer:
                 "stores": 0,
                 "evictions": 0,
             }
-
-
-@dataclass
-class AsyncMetricsReporter:
-    """Phase 4b-3: Non-blocking metrics reporting for training loop.
-
-    Purpose: Collect metrics asynchronously to avoid blocking training steps
-    with logging I/O and GPU-CPU synchronization.
-
-    Features:
-    - ThreadPoolExecutor for non-blocking reporting
-    - Bounded queue to prevent memory buildup
-    - Automatic batch flushing
-    - Type-safe metric handling
-
-    Example:
-        reporter = AsyncMetricsReporter(batch_size=10)
-        reporter.report_async({"loss": 0.5, "accuracy": 0.95})
-        reporter.flush()  # Wait for pending metrics to complete
-    """
-
-    batch_size: int = 10
-    queue_size: int = 100
-    num_workers: int = 1
-    _queue: Queue = field(default_factory=lambda: Queue(maxsize=100), init=False)
-    _executor: ThreadPoolExecutor = field(
-        default_factory=lambda: ThreadPoolExecutor(max_workers=1), init=False
-    )
-    _pending_futures: list = field(default_factory=list, init=False)
-    _batch: list = field(default_factory=list, init=False)
-    _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
-    _callback: Callable[[dict[str, float]], None] | None = field(default=None, init=False)
-
-    def __post_init__(self):
-        """Initialize queue with configured size."""
-        self._queue = Queue(maxsize=self.queue_size)
-        self._executor = ThreadPoolExecutor(max_workers=self.num_workers)
-
-    def set_callback(self, callback: Callable[[dict[str, float]], None]) -> None:
-        """Set callback function for metric reporting.
-
-        Args:
-            callback: Function to call with each batch of metrics
-        """
-        self._callback = callback
-
-    def report_async(self, metrics: dict[str, float]) -> None:
-        """Queue metrics for asynchronous reporting.
-
-        Args:
-            metrics: Dictionary of metric names to float values
-        """
-        try:
-            self._queue.put_nowait(metrics)
-        except Full:
-            # Queue is full, drop oldest batch to make room
-            try:
-                self._queue.get_nowait()
-                self._queue.put_nowait(metrics)
-            except Exception as _exc:
-                logger.debug("Suppressed exception: %s", _exc)  # Silently drop if still full
-
-        # Check if batch is ready to process
-        with self._lock:
-            self._batch.append(metrics)
-            if len(self._batch) >= self.batch_size:
-                self._submit_batch()
-
-    def _submit_batch(self) -> None:
-        """Submit current batch for processing in executor.
-
-        Must be called with _lock held.
-        """
-        if not self._batch or self._callback is None:
-            return
-
-        batch_to_process = self._batch.copy()
-        self._batch.clear()
-
-        # Aggregate metrics across batch
-        aggregated = self._aggregate_metrics(batch_to_process)
-
-        # Submit to executor
-        future = self._executor.submit(self._callback, aggregated)
-        self._pending_futures.append(future)
-
-        # Clean up completed futures
-        self._pending_futures[:] = [f for f in self._pending_futures if not f.done()]
-
-    def _aggregate_metrics(self, batch: list) -> dict[str, float]:
-        """Aggregate metrics across batch by averaging.
-
-        Args:
-            batch: List of metric dictionaries
-
-        Returns:
-            Aggregated metrics dictionary
-        """
-        if not batch:
-            return {}
-
-        aggregated: dict[str, list] = {}
-        for metrics in batch:
-            for key, value in metrics.items():
-                if key not in aggregated:
-                    aggregated[key] = []
-                aggregated[key].append(value)
-
-        # Average all values
-        return {key: sum(vals) / len(vals) for key, vals in aggregated.items()}
-
-    def flush(self) -> None:
-        """Flush pending metrics and wait for completion.
-
-        Blocks until all pending metrics are reported.
-        """
-        with self._lock:
-            if self._batch and self._callback is not None:
-                self._submit_batch()
-
-        # Wait for all futures to complete
-        for future in self._pending_futures:
-            try:
-                future.result(timeout=5.0)
-            except Exception as _exc:
-                logger.debug("Suppressed exception: %s", _exc)
-
-        self._pending_futures.clear()
-
-    def shutdown(self) -> None:
-        """Shutdown executor and flush pending metrics."""
-        self.flush()
-        self._executor.shutdown(wait=True)
 
 
 @dataclass

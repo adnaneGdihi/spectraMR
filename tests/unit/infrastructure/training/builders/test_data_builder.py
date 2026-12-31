@@ -4,13 +4,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
-from spectramr.config.schemas.seeds import RunSeedsSchema
 from spectramr.config.schemas.physics import PhysicsConfigSchema
+from spectramr.config.schemas.seeds import RunSeedsSchema
 from spectramr.config.settings import TrainingSettings
+from spectramr.data.builders.loader_plan import pin_memory_decision
 from spectramr.data.splits.split_provenance import SplitProvenance
 from spectramr.infrastructure.builders.context import BuilderContext
-from spectramr.data.builders.loader_plan import pin_memory_decision
 from spectramr.infrastructure.training.builders.data_builder import DataBuilder
 from tests.utils.data_config_stub import DataConfigStub
 
@@ -365,6 +366,17 @@ def test_validation_disabled_attaches_no_val_loader(mock_director_cls, builder):
 
 
 @patch("spectramr.infrastructure.builders.directors.data_pipeline_director.DataPipelineDirector")
+def test_the_real_validation_loader_of_a_mixed_run_is_attached(mock_director_cls, builder):
+    director = MagicMock()
+    director.build_mixed_dataloaders.return_value = (MagicMock(name="train"), MagicMock(name="val"))
+    director.real_val_loader = "real val"
+    mock_director_cls.return_value = director
+    builder._config.data.mixed = SimpleNamespace()
+    builder.build_train_val_loaders()
+    assert builder._loaders["val_real"] == "real val"
+
+
+@patch("spectramr.infrastructure.builders.directors.data_pipeline_director.DataPipelineDirector")
 def test_validation_enabled_true_still_attaches_the_val_loader(mock_director_cls, builder):
     mock_director = MagicMock()
     mock_val = MagicMock(name="val")
@@ -430,3 +442,26 @@ def test_a_whole_pool_builds_no_train_loader(
     mock_director_cls.return_value.build_dataloaders.return_value = (None, MagicMock())
     DataBuilder(config).build_train_val_loaders()
     assert mock_director_cls.return_value.build_dataloaders.call_args.kwargs["val_only"] is val_only
+
+
+def test_a_mixed_arm_is_built_by_the_mixed_build_and_no_other_arm_is(monkeypatch) -> None:
+    from spectramr.config.schemas.data import DataConfigSchema
+    from spectramr.infrastructure.builders.directors import data_pipeline_director as dpd
+
+    calls: list[tuple[str, dict]] = []
+
+    def _records(name):
+        return lambda self, **kwargs: calls.append((name, kwargs)) or (object(), object())
+
+    monkeypatch.setattr(dpd.DataPipelineDirector, "build_mixed_dataloaders", _records("mixed"))
+    monkeypatch.setattr(dpd.DataPipelineDirector, "build_dataloaders", _records("single"))
+    side = {"loader": {"batch_size": 1, "num_workers": 3}, "domain": {"target_channels": 8}}
+    twin = {**side, "dataset_type": "scanner_twin"}
+    twin["domain"] = {"output": "kspace", "target_channels": 8}
+    mixed = {"real_share": 0.5, "real": {**side, "dataset_type": "m4raw"}}
+    for block in ({**twin, "mixed": mixed}, twin):
+        config = SimpleNamespace(data=DataConfigSchema.model_validate(block), validation=None)
+        ctx = BuilderContext(config=config, device=torch.device("cpu"))
+        DataBuilder(ctx).build_train_val_loaders()
+    assert [name for name, _ in calls] == ["mixed", "single"]
+    assert calls[0][1]["num_workers"] == 3

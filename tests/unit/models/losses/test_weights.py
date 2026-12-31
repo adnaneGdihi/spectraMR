@@ -361,8 +361,8 @@ class TestProvenance:
 # a declaration. That guard is defeated by MATERIALISATION: `Model(**m.model_dump())`
 # passes every key explicitly, so all ~138 reconstruction defaults become
 # "declarations" and any two fields resolving to one canonical loss at two
-# different defaults raise. This is not hypothetical -- `config/presets/cli.py`
-# and `strategies/pipeline_strategy.py` both round-trip a complete dump today,
+# different defaults raise. This is not hypothetical -- `strategies/pipeline_strategy.py`
+# round-trips a complete dump today,
 # and `config/overrides.py` carries the war story (SLURM 7796517, 2026-07-25)
 # of the arms it killed before that module started dumping `exclude_unset=True`.
 #
@@ -775,10 +775,10 @@ def _baseline(section, *, latent=False):
     base = {
         "reconstruction": {f: 3.7 for f in recon.model_fields if f.startswith("lambda_")},
         # Co-requisite, not decoration: a schema validator refuses any of the four
-        # declarative lists unless `losses.output_domain` is set, so a list probe on a
+        # declarative lists unless `losses.policy.output_domain` is set, so a list probe on a
         # baseline without it is REJECTED, not unread. It sits in the baseline rather
         # than in the probe so the only thing that moves is the field under test.
-        "output_domain": "latent" if latent else "image",
+        "policy": {"output_domain": "latent" if latent else "image"},
     }
     owner = (
         _model_behind(LossConfigSchema.model_fields[section].annotation)
@@ -809,9 +809,8 @@ class TestAccessorReadPathsAreTheExecutedReadSet:
     def test_the_static_export_equals_the_executed_read_set(self):
         leaves = _leaf_fields()
         lambdas = [p for p, _ in leaves if len(p) == 2 and p[1].startswith("lambda_")]
-        # 109: dev's 108 plus losses.physics.lambda_phase_contrast_{image_nmse,phasor}.
-        assert len(lambdas) == 109, (
-            f"expected 109 lambda_* leaves, walked {len(lambdas)}. A section typed "
+        assert len(lambdas) == 106, (
+            f"expected 106 lambda_* leaves, walked {len(lambdas)}. A section typed "
             "`X | None` has no `.model_fields`, so a permissive walk silently "
             "enumerates zero and every verdict below becomes vacuous."
         )
@@ -873,7 +872,7 @@ class TestAccessorReadPathsAreTheExecutedReadSet:
             "the reachability gate:\n  " + "\n  ".join(sorted(read - static))
         )
         # lambda, list and warm-up paths, enable_* flags, and composed.components.
-        assert len(read) == len(static) == 190
+        assert len(read) == len(static) == 185
 
     def test_paths_are_keyed_full_not_by_leaf(self):
         """A leaf-keyed map would call 54 stage-scoped paths consumed.

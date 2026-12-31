@@ -4,10 +4,6 @@ import pytest
 import torch
 
 from spectramr.data.plane.project.slice_profile import SliceProfileTransform
-from spectramr.infrastructure.physics.degradations.blocks.slice_physics import (
-    convolve_along_slices,
-    slice_profile_kernel,
-)
 from spectramr.infrastructure.physics.resolution_adjoint import (
     adjoint_dot_test,
     kspace_downsample,
@@ -28,20 +24,6 @@ def test_the_transform_refuses_an_even_kernel_that_would_not_be_adjoint(length):
     # Rewritten 2026-11-28: the even-kernel defect (0.23 / 0.76 dot-test error) is now refused at construction.
     with pytest.raises(ValueError, match="must be odd"):
         SliceProfileTransform(profile="gauss", kernel_length=length)
-
-
-@pytest.mark.parametrize("kind", ["sinc_gauss", "gauss", "slr"])
-def test_the_replicate_padded_blur_is_not_adjoint_to_its_flipped_kernel(kind):
-    # Finding: convolve_along_slices pads by replication, so the boundary breaks the pair;
-    # measured 1.1e-2 (sinc_gauss), 5.1e-2 (gauss), 7.5e-2 (slr) at length 21.
-    g = torch.Generator().manual_seed(0)
-    k = torch.tensor(slice_profile_kernel(kind, 2.0, 21), dtype=torch.float64)
-    x = torch.randn(1, 1, 12, 5, 6, generator=g, dtype=torch.float64)
-    y = torch.randn(1, 1, 12, 5, 6, generator=g, dtype=torch.float64)
-    lhs = (convolve_along_slices(x, k) * y).sum()
-    rhs = (x * convolve_along_slices(y, k.flip(0))).sum()
-    # Pinned so an adjoint use of convolve_along_slices cannot be silent; no consumer uses it so.
-    assert 1e-3 < _rel(lhs, rhs) < 1.0
 
 
 def test_the_downsample_zero_pad_pair_passes_the_dot_test_to_1e_6():

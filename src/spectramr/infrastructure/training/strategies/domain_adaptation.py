@@ -4,92 +4,34 @@ This module contains DomainAdaptation training strategies.
 """
 
 import logging
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-from torch import nn
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedGANLossComputer
 from spectramr.models.losses.static_weight import static_loss_weight
 
 from .base import BaseTrainingStrategy
+from .engine import LossTerm, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin, own_loss_computer
 
 logger = logging.getLogger(__name__)
 
 
-class DomainAdaptationTrainingStrategy(BaseTrainingStrategy):
-    """Domain adaptation training for cross-field-strength MRI synthesis.
+class DomainAdaptationTrainingStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
+    """Cross-field-strength MRI synthesis trained on paired source-domain batches.
 
-    Transfers learned features from source field strength (e.g., 3T high-field)
-    to target field strength (e.g., 0.05T ultra-low-field) with minimal target
-    supervision via adversarial domain alignment.
-
-    ## Domain Adaptation Objectives
-
-    1. **Source Task Loss**: Supervised learning on labeled source data
-       - Generator trained for source-domain reconstruction
-       - Establishes strong feature representations in source domain
-
-    2. **Adversarial Alignment**: Domain discriminator forces distribution matching
-       - Minimizes domain-specific feature differences
-       - Encourages learning of field-strength-invariant features
-       - Uses DANN-style gradient reversal
-
-    3. **Target Reconstruction**: Unsupervised adaptation on target field data
-       - Reconstruction consistency in target domain
-       - Cycle consistency loss (if unpaired data available)
-
-    4. **Distribution Matching**: Optional MMD or CORAL loss
-       - Aligns feature distributions across ultrasound domains
-       - Reduces systematic domain shift automatically
-
-    ## Training Phases
-
-    **Phase 1: Pre-training** (Optional)
-    - Train on source domain (3T) with full supervision
-    - Generator learns source-specific features and reconstruction quality
-    - Discriminator learns to classify source vs. target domain
-
-    **Phase 2: Adaptation** (Main)
-    - Freeze shared encoder, fine-tune decoder on target (0.05T)
-    - Adversarial loss on feature representations (gradient reversal)
-    - Cycle consistency for unpaired/weakly-paired data
-    - Domain discriminator loss guides alignment
-
-    ## Configuration
-
-    - `training.training_mode`: 'gan' or 'domain_adaptation'
-    - `training.domain_adaptation.source_domain`: Source field strength (e.g., '3T')
-    - `training.domain_adaptation.target_domain`: Target field strength (e.g., '0.05T')
-    - `training.domain_adaptation.adaptation_weight`: λ_domain weighting adversarial loss
-    - `optimization.optimizer.learning_rate`: Generator LR (domain discriminator uses 0.1x)
-
-    ## Loss Components
-
-    - **Reconstruction**: L1 between prediction and available targets
-    - **Adversarial (Generator)**: Fool domain discriminator (minimize)
-    - **Adversarial (Discriminator)**: Classify source vs. target domains
-    - **Cycle Consistency**: MSE(x, decode(encode(x))) for unpaired adaptation
-    - **Feature Alignment**: Optional MMD or CORAL distribution matching
-
-    ## Output Features
-
-    - **Unified Representations**: Generator produces field-agnostic features
-    - **Domain-Invariant Encodings**: Encoder output usable in both source/target
-    - **Generalization**: Decoder learns to work with diverse feature distributions
+    The strategy has no domain head: ``losses.gan.lambda_domain > 0`` raises. Gradient-reversal
+    domain alignment lives in the CycleGAN strategy (``losses.gan.domain_grl``).
 
     Attributes:
-        state: TrainingState with source/target data access
         loss_computer: UnifiedGANLossComputer for multi-term loss aggregation
-        domain_discriminator: Adversarial domain classifier (source vs. target)
-        domain_optimizer: Optimizer for discriminator (separate LR)
-        domain_loss_fn: BCEWithLogitsLoss for binary domain classification
-        lambda_domain: Weight factor for adversarial term (config default 0.0)
-        device: Computation device (CUDA/CPU)
     """
 
     #: Loss ownership (image_losses reach the objective through the GAN loss computer).
@@ -119,19 +61,12 @@ class DomainAdaptationTrainingStrategy(BaseTrainingStrategy):
         )
         self._setup_strategy_specific_components()
 
-        # Set device from context
-        self.device = self.device
-
-        # Domain adaptation specific components
-        self.domain_discriminator = None
-        self.domain_optimizer = None
-        self.domain_loss_fn = None
-        # SSOT: read domain adversarial weight from config.losses.gan (GANLossesConfig)
-        self.lambda_domain = static_loss_weight(self._weight_table, "lambda_domain")
-        if self.lambda_domain > 0:
+        lambda_domain = static_loss_weight(self._weight_table, "lambda_domain")
+        if lambda_domain > 0:
             raise ValueError(
-                f"losses.gan.lambda_domain={self.lambda_domain} > 0 but no domain discriminator "
-                "builder exists for DomainAdaptationTrainingStrategy; set it to 0.0."
+                f"losses.gan.lambda_domain={lambda_domain} > 0 but {type(self).__name__} has no "
+                "domain head; set it to 0.0, or use training.strategy_class 'cyclegan' with "
+                "losses.gan.domain_grl.enabled: true."
             )
 
     def _setup_strategy_specific_components(self) -> None:
@@ -140,90 +75,17 @@ class DomainAdaptationTrainingStrategy(BaseTrainingStrategy):
         self._verify_strategy_config()
         self._log_config_features(self.logging_service)
 
-    def initialize_domain_adaptation(
-        self,
-        domain_discriminator,
-        domain_optimizer,
-        lambda_domain=1.0,
-    ):
-        """Initialize domain adaptation components."""
-        self.domain_discriminator = domain_discriminator
-        self.domain_optimizer = domain_optimizer
-        self.domain_loss_fn = nn.BCEWithLogitsLoss()
-        self.lambda_domain = lambda_domain
+    def _plan_step(self, step: TrainingStepInput) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """No term of its own: every loss is the GAN computer's, gated by the live iteration."""
+        return replace(step, iteration=resolve_loop_iteration(self)), ()
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """
-        Compute losses for domain adaptation training step.
+    _step_computer = own_loss_computer
 
-        Phase 4b-2: Enhanced with LossResult infrastructure for metrics tracking.
-        Adversarial domain alignment with DANN-style gradient reversal.
-
-        Args:
-            input_batch: Low-resolution input tensor batch.
-            target_batch: High-resolution target tensor batch.
-            epoch: Current epoch index.
-            **kwargs: Additional optional context.
-
-        Returns:
-            Dictionary of loss tensors for the template method to wrap with AMP.
-        """
-        epoch = kwargs.get("epoch", epoch)
-
-        # Move data to device
-        lr_reals = input_batch.to(self.device, non_blocking=True)
-        hr_reals = target_batch.to(self.device, non_blocking=True)
-
-        # Generate fake images
-        hr_fakes = self.env.generator(lr_reals)
-
-        # === Generator and Discriminator Losses ===
-        # [FIX] Use UnifiedGANLossComputer (SSOT)
-        env_losses = {}
-        if self.env and hasattr(self.env, "losses"):
-            env_losses = self.env.losses or {}
-
-        # ``iteration`` is the live loop seam, not ``self.env.step`` and not a
-        # bare ``kwargs.get`` (pitfall #16, #1937). Omitting it here defaulted
-        # ``compute``'s parameter to 0, which held every warm-up gate shut for
-        # the whole run -- silently, because a gated loss is absent from
-        # ``components`` rather than scaled to zero (#1950).
-        loss_output = self.loss_computer.compute(
-            pred=hr_fakes,
-            target=hr_reals,
-            epoch=epoch,
-            iteration=resolve_loop_iteration(self),
-            discriminator=self.domain_discriminator,
-            losses_dict=env_losses,
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        return PreparedInputs(
+            step.input_batch.to(self.device, non_blocking=True),
+            batch_context={"target": step.target_batch.to(self.device, non_blocking=True)},
         )
-
-        gen_loss = loss_output.total
-        components = loss_output.components
-
-        # === Domain Adaptation Losses ===
-        domain_loss_val = torch.zeros((), device=self.device)
-        if self.domain_discriminator is not None:
-            # Domain discriminator loss
-            domain_loss_val = self.compute_domain_loss(hr_fakes, hr_reals)
-            gen_loss = gen_loss + self.lambda_domain * domain_loss_val
-
-        # Build losses dict
-        self._loss_dict_reuse.clear()
-        self._loss_dict_reuse.update(components)
-        self._loss_dict_reuse.update(
-            {
-                "g_total_loss": gen_loss,
-                "domain_loss": domain_loss_val,
-            }
-        )
-
-        return self._loss_dict_reuse
 
     def unpack_balancer_batch(self, item: Any) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Unpack a :class:`Balancer`-emitted item into (input, target).
@@ -320,7 +182,7 @@ class DomainAdaptationTrainingStrategy(BaseTrainingStrategy):
             }
             return total_loss
 
-        step_configs = [
+        return [
             {
                 "name": "generator",
                 "closure": g_closure,
@@ -328,74 +190,6 @@ class DomainAdaptationTrainingStrategy(BaseTrainingStrategy):
                 "model": self.env.generator,
             }
         ]
-
-        # Domain Discriminator Closure (Optional)
-        if self.domain_discriminator is not None and self.domain_optimizer is not None:
-
-            def d_closure() -> torch.Tensor:
-                # We need hr_fakes from generator without gradients
-                with torch.no_grad():
-                    hr_fakes = self.env.generator(input_batch)
-
-                domain_loss = self.compute_domain_loss(hr_fakes, target_batch)
-
-                # Detached tensor, not .item(): avoid a per-step GPU sync in the
-                # discriminator closure (converted to float in the reporting path).
-                self._last_step_metrics["domain_loss_disc"] = domain_loss.detach()
-                return domain_loss
-
-            step_configs.append(
-                {
-                    "name": "domain_discriminator",
-                    "closure": d_closure,
-                    "optimizer": self.domain_optimizer,
-                    "model": self.domain_discriminator,
-                }
-            )
-
-        return step_configs
-
-    def compute_domain_loss(
-        self,
-        hr_fakes: torch.Tensor,
-        hr_reals: torch.Tensor,
-    ) -> torch.Tensor:
-        """Compute domain adaptation loss."""
-        if self.domain_discriminator is None:
-            return torch.zeros((), device=self.device)
-
-        # Extract features from discriminator layers for domain classification
-        # This assumes the discriminator has intermediate feature extraction
-        with torch.no_grad():
-            discriminator = self.discriminator_model
-            if discriminator and hasattr(
-                discriminator,
-                "extract_features",
-            ):
-                real_features = discriminator.extract_features(hr_reals)
-                fake_features = discriminator.extract_features(hr_fakes)
-            else:
-                # Fallback: use discriminator outputs directly
-                real_features = discriminator(hr_reals) if discriminator else hr_reals
-                fake_features = discriminator(hr_fakes) if discriminator else hr_fakes
-
-        # Domain labels: 0 for source (3T), 1 for target (ULF)
-        # In practice, this would be determined by the dataset
-        batch_size = hr_reals.shape[0]
-        source_labels = torch.zeros(batch_size, 1, device=self.device)
-        target_labels = torch.ones(batch_size, 1, device=self.device)
-
-        # Domain discriminator predictions
-        source_domain_pred = self.domain_discriminator(real_features.detach())
-        target_domain_pred = self.domain_discriminator(fake_features.detach())
-
-        # Domain loss
-        if self.domain_loss_fn is None:
-            self.domain_loss_fn = nn.BCEWithLogitsLoss()
-        source_loss = self.domain_loss_fn(source_domain_pred, source_labels)
-        target_loss = self.domain_loss_fn(target_domain_pred, target_labels)
-
-        return (source_loss + target_loss) / 2
 
     def compute_metrics(
         self,
@@ -468,11 +262,6 @@ class DomainAdaptationTrainingStrategy(BaseTrainingStrategy):
             # Apply prefix
             for k, v in raw_metrics.items():
                 metrics[f"val_{k}"] = v
-
-        # Add domain-specific metrics if domain discriminator available
-        if self.domain_discriminator is not None:
-            domain_loss = self.compute_domain_loss(hr_fakes, hr_reals)
-            metrics["domain_loss"] = float(domain_loss.detach())
 
         return metrics
 

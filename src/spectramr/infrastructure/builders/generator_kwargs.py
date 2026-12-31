@@ -24,7 +24,7 @@ Resolution is **two halves**, kept apart because their callers differ:
     4. The same steps for each child node the generator declares (``child_slots``).
 
 ``apply_model_field_sweep`` (owned by ``GeneratorBuilder``)
-    4. ``in_channels``/``out_channels`` stripped -- the factory passes those.
+    4. ``in_channels``/``out_channels`` stripped -- the builder passes those.
     5. ``declared_keys`` snapshot for the landed-nowhere check (#560, #878).
     6. Opportunistic top-level ``model.*`` sweep.
 
@@ -59,8 +59,7 @@ from spectramr.infrastructure.builders.generator_contract import (
 )
 from spectramr.infrastructure.builders.generator_kwargs_diffusion import inject_diffusion_kwargs
 from spectramr.infrastructure.builders.generator_kwargs_geometry import (
-    inject_field_geometry,
-    inject_scan_values,
+    inject_solver_inputs,
 )
 from spectramr.infrastructure.builders.generator_kwargs_seed import inject_mask_seed
 from spectramr.infrastructure.builders.generator_kwargs_sweep import (
@@ -163,8 +162,7 @@ def resolve_generator_kwargs(
 
     inject_diffusion_kwargs(config, kwargs, contract, owners)
     inject_mask_seed(config, kwargs, model_cls, owners)
-    inject_field_geometry(config, kwargs, contract, owners)
-    inject_scan_values(config, kwargs, contract, owners)
+    inject_solver_inputs(config, kwargs, contract, model_cls, owners)
 
     # 3b. Whether the data path log1p-compresses k-space. The cold-diffusion
     #     magnitude ceilings enforce a PHYSICAL ratio, so they must know what
@@ -214,7 +212,11 @@ def resolve_generator_kwargs(
     #      other contrast-conditioned models size their tables under their own names.
     multi_contrast = getattr(getattr(config, "data", None), "multi_contrast", None)
     width_kwarg = getattr(model_cls, "contrast_width_kwarg", None)
-    if width_kwarg and multi_contrast is not None and bool(getattr(multi_contrast, "enabled", False)):
+    if (
+        width_kwarg
+        and multi_contrast is not None
+        and bool(getattr(multi_contrast, "enabled", False))
+    ):
         kwargs[width_kwarg] = int(multi_contrast.n_contrasts)
         owners[width_kwarg] = "data.multi_contrast.n_contrasts"
 

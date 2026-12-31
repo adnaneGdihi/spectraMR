@@ -201,6 +201,14 @@ class TestBatchDimCollapse:
         strategy.dc_criterion = create_loss("data_consistency", lambda_dc=0.5)
         return strategy
 
+    def test_a_coil_count_mismatch_raises(self) -> None:
+        """Four predicted maps broadcast onto one virtual coil and all fitted the same image."""
+        strategy = self._make_strategy(4, 8, 8)
+        kspace = torch.randn(1, 1, 8, 8, dtype=torch.complex64)
+        batch = {"measured_kspace": kspace, "mask": torch.ones(1, 1, 8, 8)}
+        with pytest.raises(ValueError, match="4 coil maps but the measurement carries 1"):
+            strategy._compute_losses_impl(kspace, kspace, epoch=0, batch=batch)
+
     def test_batch_two_keeps_width(self) -> None:
         """A ``(B=2, C, H, W)`` k-space resolves to H/W with W intact (no crash)."""
         num_coils, height, width = 4, 12, 20
@@ -242,6 +250,8 @@ class TestBatchDimCollapse:
         assert strategy.H == height
         assert strategy.W == width
         assert torch.isfinite(losses["g_total_loss"]).all()
+        emitted = ConcretePINNSensitivityStrategy.capabilities.emitted_metrics
+        assert {f"val_{name}" for name in losses} == emitted
 
     def test_a_batch_without_mask_or_measurement_raises(self) -> None:
         strategy = self._make_strategy(4, 8, 8)

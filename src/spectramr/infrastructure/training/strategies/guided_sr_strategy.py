@@ -7,8 +7,9 @@ Reference-guided ULF-to-HF volumetric enhancement strategy. The model receives:
 
 The output is a full HF-quality volume preserving the contrast of the ULF input.
 
-During training, the partial HF reference is randomly sampled from the paired
-ground truth. During inference, the actual partial HF acquisition is provided.
+The reference slices are encoded into one style code shared by every slice of the
+volume. Training draws them from the paired ground truth of each depth window;
+validation takes the central slab of the whole scan. Both score only the other slices.
 
 Key insight: The existing disentangled architecture's content/style separation
 maps naturally to this problem:
@@ -25,17 +26,32 @@ from __future__ import annotations
 
 import logging
 import random
-from typing import Any, ClassVar
+from collections.abc import Mapping
+from typing import Any, ClassVar, cast
 
 import torch
 import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
-from spectramr.core.metrics.evaluation_metrics import PSNR
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.core.volume_layout import fold_depth_into_batch
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
-from spectramr.infrastructure.training.step_io import accepts_step_io
+from spectramr.infrastructure.training.step_io import TrainingStepInput, accepts_step_io
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    DeclaredLossComputer,
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+    NamedTotal,
+    own_loss_computer,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.infrastructure.training.strategies.guided_sr_losses import (
     build_guided_sr_criteria,
     used_criteria_kwargs,
@@ -48,25 +64,26 @@ from spectramr.infrastructure.training.strategies.mixins.reconstruction import (
     ReconstructionMixin,
 )
 from spectramr.infrastructure.training.strategies.strategy_settings import strategy_block
+from spectramr.infrastructure.training.strategies.validation_windowing import chunk_size_of
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
 
 logger = logging.getLogger(__name__)
 
 
-class GuidedSuperResolutionStrategy(BaseTrainingStrategy, ReconstructionMixin, AdversarialMixin):
+class GuidedSuperResolutionStrategy(
+    InlineObjectiveMixin, BaseTrainingStrategy, ReconstructionMixin, AdversarialMixin
+):
     """Reference-guided ULF-to-HF super-resolution training strategy.
 
     Training loop:
         1. Sample paired (ULF_full, HF_full) from dataset
-        2. Randomly extract K contiguous slices from HF_full as reference
-        3. Content = ContentEncoder(ULF_full)
-        4. Style = StyleEncoder(HF_reference)
-        5. Output = Generator(Content, Style)
-        6. Loss = Reconstruction(Output, HF_full) + Adversarial + Reference consistency
-
-    Inference:
-        Content from ULF input + Style from actual partial HF scan → full HF volume
+        2. Extract K contiguous slices from HF_full as reference
+        3. Content = ContentEncoder(slice of [ULF_full, zero-padded reference])
+        4. Style = mean of StyleEncoder over the K reference slices (one per volume)
+        5. Output = Generator(Content, Style), slice by slice
+        6. Loss = Reconstruction, SSIM and HFEN on the non-reference slices + Reference
+           consistency + Adversarial
     """
 
     capabilities = StrategyCapabilities(
@@ -82,6 +99,15 @@ class GuidedSuperResolutionStrategy(BaseTrainingStrategy, ReconstructionMixin, A
     inference_family: ClassVar[str | None] = "disentangled"
     #: Neither train_step nor validation_step runs _prepare_model_input: both feed the input as loaded.
     prepares_model_input: ClassVar[bool] = False
+    #: Validation is handed [B, C, H, W, D]: the reference slab is cut along depth.
+    validation_keeps_depth: ClassVar[bool] = True
+
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "ssim": "image_losses",
+        "hfen": "image_losses",
+    }
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = True
 
     def _setup_strategy_specific_components(self) -> None:
         """Initialize guided SR-specific components."""
@@ -111,11 +137,14 @@ class GuidedSuperResolutionStrategy(BaseTrainingStrategy, ReconstructionMixin, A
         )
         self._ssim_loss, self._hfen_loss = criteria.ssim, criteria.hfen
         self.guided_sr_provenance = used_criteria_kwargs(criteria)
+        self._require_whole_scans(self.config.data.sampling)
+        self._val_slice_chunk = chunk_size_of(self.config)
 
         logger.info(
-            "GuidedSR setup: ref_mode=%s, ref_slab_size=%d, "
+            "GuidedSR setup: ref_mode=%s, val_ref_mode=%s, ref_slab_size=%d, "
             "λ_recon=%.1f, λ_adv=%.1f, λ_ref=%.1f, λ_content=%.1f",
             self._ref_mode,
+            self._validation_ref_mode,
             self._ref_slab_size,
             self._lambda_recon,
             self._lambda_adv,
@@ -127,7 +156,37 @@ class GuidedSuperResolutionStrategy(BaseTrainingStrategy, ReconstructionMixin, A
         """Stamp the criterion arguments the run built into the snapshot."""
         extra = super()._snapshot_context()
         extra["guided_sr"] = {k: dict(v) for k, v in self.guided_sr_provenance.items()}
+        extra["guided_sr_reference"] = {
+            "reference_mode": self._ref_mode,
+            "reference_slab_size": self._ref_slab_size,
+            "validation_reference_mode": self._validation_ref_mode,
+            "validation_slice_chunk": self._val_slice_chunk,
+        }
         return extra
+
+    @staticmethod
+    def _require_whole_scans(sampling: Any) -> None:
+        """Raises: ValueError: validation would be served depth windows, not whole scans."""
+        if sampling.enable_slice_2d and not sampling.val_whole_volume:
+            raise ValueError(
+                "guided_sr takes one reference slab per scan at validation: set "
+                "data.sampling.val_whole_volume true"
+            )
+
+    def _decode_scan(
+        self, generator: Any, content: torch.Tensor, style_source: torch.Tensor
+    ) -> torch.Tensor:
+        """Decode a depth-last scan ``validation.loader.chunk_size`` slices per call."""
+        outputs = []
+        for part in content.split(self._val_slice_chunk or content.shape[-1], dim=-1):
+            output = generator(part, style_source, pool_style_over_depth=True)
+            outputs.append(output[0] if isinstance(output, tuple) else output)
+        return torch.cat(outputs, dim=-1)
+
+    @property
+    def _validation_ref_mode(self) -> str:
+        """The deterministic twin of the training mode: the central slice or slab."""
+        return "center_slab" if self._ref_mode.endswith("slab") else "center_slice"
 
     @staticmethod
     def _to_4d(x: torch.Tensor) -> torch.Tensor:
@@ -140,19 +199,64 @@ class GuidedSuperResolutionStrategy(BaseTrainingStrategy, ReconstructionMixin, A
         """
         return fold_depth_into_batch(x)[0][0]
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Not called directly — GuidedSuperResolutionStrategy overrides train_step().
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """SSIM and HFEN on the scored slices, the two anchors, and the critic when there is one."""
+        terms = (
+            Term("ssim", lambda ctx: self._ssim_loss(*self._scored_rows(ctx)), "ssim"),
+            Term("hfen", lambda ctx: self._hfen_loss(*self._scored_rows(ctx)), "hfen"),
+            Term("ref_consistency", self._reference_consistency, self._lambda_ref_consistency),
+            Term("content_preserve", self._content, self._lambda_content_preservation),
+        )
+        if getattr(self.env, "discriminator", None) is None:
+            return terms
+        return (*terms, Term("adv_gen", self._adversarial, self._lambda_adv))
 
-        Returns an empty dict to satisfy the base class contract without crashing.
-        All loss computation is handled inline within :meth:`train_step`.
-        """
-        return {}
+    def _scored_rows(self, ctx: StepContext) -> tuple[torch.Tensor, torch.Tensor]:
+        """The pair as 2-D rows: SSIM and HFEN are image losses."""
+        return self._to_4d(ctx.graded.pred), self._to_4d(cast(torch.Tensor, ctx.graded.target))
+
+    def _reference_consistency(self, ctx: StepContext) -> torch.Tensor:
+        slab, hf_target = ctx.step.extras["slab"], cast(torch.Tensor, ctx.step.target_batch)
+        return self._ref_criterion(ctx.prediction.output[..., slab], hf_target[..., slab])
+
+    def _content(self, ctx: StepContext) -> torch.Tensor:
+        """The output against the low-field input it must keep the anatomy of."""
+        output, ulf_input = ctx.prediction.output, cast(torch.Tensor, ctx.step.input_batch)
+        if output.shape[2:] != ulf_input.shape[2:]:
+            output = F.interpolate(
+                output, size=ulf_input.shape[2:], mode="trilinear", align_corners=False
+            )
+        return self._content_criterion(output, ulf_input)
+
+    def _adversarial(self, ctx: StepContext) -> torch.Tensor:
+        scores = self.env.discriminator(fold_depth_into_batch(ctx.prediction.output)[0][0])
+        return self._bce_loss(scores, torch.ones_like(scores))
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        feed = step.extras["combined_input"]
+        return PreparedInputs(feed, batch_context={"style": feed[..., step.extras["slab"]]})
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        output = self.env.generator(
+            prepared.model_input, prepared.batch_context["style"], pool_style_over_depth=True
+        )
+        # DisentangledMRI also returns its style posterior.
+        return Prediction(output[0] if isinstance(output, tuple) else output)
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        """The slices outside the reference: its ground truth is in the input channel."""
+        slab, target = step.extras["slab"], cast(torch.Tensor, step.target_batch)
+        return LossInputs(
+            pred=self._outside(prediction.output, slab), target=self._outside(target, slab)
+        )
+
+    def _step_computer(
+        self, terms: tuple[LossTerm, ...]
+    ) -> tuple[DeclaredLossComputer, dict[str, Any]]:
+        computer, declared = own_loss_computer(self, terms)
+        return NamedTotal(computer, "recon", self._lambda_recon), declared
 
     def _extract_reference(
         self,
@@ -218,6 +322,19 @@ class GuidedSuperResolutionStrategy(BaseTrainingStrategy, ReconstructionMixin, A
         hf_padded[..., start : start + hf_reference.shape[-1]] = hf_reference
         return torch.cat([ulf_volume, hf_padded], dim=1)
 
+    def _reference_feed(
+        self, ulf_volume: torch.Tensor, hf_volume: torch.Tensor, mode: str
+    ) -> tuple[torch.Tensor, slice]:
+        """The model input with its reference, and the depth slab the reference covers."""
+        reference, start = self._extract_reference(hf_volume, mode=mode)
+        slab = slice(start, start + reference.shape[-1])
+        return self._build_reference_input(ulf_volume, reference, start), slab
+
+    @staticmethod
+    def _outside(volume: torch.Tensor, slab: slice) -> torch.Tensor:
+        """The depth slices of ``volume`` that are not in ``slab``."""
+        return torch.cat((volume[..., : slab.start], volume[..., slab.stop :]), dim=-1)
+
     @accepts_step_io
     def train_step(
         self,
@@ -250,78 +367,23 @@ class GuidedSuperResolutionStrategy(BaseTrainingStrategy, ReconstructionMixin, A
         ulf_input = ulf_input.to(device, non_blocking=True)
         hf_target = hf_target.to(device, non_blocking=True)
 
-        # Extract partial HF reference from ground truth (training simulation)
-        hf_reference, ref_start = self._extract_reference(hf_target, mode=self._ref_mode)
-
-        # Build combined input: ULF + zero-padded HF reference
-        combined_input = self._build_reference_input(ulf_input, hf_reference, ref_start)
+        # ULF + zero-padded HF reference, simulated from the ground truth
+        combined_input, slab = self._reference_feed(ulf_input, hf_target, self._ref_mode)
+        style_input = combined_input[..., slab]
 
         # Generator forward pass
         def gen_closure() -> torch.Tensor:
-
-            # Generate HF output from combined input
-            hf_output = generator(combined_input)
-            # Handle tuple output from models like DisentangledMRI (output, mu, logvar)
-            if isinstance(hf_output, tuple):
-                hf_output = hf_output[0]
-
-            losses = {}
-
-            # 1. Reconstruction loss via SSOT loss_computer
-            env_losses = {}
-            if self.env and hasattr(self.env, "losses"):
-                env_losses = self.env.losses or {}
-
-            loss_output = self.loss_computer.compute(
-                pred=hf_output,
-                target=hf_target,
-                epoch=epoch,
-                iteration=resolve_loop_iteration(self),
-                losses_dict=env_losses,
-            )
-            # Only the SCALED aggregate enters the summed loss. ``loss_output``
-            # components are *detached* logging values (LossOutput contract) and
-            # ``loss_output.total == Σ weight·component`` — re-adding the
-            # components here previously double-counted the reconstruction
-            # energy in ``total``.
-            losses["recon"] = loss_output.total * self._lambda_recon
-
-            # 2. SSIM-based structural loss (module built once on-device in
-            #    _setup_strategy_specific_components). 2-D loss → project 5-D
-            #    volumes to [B*D, C, H, W]. No try/except: a genuine failure
-            #    must surface, not be silently dropped (pitfall #10).
-            losses["ssim"] = self._ssim_loss(self._to_4d(hf_output), self._to_4d(hf_target)) * 2.0
-
-            # 3. HFEN (High Frequency Error Norm) for edge preservation
-            losses["hfen"] = self._hfen_loss(self._to_4d(hf_output), self._to_4d(hf_target)) * 2.0
-
-            # 4. Reference consistency via SSOT registry loss
-            ref_slice_output = hf_output[..., ref_start : ref_start + hf_reference.shape[-1]]
-            ref_loss = self._ref_criterion(ref_slice_output, hf_reference)
-            losses["ref_consistency"] = ref_loss * self._lambda_ref_consistency
-
-            # 5. Content preservation via SSOT registry loss
-            ulf_sim = F.interpolate(
-                hf_output, size=ulf_input.shape[2:], mode="trilinear", align_corners=False
-            )
-            content_loss = self._content_criterion(ulf_sim, ulf_input)
-            losses["content_preserve"] = content_loss * self._lambda_content_preservation
-
-            # 6. Adversarial loss (PatchGAN)
-            if hasattr(self.env, "discriminator") and self.env.discriminator is not None:
-                disc = self.env.discriminator
+            if getattr(self.env, "discriminator", None) is not None:
                 # Else accumulated generator gradients reach the critic's update.
-                set_critic_trainable(disc, False)
-                pred_fake = disc(fold_depth_into_batch(hf_output)[0][0])
-                adv_loss = self._bce_loss(pred_fake, torch.ones_like(pred_fake))
-                losses["adv_gen"] = adv_loss * self._lambda_adv
-
-            total = sum(losses.values())
+                set_critic_trainable(self.env.discriminator, False)
+            losses = self._compute_losses_impl(
+                ulf_input, hf_target, epoch, combined_input=combined_input, slab=slab
+            )
 
             # A non-finite total is left to the executor's pre-backward guard, the
             # one owner of that rule; a second check here raised under AMP too,
             # where the GradScaler is meant to skip the step (#1471).
-            return total
+            return losses["g_total_loss"]
 
         # Discriminator step (if available)
         def disc_closure() -> torch.Tensor:
@@ -333,10 +395,9 @@ class GuidedSuperResolutionStrategy(BaseTrainingStrategy, ReconstructionMixin, A
             set_critic_trainable(disc, True)
 
             with torch.no_grad():
-                hf_output = generator(combined_input)
+                hf_output = generator(combined_input, style_input, pool_style_over_depth=True)
                 if isinstance(hf_output, tuple):
                     hf_output = hf_output[0]
-                hf_output = hf_output.detach()
 
             # Prepare for 2D PatchGAN if 3D
             real_disc = hf_target
@@ -389,15 +450,19 @@ class GuidedSuperResolutionStrategy(BaseTrainingStrategy, ReconstructionMixin, A
     ) -> dict[str, float]:
         """Validation step for guided SR.
 
-        The reference channel is all zeros: the HF ground truth must not reach the
-        generator input, or val_psnr measures a leak.
+        The central reference slices of each scan give its style code and are left out of
+        every score and loss, so no scored slice's ground truth reaches the generator.
 
         Args:
-            batch: Validation batch.
+            batch: Validation batch of whole ``[B, C, H, W, D]`` scans.
             **kwargs: Additional arguments.
 
         Returns:
-            Dict of validation metrics.
+            Dict of validation metrics over the other slices.
+
+        Raises:
+            ValueError: A side of the pair is missing, the volume has no depth axis, or the
+                reference would cover the whole depth.
         """
         device = self.device
         generator = self.env.generator
@@ -407,17 +472,25 @@ class GuidedSuperResolutionStrategy(BaseTrainingStrategy, ReconstructionMixin, A
         hf_target = batch.get("target", batch.get("source_b"))
 
         if ulf_input is None or hf_target is None:
-            return {}
+            msg = "Batch must contain paired ULF input and HF target"
+            raise ValueError(msg)
 
         ulf_input = ulf_input.to(device, non_blocking=True)
         hf_target = hf_target.to(device, non_blocking=True)
 
-        combined_input = torch.cat([ulf_input, torch.zeros_like(ulf_input)], dim=1)
+        combined_input, slab = self._reference_feed(
+            ulf_input, hf_target, self._validation_ref_mode
+        )
 
         with torch.no_grad():
-            hf_output = generator(combined_input)
-            if isinstance(hf_output, tuple):
-                hf_output = hf_output[0]
+            # Only the scored slices are decoded; their reference channel is all zero.
+            hf_output = self._decode_scan(
+                generator, self._outside(combined_input, slab), combined_input[..., slab]
+            )
+
+        hf_output = self._to_4d(hf_output)
+        hf_target = self._to_4d(self._outside(hf_target, slab))
+        self._last_visual_pred, self._last_visual_target = hf_output, hf_target
 
         # Compute validation metrics via SSOT loss_computer
         env_losses = {}
@@ -431,8 +504,8 @@ class GuidedSuperResolutionStrategy(BaseTrainingStrategy, ReconstructionMixin, A
             iteration=resolve_loop_iteration(self),
             losses_dict=env_losses,
         )
-        # The core PSNR (per-sample, contract-resolved range) keeps experiment_53 comparable.
-        psnr = PSNR(device=hf_output.device).compute_metric(hf_output, hf_target)
+        # The core PSNR: per sample, on the contract-resolved range.
+        psnr = shared_metric("psnr", hf_output.device)(hf_output, hf_target)
 
         return {
             "val_psnr": float(psnr),

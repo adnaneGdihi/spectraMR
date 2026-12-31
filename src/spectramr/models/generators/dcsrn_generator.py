@@ -215,29 +215,3 @@ class DCSRNGenerator(BaseGenerator):
         n, _, d, h, w = input_shape
         scale = self.scale_factor
         return (n, self.out_channels, d * scale, h * scale, w * scale)
-
-
-def create_dcsrn_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    num_blocks: int = 16,
-    scale_factor: int = 2,
-) -> DCSRNGenerator:
-    """Create a DCSRN generator.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output classes
-        num_blocks: Number of residual blocks
-        scale_factor: Upsampling factor (2 or 4)
-
-    Returns:
-        DCSRNGenerator instance
-
-    """
-    return DCSRNGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        num_blocks=num_blocks,
-        scale_factor=scale_factor,
-    )

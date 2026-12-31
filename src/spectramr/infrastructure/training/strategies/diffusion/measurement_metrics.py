@@ -7,6 +7,7 @@ import torch
 
 from spectramr.core.metrics.acquired_bin_error import shared_acquirable_bins
 from spectramr.core.metrics.batch_memo import memo
+from spectramr.core.metrics.guide_gain import GUIDE_GAIN_METRICS, guide_gain_sum_columns
 from spectramr.core.metrics.heldout_ring_judge import judge_sum_columns
 from spectramr.core.metrics.heldout_sampler_judge import SAMPLER_JUDGE_METRICS, sampler_sum_columns
 from spectramr.core.metrics.heldout_selector import with_constituents
@@ -131,11 +132,13 @@ def _measurement_aware_metrics(
     out = dict(computer.compute(pred_img, target_img, only=image_wanted, context=context))
     # Second pass on the linear per-coil k-space, same mask. ``only`` intersects the
     # configured specs, so an arm that lists neither bin metric computes nothing here.
-    # The input-noise gain is scored below, on its own pair of outputs.
+    # The input-noise and guide gains are scored below, each on its own pair of outputs.
     k_space_names = tuple(
         n
         for n in self._K_SPACE_METRICS
-        if n not in INPUT_NOISE_GAIN_METRICS and (score_sampler or n not in SAMPLER_JUDGE_METRICS)
+        if n not in INPUT_NOISE_GAIN_METRICS
+        and n not in GUIDE_GAIN_METRICS
+        and (score_sampler or n not in SAMPLER_JUDGE_METRICS)
     )
     if score_sampler:
         context = dataclasses.replace(
@@ -176,6 +179,18 @@ def _measurement_aware_metrics(
         )
         out.update(gain)
         sums.update(gain_sum_columns(tuple(gain), first, gain_ctx))
+    null_guide = refs.get("pred_null_guide")
+    if null_guide is not None:
+        # f(g) and f(g') are both pre-DC proposals; the target is the measurement's own.
+        guided = _as_complex_image(refs["guide_first"])
+        guide_ctx = dataclasses.replace(
+            context, pred_kspace=guided, pred_null_guide=_as_complex_image(null_guide)
+        )
+        guide = dict(
+            computer.compute(guided, target_c, only=tuple(GUIDE_GAIN_METRICS), context=guide_ctx)
+        )
+        out.update(guide)
+        sums.update(guide_gain_sum_columns(tuple(guide), guided, target_c, guide_ctx))
     out.update(zip(sums, fuse_to_host(list(sums.values())), strict=True))
     if self._process_degrades_off_grid():
         # The mask was the trajectory's grid coverage, not a measured support.

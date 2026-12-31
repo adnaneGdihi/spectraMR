@@ -5,42 +5,8 @@ Provides a base class for loss functions to standardize
 input validation and reduction operations.
 """
 
-from typing import Any, Protocol, runtime_checkable
 
 from torch import Tensor, nn
-
-
-@runtime_checkable
-class IComputableLoss(Protocol):
-    r"""Protocol for loss functions.
-
-    All loss functions should implement this interface to ensure consistent
-    behavior across the framework. The forward method must return a dict
-    with at least a 'loss' key containing the primary loss tensor.
-
-    Example:
-        >>> class MyLoss(nn.Module, IComputableLoss):
-        ...     def forward(self, pred, target, **ctx):
-        ...         l1 = F.l1_loss(pred, target)
-        ...         return {"loss": l1, "l1": l1}
-    Mathematical Formulation:
-    .. math::
-
-        \mathcal{L}_{IComputableLoss} = \text{abstract}"""
-
-    def forward(self, pred: Tensor, target: Tensor, **context: Any) -> dict[str, Tensor]:
-        """
-        Compute the loss.
-
-        Args:
-            pred: Predicted tensor [B, C, H, W]
-            target: Target tensor [B, C, H, W]
-            **context: Additional context (e.g., mask, weight, iteration)
-
-        Returns:
-            Dict with 'loss' key (primary loss) and optional auxiliary losses.
-        """
-        ...
 
 
 class BaseLoss(nn.Module):

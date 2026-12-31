@@ -9,7 +9,6 @@ arm's loaded ``TrainingSettings``. The generator is the registered
 from __future__ import annotations
 
 import inspect
-
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -164,7 +163,7 @@ def test_unread_diffusion_knob_raises() -> None:
 def test_production_builder_delivers_the_stage_blocks(path: Path, has_stage_2: bool) -> None:
     """The arm's model_kwargs survive kwargs resolution and the factory's signature filter."""
     from spectramr.infrastructure.builders.generator_kwargs import resolve_full_generator_kwargs
-    from spectramr.models.factories.model_factory import ModelFactory
+    from spectramr.models.construction.construct import construct_generator
     from spectramr.models.generators.cascaded_diffusion_generator import (
         CascadedDiffusionGenerator,
     )
@@ -174,7 +173,7 @@ def test_production_builder_delivers_the_stage_blocks(path: Path, has_stage_2: b
     config = TrainingSettings.from_yaml(str(path))
     resolved = resolve_full_generator_kwargs(config, model_cls=CascadedDiffusionGenerator)
     kwargs = {**resolved.kwargs, "features": (4, 8), "time_embedding_dim": 8}
-    model = ModelFactory().create_generator(
+    model = construct_generator(
         "cascaded_diffusion",
         _declared_keys=resolved.declared_keys,
         in_channels=config.model.in_channels,

@@ -18,13 +18,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import numpy as np
 import pandas as pd
 
 from spectramr.infrastructure.reporting.metric_names import annotate_frame
 
 #: Training-total column names, in preference order.
 TRAIN_TOTALS: tuple[str, ...] = ("loss", "total_loss", "g_total_loss", "generator_loss")
+_PSNR = ("psnr", "robust_mri_psnr")
+_SSIM = ("ssim", "clinical_ssim")
 
 
 @dataclass(frozen=True)
@@ -37,17 +38,16 @@ class Panel:
     identity: pd.DataFrame
 
 
-def ema(values: np.ndarray, half_life: float = 8.0) -> np.ndarray:
-    """Exponential moving average with the given half-life in samples; NaN-tolerant."""
-    values = np.asarray(values, dtype=np.float64)
-    if values.size == 0:
-        return values.copy()
-    alpha = 1.0 - np.exp(-np.log(2.0) / max(half_life, 1.0))
-    out = np.empty_like(values)
-    out[0] = values[0]
-    for i in range(1, values.size):
-        out[i] = out[i - 1] if np.isnan(values[i]) else alpha * values[i] + (1 - alpha) * out[i - 1]
-    return out
+def rolling_median(values: pd.Series) -> pd.Series:
+    """Centred rolling median over about 5 % of the points (25 at most).
+
+    A series short enough to read point by point is returned as it is. A running average
+    seeded with the first loss drew a slow decay that the run never had.
+    """
+    window = min(len(values) // 20, 12) * 2 + 1
+    if window < 3:
+        return values
+    return values.rolling(window, center=True, min_periods=1).median()
 
 
 def _stepped(df: pd.DataFrame) -> pd.DataFrame:
@@ -74,6 +74,11 @@ def _pick(df: pd.DataFrame, split: str, bases: tuple[str, ...]) -> pd.DataFrame:
     return pd.concat(picked) if picked else rows.iloc[0:0]
 
 
+def _most_logged(df: pd.DataFrame, bases: tuple[str, ...]) -> str:
+    """The base metric most methods logged; earlier in ``bases`` wins a tie."""
+    return max(bases, key=lambda b: df.loc[df["base_metric"] == b, "method"].nunique())
+
+
 def default_panels(df: pd.DataFrame) -> list[Panel]:
     """The panels the run has data for, in loss / PSNR / SSIM order."""
     if df is None or df.empty or not {"metric", "split", "step", "value"} <= set(df.columns):
@@ -84,7 +89,10 @@ def default_panels(df: pd.DataFrame) -> list[Panel]:
     if df.empty:
         return []
     panels = []
-    for title, bases in (("loss", TRAIN_TOTALS), ("psnr", ("psnr",)), ("ssim", ("ssim",))):
+    for family, bases in (("loss", TRAIN_TOTALS), ("psnr", _PSNR), ("ssim", _SSIM)):
+        # one metric per panel: two arms' differently scaled PSNRs never share an axis
+        title = family if family == "loss" else _most_logged(df, bases)
+        bases = bases if family == "loss" else (title,)
         val_bases = ("loss",) if title == "loss" else bases
         train, val = _pick(df, "train", bases), _pick(df, "val", val_bases)
         identity = _pick(df, "val", (f"zf_{title}",)) if title != "loss" else df.iloc[0:0]
@@ -93,4 +101,4 @@ def default_panels(df: pd.DataFrame) -> list[Panel]:
     return panels
 
 
-__all__ = ["TRAIN_TOTALS", "Panel", "default_panels", "ema"]
+__all__ = ["TRAIN_TOTALS", "Panel", "default_panels", "rolling_median"]

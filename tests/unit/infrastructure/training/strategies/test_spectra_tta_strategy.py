@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn as nn
+from tests.utils.weight_table_stub import declare
 
 _DI = "spectramr.infrastructure.di.di_container.resolve_service"
 
@@ -76,7 +77,8 @@ def _make_strategy(gen: nn.Module, config: object | None = None):
     if config is None:
         config = _make_config()
     with patch(_DI, return_value=MagicMock()):
-        return SpectraTestTimeAdaptationStrategy(env=_EnvStub(gen, config))
+        strat = SpectraTestTimeAdaptationStrategy(env=_EnvStub(gen, config))
+    return declare(strat, kspace_consistency_tta=1.0)
 
 
 def _measurement(tgt: torch.Tensor) -> dict:
@@ -220,7 +222,8 @@ def _ssdu_strategy(max_iterations: int | None = 5, input_type: str = "image"):
     gen.norm = nn.InstanceNorm2d(2, affine=True)
     env = _EnvStub(gen, cfg)
     with patch(_DI, return_value=MagicMock()):
-        return SpectraTestTimeAdaptationStrategy(env=env), gen
+        strat = SpectraTestTimeAdaptationStrategy(env=env)
+    return declare(strat, multi_mask_ssdu=1.0), gen
 
 
 def test_ssdu_holdout_objective_trains_a_nonzero_loss_with_no_gradient_on_gamma() -> None:
@@ -309,3 +312,11 @@ def test_train_step_takes_the_canonical_step_arguments() -> None:
 
     params = list(inspect.signature(SpectraTestTimeAdaptationStrategy.train_step).parameters)
     assert params[:5] == ["self", "batch", "epoch", "input_batch", "target_batch"]
+
+
+def test_the_consistency_loss_is_built_once_with_the_configured_weight() -> None:
+    from spectramr.infrastructure.training.strategies import spectra_tta_strategy as module
+
+    with patch.object(module, "create_loss", wraps=module.create_loss) as create:
+        strat = _make_strategy(_TinyBackbone())
+    create.assert_called_once_with("kspace_consistency_tta", weight=strat.lambda_consistency)

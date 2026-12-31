@@ -45,20 +45,9 @@ from typing import Any
 import torch
 from torch import nn
 
+from spectramr.models.blocks.double_conv import gn_double_conv
 from spectramr.models.blocks.spgr_signal import spgr_signal
 from spectramr.models.registry import register_model
-
-
-def _conv_block(cin: int, cout: int) -> nn.Sequential:
-    g = min(8, cout)
-    return nn.Sequential(
-        nn.Conv2d(cin, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-        nn.Conv2d(cout, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-    )
 
 
 @register_model(name="bloch_field_bottleneck", training_mode="bloch_field")
@@ -96,7 +85,7 @@ class BlochFieldBottleneck(nn.Module):
         self.t1_lo, self.t1_hi = float(t1_range_ms[0]), float(t1_range_ms[1])
         self.t2_lo, self.t2_hi = float(t2_range_ms[0]), float(t2_range_ms[1])
         self.use_field_dispersion = bool(use_field_dispersion)
-        self.encoder = nn.Sequential(_conv_block(in_channels, width), _conv_block(width, width))
+        self.encoder = nn.Sequential(gn_double_conv(in_channels, width), gn_double_conv(width, width))
         self.head = nn.Conv2d(width, 3, 1)  # raw (PD, T1, T2)
         # Global learnable signal gain (softplus -> positive). Initialised so the raw
         # SPGR ceiling (~0.23 at flip=15deg) is lifted toward the [0,1] data range; stored

@@ -23,11 +23,21 @@ from types import SimpleNamespace
 import torch
 import torch.nn as nn
 
+from spectramr.config.schemas.enums import MetricMode
 from spectramr.infrastructure.training.strategies.pipeline_strategy import MultiTrainingStrategy
 
 
-def _es(*, patience: int, enabled: bool = True, metric: str | None = None):
-    return SimpleNamespace(enabled=enabled, patience=patience, metric=metric)
+def _es(
+    *,
+    patience: int,
+    enabled: bool = True,
+    metric: str | None = None,
+    mode: MetricMode = MetricMode.MIN,
+    min_delta: float = 0.0,
+):
+    return SimpleNamespace(
+        enabled=enabled, patience=patience, metric=metric, mode=mode, min_delta=min_delta
+    )
 
 
 def _strategy(
@@ -197,11 +207,11 @@ def test_an_explicit_monitor_overrides_the_default():
     stage = nn.Linear(2, 2)
     strategy = _strategy(
         stages={"stage1": stage},
-        early_stopping={"stage1": _es(patience=1, metric="val_psnr")},
+        early_stopping={"stage1": _es(patience=1, metric="val_psnr", mode=MetricMode.MAX)},
     )
 
-    strategy.on_epoch_end(0, {"val_psnr": 0.4, "val_stage1_l1": 9.0})
-    strategy.on_epoch_end(1, {"val_psnr": 0.5, "val_stage1_l1": 0.1})
+    strategy.on_epoch_end(0, {"val_psnr": 0.5, "val_stage1_l1": 9.0})
+    strategy.on_epoch_end(1, {"val_psnr": 0.4, "val_stage1_l1": 0.1})
 
     assert not _all_require_grad(stage)
 
@@ -265,3 +275,25 @@ def test_a_non_float_metric_value_does_not_reach_the_comparison():
 
     assert not _all_require_grad(stage)
     assert isinstance(strategy._es_best["stage1"], float)
+
+
+def test_a_rising_psnr_does_not_freeze_the_stage():
+    """The schema refuses ``mode: min`` on PSNR, so the freeze has to read ``mode``."""
+    stage = nn.Linear(2, 2)
+    es = _es(patience=2, metric="val_psnr", mode=MetricMode.MAX)
+    strategy = _strategy(stages={"stage1": stage}, early_stopping={"stage1": es})
+
+    for epoch, value in enumerate((20.0, 24.0, 28.0, 30.0)):
+        strategy.on_epoch_end(epoch, {"val_psnr": value})
+    assert _all_require_grad(stage)
+
+
+def test_a_gain_below_min_delta_is_not_an_improvement():
+    stage = nn.Linear(2, 2)
+    strategy = _strategy(
+        stages={"stage1": stage}, early_stopping={"stage1": _es(patience=2, min_delta=0.1)}
+    )
+
+    for epoch, value in enumerate((0.50, 0.49, 0.48)):
+        strategy.on_epoch_end(epoch, {"val_stage1_l1": value})
+    assert not _all_require_grad(stage)

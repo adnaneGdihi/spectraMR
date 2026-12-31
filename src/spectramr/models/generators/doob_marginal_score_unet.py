@@ -23,20 +23,9 @@ from typing import Any
 import torch
 from torch import nn
 
+from spectramr.models.blocks.double_conv import gn_double_conv
 from spectramr.models.blocks.embeddings import SinusoidalPositionEmbedding
 from spectramr.models.registry import register_model
-
-
-def _conv_block(cin: int, cout: int) -> nn.Sequential:
-    g = min(8, cout)
-    return nn.Sequential(
-        nn.Conv2d(cin, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-        nn.Conv2d(cout, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-    )
 
 
 @register_model(name="doob_marginal_score_unet", training_mode="doob_bridge")
@@ -68,7 +57,7 @@ class DoobMarginalScoreUNet(nn.Module):
         )
         self.body_in = nn.Conv2d(in_channels, self.width, 3, padding=1)
         self.blocks = nn.ModuleList(
-            _conv_block(self.width, self.width) for _ in range(self.n_blocks)
+            gn_double_conv(self.width, self.width) for _ in range(self.n_blocks)
         )
         # Per-block time-FiLM heads (gamma, beta) from the time embedding; zero-init so the
         # block starts as identity-modulated (gamma=1, beta=0) -> stable training start.

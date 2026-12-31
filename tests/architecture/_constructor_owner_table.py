@@ -35,7 +35,6 @@ _CORE_RULES: tuple[Rule, ...] = (
         owners=(
             (_P + "main.py", "__common_train_setup", _OWNER),
             (_P + "main.py", "begin_inference_run", _OWNER),
-            (_P + "main.py", "experiment_command", _OWNER),
             (_P + "infrastructure/validation/inference_settings.py", "_resolve", _OWNER),
             (
                 _P + "infrastructure/validation/resolved_config_rebuild.py",
@@ -43,6 +42,11 @@ _CORE_RULES: tuple[Rule, ...] = (
                 _FROZEN,
             ),
             (_P + "config/overrides.py", "apply_overrides", _DERIVED + " (CLI -O overrides)"),
+            (
+                _P + "pipelines/stress_test.py",
+                "run_stress_test",
+                "another object: the arm `measured_scan` names, read for its scan settings",
+            ),
             (
                 _P + "infrastructure/training/strategies/pipeline_strategy.py",
                 "MultiTrainingStrategy._merge_stage_config",
@@ -63,6 +67,11 @@ _CORE_RULES: tuple[Rule, ...] = (
                 _P + "cli/commands/audit_bulk.py",
                 "_audit_bulk",
                 _CHECKS + " (`audit` over a tree, one load per YAML)",
+            ),
+            (
+                _P + "cli/commands/session_export.py",
+                "session_export",
+                "`session-export`: an entry point of its own, one load of the arm it exports",
             ),
             (_P + "cli/diagnostics.py", "run_doctor", _CHECKS + " (`doctor`)"),
             (
@@ -95,9 +104,20 @@ _CORE_RULES: tuple[Rule, ...] = (
                 _OWNER,
             ),
             (
+                _P + "infrastructure/builders/directors/mixed.py",
+                "_side_director",
+                "the second source of a mixed epoch (data.mixed.real or the other item kind of "
+                "scanner_twin.item_mix); the run's director is the other",
+            ),
+            (
                 _P + "pipelines/infer_director.py",
                 "run_infer_through_director",
                 "the inference run's one loader, over an inference-only derived config",
+            ),
+            (
+                _P + "pipelines/session_export.py",
+                "export_sessions",
+                "`session-export`: the arm's validation loader, in a process that trains nothing",
             ),
             (
                 _P + "infrastructure/checkpoint_ops/runner_io.py",
@@ -187,11 +207,6 @@ _CORE_RULES: tuple[Rule, ...] = (
         calls=("open_tensorboard",),
         any_receiver=True,
         owners=((_P + "pipelines/training/pipeline/observers.py", "open_observers", _OWNER),),
-    ),
-    Rule(
-        key="model_factory",
-        target=(_S + "models.factories.model_factory", "ModelFactory"),
-        owners=((_P + "models/factories/model_factory.py", "get_model_factory", _OWNER),),
     ),
     Rule(
         key="get_metric_in_training_builders",

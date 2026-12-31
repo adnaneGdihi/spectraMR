@@ -13,10 +13,10 @@ from typing import Literal
 import torch
 
 __all__ = [
-    "canonical_plane_axes",
     "PE_AXES",
     "UNDECLARED_PE_AXIS",
     "PeAxis",
+    "canonical_plane_axes",
     "canonical_to_tio",
     "check_pe_axis",
     "pe_axis_of_plane_dim",

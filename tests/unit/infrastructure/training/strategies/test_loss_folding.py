@@ -242,7 +242,7 @@ def test_the_bases_own_none_is_not_a_declaration() -> None:
 
 def _unpaired_cfg(image_losses: list[dict]) -> TrainingSettings:
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+        data={"loader": {"batch_size": 2}},
         model={"model_type": "cyclegan_generator", "in_channels": 1, "out_channels": 1},
         optimization={"optimizer": {"learning_rate": 2e-4}},
         logging={},
@@ -570,3 +570,24 @@ def test_the_fold_and_a_computer_agree_on_every_name_and_iteration(arm: str) -> 
         assert dict(fold_weights(names, inline, table, {}, it)) == expected, (arm, it)
     if arm in _GATED_ARMS:
         assert fold_weights(names, inline, table, {}, 0) != fold_weights(names, inline, table, {}, window)
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [("alternate_repetition", {"masked_kspace_l2"}), ("input", {"measurement_consistency"})],
+)
+def test_ei_computes_masked_l2_inline_only_under_the_alternate_repetition_anchor(target, expected):
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.training.strategies.equivariant_imaging_strategy import (
+        EquivariantImagingStrategy,
+    )
+    from spectramr.infrastructure.training.strategies.loss_folding import (
+        inline_losses_for,
+        list_folding,
+    )
+
+    ei = SimpleNamespace(measurement_target=target, robust_correction=False)
+    settings = SimpleNamespace(training=SimpleNamespace(equivariant_imaging=ei))
+    assert inline_losses_for(EquivariantImagingStrategy, settings) == expected
+    assert list_folding(EquivariantImagingStrategy)["kspace_losses"] is False

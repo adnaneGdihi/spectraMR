@@ -51,6 +51,14 @@ def test_flux_conservation_zero_when_balanced() -> None:
     assert loss(v, inlet, outlet).item() == 0.0
 
 
+def test_flux_conservation_refuses_a_mask_of_another_shape() -> None:
+    """``[B, H, W]`` against ``[B, 1, H, W]`` would weigh every sample with the masks of the others."""
+    v, own = torch.ones(2, 1, 4, 4), torch.ones(2, 1, 4, 4)
+    for name, masks in (("inlet_mask", (own[:, 0], own)), ("outlet_mask", (own, own[:1]))):
+        with pytest.raises(ValueError, match=name):
+            ThroughPlaneFluxConservationLoss()(v, *masks)
+
+
 def test_unwrap_penalty_only_beyond_venc() -> None:
     loss = VelocityUnwrapConsistencyLoss(venc=10.0)
     within = torch.full((4,), 5.0)

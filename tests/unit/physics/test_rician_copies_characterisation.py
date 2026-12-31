@@ -7,8 +7,6 @@ pinned here decide which copies may share code without changing what any run dra
 
 from __future__ import annotations
 
-import math
-
 import pytest
 import torch
 
@@ -17,7 +15,6 @@ from spectramr.core.metrics.meta_evaluation.simulator import (
     degrade_rician_noise_std_scaled,
 )
 from spectramr.core.rician_noise import absolute_sigma_rician
-from spectramr.infrastructure.physics.noise_simulation import NoiseSimulator
 from spectramr.infrastructure.physics.per_sample_rng import per_sample_normal_pair
 from spectramr.models.generators import pmps_corruption_operators as pmps
 
@@ -66,20 +63,6 @@ def test_meta_eval_copy_draws_whole_fields_and_keeps_the_sign() -> None:
     assert not torch.equal(n1, p1)
 
 
-def test_noise_simulator_scales_by_root_two_and_draws_snr_first() -> None:
-    x = _image()
-    torch.manual_seed(SEED)
-    out = NoiseSimulator(snr_range=(20.0, 20.0), noise_type="rician")(x)
-    torch.manual_seed(SEED)
-    torch.rand(x.shape[0], 1, 1, 1)  # the SNR draw comes before the noise
-    n1, n2 = torch.randn_like(x), torch.randn_like(x)
-    level = torch.quantile(x.abs().flatten(1), 0.95, dim=1).view(-1, 1, 1, 1)
-    s = level / (10.0 ** (20.0 / 20.0) + 1e-8) / math.sqrt(2)
-    closed = _rician(x, s, n1, n2)
-    # Complex abs (a hypot), not sqrt of a sum of squares: equal to rounding, not bit for bit.
-    torch.testing.assert_close(out, closed, rtol=1e-6, atol=1e-7)
-    torch.manual_seed(SEED)
-    assert not torch.equal(out, _rician(x, s, *_global_pair(x)))
 
 
 def _previous_rician_noise_absolute_sigma(x: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:

@@ -30,6 +30,8 @@ OFFGRID_REFUSED_PREFIXES: tuple[str, ...] = (
     "ndcr",
     "unobservable_",
     "ring_input_noise_gain_",
+    "ring_guide_gain_",
+    "ring_guide_error_gap_",
     "heldout_sampler_",
 )
 

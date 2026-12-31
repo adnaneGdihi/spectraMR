@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.infrastructure.training.strategies.mixins.validation_targets import TARGET_SUFFIXES
 from spectramr.infrastructure.training.utils.coil_scoring_basis import to_raw_basis
 
@@ -144,11 +145,8 @@ def unmeasured_change_ratio(
     ~0 when the prediction copies ``x_t`` there, ~1 for an independent prediction.
     ``acquired`` is the ``[B, 1, H, W]`` acquired-line plane; None means every bin.
     """
-    region = 1.0 - mask.float()
-    if acquired is not None:
-        region = region * acquired
-    return torch.linalg.vector_norm((pred - x_t) * region) / torch.linalg.vector_norm(
-        target * region
+    return shared_metric("unmeasured_bin_change_ratio", pred.device)(
+        pred, target, x_t=x_t, mask=mask, acquired=acquired
     )
 
 

@@ -1,7 +1,6 @@
 """Unit tests for training strategy interface contracts.
 
 Targets ``spectramr.infrastructure.training.strategy_interfaces``:
-- ``ILossComputer`` abstract base class
 - ``IAMPPolicy`` abstract base class
 - ``IMetricsReporter`` abstract base class
 - ``IOptimizerStepper`` re-export
@@ -58,24 +57,12 @@ class _ConcreteLossComputer:
 # ---------------------------------------------------------------------------
 
 
-def test_canary_import_interfaces() -> None:
-    from spectramr.infrastructure.training.strategy_interfaces import (
-        IAMPPolicy,
-        ILossComputer,
-        IMetricsReporter,
-    )
-
-    assert IAMPPolicy is not None
-    assert ILossComputer is not None
-    assert IMetricsReporter is not None
-
-
 # ---------------------------------------------------------------------------
 # Abstract classes cannot be instantiated directly
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("interface_name", ["ILossComputer", "IAMPPolicy", "IMetricsReporter"])
+@pytest.mark.parametrize("interface_name", ["IAMPPolicy", "IMetricsReporter"])
 def test_abstract_class_cannot_be_instantiated(interface_name: str) -> None:
     import spectramr.infrastructure.training.strategy_interfaces as mod
 
@@ -131,16 +118,6 @@ def test_concrete_loss_computer_returns_dict() -> None:
 # ---------------------------------------------------------------------------
 # Edge: abstract method raises NotImplementedError for partial implementation
 # ---------------------------------------------------------------------------
-
-
-def test_loss_computer_abstract_method_raises() -> None:
-    from spectramr.infrastructure.training.strategy_interfaces import ILossComputer
-
-    class _Partial(ILossComputer):
-        pass  # does not implement compute_loss
-
-    with pytest.raises(TypeError):
-        _Partial()
 
 
 def test_amp_policy_abstract_methods_raise() -> None:

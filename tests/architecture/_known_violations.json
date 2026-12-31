@@ -104,7 +104,7 @@
       "forbidden_layer": "spectramr.infrastructure"
     },
     {
-      "file": "spectramr/models/factories/model_factory.py",
+      "file": "spectramr/models/init_registry.py",
       "layer": "spectramr.models",
       "import": "spectramr.application.pipelines.pggs_pipeline",
       "forbidden_layer": "spectramr.application"
@@ -194,20 +194,13 @@
       "note": "Three .item()s building a diagnostic f-string. Guarded by a debug condition, so the sync is conditional -- but the guard is evaluated per step and the string is built eagerly."
     },
     {
-      "file": "spectramr/infrastructure/training/strategies/reconstruction.py",
-      "method": "_compute_losses_impl",
+      "file": "spectramr/infrastructure/training/strategies/engine/reconstruction_parts.py",
+      "method": "__call__",
       "call": "item()",
       "count": 1,
-      "note": "PINN loss formatted into a debug log line inside the step."
-    },
-    {
-      "file": "spectramr/infrastructure/training/strategies/masked_strategy.py",
-      "method": "_compute_losses_impl",
-      "call": "if any()",
-      "count": 1,
-      "note": "Recorded 2026-08-23 by the D12#5 implicit-sync visitor. 'mask_expanded.any()' gates a telemetry-only masked_mse. Unconditional per-step sync for a metric; a torch.where keeps it on device."
+      "note": "PinnResidual formats the PINN loss into a debug log line; the .item() sits behind the DEBUG level check."
     }
-  ],
+    ],
   "stray_prints": [],
   "raw_torch_fft": [
     {
@@ -217,10 +210,6 @@
     {
       "file": "spectramr/core/metrics/nr_texture.py",
       "note": "integration-surfaced post-consolidation; TODO route via fft_ops port"
-    },
-    {
-      "file": "spectramr/infrastructure/sensors/adapters/respiratory.py",
-      "note": "sensor signal processing \u2014 TODO route via fft_ops"
     },
     {
       "file": "spectramr/infrastructure/training/strategies/physics_equivariant_ssl_strategy.py",
@@ -311,12 +300,6 @@
       "call": "nib.load",
       "count": 1,
       "note": "c: needs nib.as_closest_canonical on the image object; the facade returns on-disk axis order plus affine"
-    },
-    {
-      "file": "spectramr/data/hardware_warp_pose_set_builder.py",
-      "call": "sitk.ReadImage",
-      "count": 2,
-      "note": "c: needs a SimpleITK image (float32 cast, spatial metadata) for sitk registration"
     },
     {
       "file": "spectramr/data/inspect/loader.py",

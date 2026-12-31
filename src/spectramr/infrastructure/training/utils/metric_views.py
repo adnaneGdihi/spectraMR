@@ -54,7 +54,11 @@ class MetricViews(NamedTuple):
         pair = self.complex_pair
         if pair is not None:
             kwargs["complex_pair"] = pair
-        return computer.compute(self.pred, self.target, **kwargs)
+        scores = computer.compute(self.pred, self.target, **kwargs)
+        scorer = getattr(computer, "__dict__", {}).get("downstream_scorer")
+        if scorer is not None:
+            scores.update(scorer(self.pred, self.target))
+        return scores
 
 
 def real_stacked_to_complex(t: torch.Tensor) -> torch.Tensor:

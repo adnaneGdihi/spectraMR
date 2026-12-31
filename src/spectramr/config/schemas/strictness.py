@@ -19,13 +19,16 @@ Tier guide
     ``ValidationError`` rather than a silently-dropped facade knob (CLAUDE.md
     pitfall #9 / #16). Use this unless you have a concrete reason not to.
 
-``CompatSchema``
-    ``extra='ignore'`` — reserved for the v6.0<->v6.1 forward-compat blocks
-    that must accept *additive* sub-fields from a newer YAML without rejecting an
-    older config (e.g. ``model:`` / ``data:`` while ~30 ``inprogress`` configs
-    still omit the v6.1 keys). The cost is that a typo in such a block is
-    swallowed, so keep these few and prefer tightening to ``StrictSchema`` once
-    the corpus has migrated.
+``NamedKeySchema``
+    ``StrictSchema`` with a message that also gives the closest known key; the
+    ``losses`` blocks use it, where the names are many and alike.
+
+``DeadKeySchema``
+    ``NamedKeySchema`` for a block whose old YAMLs still set keys that nothing
+    reads. The class lists them in ``DEAD_KEYS``: those load and are dropped (the
+    execution ledger and ``spectramr audit`` report them), any other unknown key is
+    refused. Remove a key from the list once no YAML sets it; never add one for a
+    new setting.
 
 ``StrategySchema``
     ``extra='allow'`` — reserved for the strategy / adapter / audit blocks that
@@ -43,7 +46,10 @@ use ``model_type`` / ``model_kwargs`` / ``model_domain`` field names).
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict
+import difflib
+from typing import Any, ClassVar
+
+from pydantic import BaseModel, ConfigDict, model_validator
 
 
 class StrictSchema(BaseModel):
@@ -52,8 +58,34 @@ class StrictSchema(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, protected_namespaces=())
 
 
-class CompatSchema(BaseModel):
-    """Frozen, ``extra='ignore'`` — forward-compat blocks only (see module docstring)."""
+class NamedKeySchema(BaseModel):
+    """:class:`StrictSchema` whose refusal names each unknown key and the closest known one."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, protected_namespaces=())
+
+    DEAD_KEYS: ClassVar[frozenset[str]] = frozenset()
+
+    # Runs after the validators of a subclass, so a retired key keeps its own message.
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_unknown_keys(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        known = set(cls.model_fields)
+        parts = []
+        for key in sorted(str(k) for k in data if k not in known | cls.DEAD_KEYS):
+            near = difflib.get_close_matches(key, known, n=1)
+            parts.append(f"{key!r}" + (f" (did you mean {near[0]!r}?)" if near else ""))
+        if parts:
+            raise ValueError(
+                f"{cls.__name__} has no setting {', '.join(parts)}; it would have no effect. "
+                f"Known settings: {', '.join(sorted(known))}."
+            )
+        return data
+
+
+class DeadKeySchema(NamedKeySchema):
+    """:class:`NamedKeySchema` that drops the keys of ``DEAD_KEYS`` (see module docstring)."""
 
     model_config = ConfigDict(extra="ignore", frozen=True, protected_namespaces=())
 
@@ -64,4 +96,4 @@ class StrategySchema(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True, protected_namespaces=())
 
 
-__all__ = ["CompatSchema", "StrategySchema", "StrictSchema"]
+__all__ = ["DeadKeySchema", "NamedKeySchema", "StrategySchema", "StrictSchema"]

@@ -26,6 +26,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.privileged_learning_strategy import (
     DomainDiscriminator,
     PrivilegedLearningStrategy,
@@ -56,7 +57,9 @@ def _make_strategy(ckpt=None) -> PrivilegedLearningStrategy:
     only with a stage-1 ``ckpt``; without one beta is 0 and no teacher is built."""
     s = object.__new__(PrivilegedLearningStrategy)
     s._owned_modules, s._owned_wrappers = {}, {}
+    s.loop_state = LoopState()
     s.device = torch.device("cpu")
+    s._marker_rng = torch.Generator().manual_seed(0)
 
     student = _TinyStudent()
     dummy = nn.Parameter(torch.zeros(1))
@@ -224,44 +227,18 @@ class TestPrivilegedGammaKnobRemoved:
 
 
 class TestPrivilegedMarkerCountCurriculum:
-    """F6 regression: the curriculum drops a fraction of marker *entries*
-    (count), it does not uniformly attenuate the marker amplitude.
-    """
+    """The curriculum drops whole markers, at random over the image, at full amplitude."""
 
-    def test_keep_mask_entry_count_decreases_with_epoch(self):
+    def test_the_final_fifth_of_training_shows_no_marker(self):
         s = _make_strategy()
-        # Strong decay so the kept-entry count visibly shrinks across epochs.
+        s._tau0, s._n_min, s._n_max, s._total_epochs = 1000.0, 0.3, 1.0, 10
+        assert s._curriculum_marker_fraction(7) > 0.9
+        assert s._curriculum_marker_fraction(8) == 0.0
+        assert s._curriculum_marker_fraction(9) == 0.0
+
+    def test_the_visible_fraction_decays_with_epoch(self):
+        s = _make_strategy()
         s._tau0, s._n_min, s._n_max = 1.0, 0.0, 1.0
-
-        marker = torch.ones(1, 1, 8, 8)  # 64 discrete entries
-        counts = []
-        for epoch in (0, 1, 2, 4, 8):
-            keep_frac = s._curriculum_marker_fraction(epoch)
-            mask = s._marker_keep_mask(marker, keep_frac)
-            # Mask is binary (entries kept = 1.0, dropped = 0.0), NOT a scalar
-            # amplitude scale — assert it only contains 0/1 values.
-            uniq = set(torch.unique(mask).tolist())
-            assert uniq <= {0.0, 1.0}, f"mask must be binary keep/drop, got {uniq}"
-            counts.append(int(mask.sum().item()))
-
-        # Count must be non-increasing and strictly decrease overall (drop).
-        assert counts == sorted(counts, reverse=True), (
-            f"kept marker count must be non-increasing over epochs: {counts}"
-        )
-        assert counts[0] > counts[-1], (
-            f"kept marker count must decrease through training: {counts}"
-        )
-
-    def test_curriculum_is_count_based_not_amplitude(self):
-        """Distinguishes count-dropout from the pre-fix amplitude scaling:
-        applying the mask to a uniform marker yields a tensor whose *nonzero*
-        entries keep their original amplitude (1.0), rather than every entry
-        scaled by a fraction < 1."""
-        s = _make_strategy()
-        marker = torch.full((1, 1, 4, 4), 3.0)
-        masked = marker * s._marker_keep_mask(marker, 0.5)
-        nonzero = masked[masked != 0]
-        assert torch.all(nonzero == 3.0), (
-            "surviving marker entries must keep full amplitude (count dropout), "
-            "not be uniformly attenuated"
-        )
+        fractions = [s._curriculum_marker_fraction(e) for e in (0, 1, 2, 4, 8)]
+        assert fractions[0] == 1.0 and fractions == sorted(fractions, reverse=True)
+        assert fractions[-1] < 1e-3

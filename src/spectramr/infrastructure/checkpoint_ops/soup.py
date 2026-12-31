@@ -19,6 +19,7 @@ from spectramr.infrastructure.optimization.mode_connectivity import (
 )
 from spectramr.infrastructure.optimization.norm_statistics import recompute_norm_statistics
 from spectramr.infrastructure.optimization.weight_averaging import WeightAverager, blend_states
+from spectramr.models.blocks.kan_regrid import state_on_grids_of
 
 __all__ = ["ForeignParentError", "NoIngredientAcceptedError", "SoupGreedy", "SoupUniform"]
 
@@ -84,6 +85,7 @@ class SoupUniform:
         _check_ancestry(ctx)
         metric, worst = cfg.selection.metric, None
         parts, snaps = _snapshots(ctx)
+        snaps = [state_on_grids_of(ctx.model, sd, snaps[0]) for sd in snaps]
         for a, b in itertools.combinations(range(len(ctx.sources)), 2):
             result = support.barrier_between(
                 ctx, snaps[a], snaps[b],
@@ -150,7 +152,7 @@ class SoupGreedy:
         soup = snaps[order[0]]
         best, accepted, worst = singles[order[0]], [order[0]], None
         for i in order[1:]:
-            cand = snaps[i]
+            cand = state_on_grids_of(ctx.model, snaps[i], soup)
             result = support.barrier_between(
                 ctx, soup, cand, metric=metric, grid=cfg.barrier.grid_points,
                 num_batches=cfg.barrier.num_batches,

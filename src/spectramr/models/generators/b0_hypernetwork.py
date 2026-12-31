@@ -70,7 +70,7 @@ class B0HyperNetwork(nn.Module):
             remaining -= out_size
 
     def init_from_template(self, flat_template: torch.Tensor) -> None:
-        """Set the head biases to the template weights, so step 0 reproduces the template."""
+        """Set the head biases to the template weights, so step 0 stays near the template."""
         if flat_template.numel() != self.target_param_count:
             raise ValueError(
                 f"template has {flat_template.numel()} values, hypernetwork emits "
@@ -80,6 +80,7 @@ class B0HyperNetwork(nn.Module):
         with torch.no_grad():
             for head in self.heads:
                 n = head.out_features
+                head.weight.mul_(1e-2)  # default weights are larger than the template itself  # ty: ignore[not-callable]
                 head.bias.copy_(flat_template[offset : offset + n])
                 offset += n
 
@@ -93,6 +94,9 @@ class B0HyperNetwork(nn.Module):
     def forward(self, b0: torch.Tensor) -> torch.Tensor:
         """Return generated weights, shape [B, target_param_count]."""
         h = self.backbone(self._embed_b0(b0))
+        # Mean over features, not sum: one optimizer step otherwise moves a generated weight
+        # hundreds of times further than an ordinary one and saturates the output tanh.
+        h = h / h.shape[-1]
         return torch.cat([head(h) for head in self.heads], dim=-1)
 
 

@@ -9,6 +9,7 @@ import torch
 
 from spectramr.config.schemas.loss import LossConfigSchema
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.config.schemas.training.calibrated_qmap import CalibratedQMapConfigSchema
 from spectramr.infrastructure.training.strategies.calibrated_qmap_strategy import (
     CalibratedQMapStrategy,
@@ -44,6 +45,7 @@ def _strategy(
     """The strategy configured from ``training.calibrated_qmap``."""
     s = CalibratedQMapStrategy.__new__(CalibratedQMapStrategy)
     s.device = torch.device("cpu")
+    s.loop_state = LoopState()
     model = model or BlochParameterBottleneckGenerator(in_channels=3, base_channels=8)
     block = {"gain_mode": mode, **extra}
     if gains is not None:

@@ -67,7 +67,7 @@ def test_planted_values_that_do_not_fit_the_method(method, scan, own, says) -> N
 
 @pytest.mark.parametrize(
     "planted",
-    [{"TR": 0.0066}, {"TE": [0.01, 0.02]}, {"TI": [0.1, 3.0]}, {"FA": [0.05, 0.35]}],
+    [{"TR": 0.0066}, {"TE": [0.01, 0.02]}, {"TI": [0.1, 3.0]}, {"FA": [0.05, 0.35]}, {"PLD": 1.8}, {"B0": 127.7}],
 )
 def test_planted_seconds_and_radians(planted) -> None:
     with pytest.raises(ValueError, match="state it in"):
@@ -84,3 +84,26 @@ def test_no_block_states_nothing_and_a_yaml_key_is_refused() -> None:
     assert scan_values(_config({}, TI=-1.0).data) == {"TI": [-1.0]}
     with pytest.raises(ValueError, match="framework-owned"):
         resolve_generator_kwargs(_config({"scan_values": {}}), model_cls=ClassicalRecon)
+
+
+def test_a_field_is_handed_to_the_method_that_requires_it() -> None:
+    stated = {"TE": 10.0, "B0": 3.0, "PLD": 1800.0}
+    built = resolve_generator_kwargs(
+        _config({"method": "prf_temperature"}, **stated), model_cls=ClassicalRecon
+    )
+    assert built["scan_values"] == {"TE": [10.0], "B0": [3.0]}
+
+
+def test_a_delay_reaches_the_method_in_its_own_unit() -> None:
+    solvers = pytest.importorskip("spectramr_io.solvers")
+    given = {"labelling": "pcasl", "t1_blood": 1.65}
+    scan = {"PLD": [2000.0], "LD": [1800.0]}
+    out = with_scan_parameters(solvers.solver_meta("asl_cbf"), given, scan)
+    assert (out["delay"], out["tau"]) == pytest.approx((2.0, 1.8))
+
+
+@pytest.mark.parametrize("planted", [{}, {"mt_state": [1.0, 0.0]}, {"mt_state": [0.0, 0.0, 1.0]}])
+def test_planted_an_order_of_the_mt_images_the_method_does_not_read(planted) -> None:
+    solvers = pytest.importorskip("spectramr_io.solvers")
+    with pytest.raises(ValueError, match="mt_state"):
+        with_scan_parameters(solvers.solver_meta("mtr"), {}, planted)

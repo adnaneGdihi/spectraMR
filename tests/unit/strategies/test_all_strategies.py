@@ -106,20 +106,6 @@ class TestN2NStrategy:
         assert hasattr(NoiseToNoiseStrategy, "__init__")
 
 
-class TestStandardStrategy:
-    """Test standard strategy."""
-
-    def test_strategy_exists(self):
-        """Test standard strategy exists."""
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            from spectramr.infrastructure.training.strategies.standard_strategy import (
-                StandardTrainingStrategy,
-            )
-
-        assert hasattr(StandardTrainingStrategy, "__init__")
 
 
 class TestPhysicsDrivenStrategy:

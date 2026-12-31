@@ -27,10 +27,10 @@ References:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
 from spectramr.core.module_utils import unwrap_model
@@ -45,7 +45,6 @@ from spectramr.infrastructure.physics.acquisition.mrf_acquisition_manifold impor
     slew_estimate,
 )
 from spectramr.infrastructure.physics.acquisition.mrf_crlb import (
-    expected_relative_crlb,
     log_grid_prior,
     sample_log_uniform_prior,
 )
@@ -53,13 +52,26 @@ from spectramr.infrastructure.physics.manifolds.time_reparameterisation import (
     apply_time_reparam,
 )
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.rng_streams import strategy_generator
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.generators.mrf_pulse_design import MRFPulseDesign
+from spectramr.models.losses.elementary import shared_loss
+
+from .engine import (
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+    StepContext,
+)
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term
+from .listed_loss_build import listed_loss, pair_term
 
 
-class ConformalMRFDictlessReconStrategy(BaseTrainingStrategy):
+class ConformalMRFDictlessReconStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Trains a conformal fingerprint embedding for dictionary-free MRF.
 
     Loss = cosine-agreement between ``ψ(f)`` and ``f`` pairwise
@@ -71,8 +83,10 @@ class ConformalMRFDictlessReconStrategy(BaseTrainingStrategy):
         "Its generator embeds fingerprints; the output is an embedding, not an image."
     )
 
-    # Computes its own objective and reads no `losses:` block, so an empty builder stack
-    # is the design (LossBuilder.validate) and any declared image loss is a decoy.
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "cosine_agreement": "image_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"cosine_agreement"})
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
 
@@ -180,39 +194,32 @@ class ConformalMRFDictlessReconStrategy(BaseTrainingStrategy):
         x_n = x / nrm
         return x_n @ x_n.transpose(-1, -2)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch
-        input_batch = self._as_fingerprints(input_batch)
-        embedded = self.generator_model(input_batch)
-        cos_emb = self._pairwise_cos(embedded)
-        cos_raw = self._pairwise_cos(input_batch)
-        agree = (cos_emb - cos_raw).pow(2).mean()
-        # Optional conformality penalty when the model exposes Jacobian.
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        return PreparedInputs(self._as_fingerprints(step.input_batch))
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            pair_term(self, "conformal_mrf_cos_agree", "cosine_agreement", self._cosines),
+            Term("conformal_mrf_jacobian_penalty", self._conformality, self.lambda_c),
+        )
+
+    def _cosines(self, ctx: StepContext) -> tuple[torch.Tensor, ...]:
+        return self._pairwise_cos(ctx.graded.pred), self._pairwise_cos(ctx.prepared.model_input)
+
+    def _conformality(self, ctx: StepContext) -> torch.Tensor:
+        """The Jacobian penalty of a model that exposes ``jacobian_at``; 0 otherwise."""
+        fingerprints = ctx.prepared.model_input
         jac = None
         if hasattr(self.generator_model, "jacobian_at"):
-            jac = self.generator_model.jacobian_at(input_batch[: min(2, input_batch.shape[0])])
-        if jac is not None and jac.dim() >= 3:
-            sv = torch.linalg.svdvals(jac)
-            frob_sq = jac.pow(2).sum(dim=(-1, -2))
-            target_val = jac.shape[-2] * sv[..., 0].pow(2)
-            conf_loss = (frob_sq - target_val).pow(2).mean()
-        else:
-            conf_loss = embedded.new_zeros(())
-        total = agree + self.lambda_c * conf_loss
-        return {
-            "g_total_loss": total,
-            "conformal_mrf_cos_agree": agree.detach(),
-            "conformal_mrf_jacobian_penalty": conf_loss.detach(),
-        }
+            jac = self.generator_model.jacobian_at(fingerprints[: min(2, fingerprints.shape[0])])
+        if jac is None or jac.dim() < 3:
+            return ctx.graded.pred.new_zeros(())
+        sv = torch.linalg.svdvals(jac)
+        frob_sq = jac.pow(2).sum(dim=(-1, -2))
+        return shared_loss("l2")(frob_sq, jac.shape[-2] * sv[..., 0].pow(2))
 
 
-class CRLBMRFPulseDesignStrategy(BaseTrainingStrategy):
+class CRLBMRFPulseDesignStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Beltrami-CRLB-optimal MRF pulse-sequence design (MRF §4).
 
     The generator (``mrf_pulse_design``) emits one ``[T, 2]`` (flip angle rad, TR ms) train,
@@ -228,6 +235,9 @@ class CRLBMRFPulseDesignStrategy(BaseTrainingStrategy):
     )
 
     # The CRLB is the whole objective; a declared image loss would be a decoy.
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "relative_crlb": "image_losses",
+    }
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
     checkpointed_streams: ClassVar[tuple[str, ...]] = ("_prior_rng",)
@@ -297,7 +307,7 @@ class CRLBMRFPulseDesignStrategy(BaseTrainingStrategy):
     def _crlb_objective(self, pulse: torch.Tensor, t1: torch.Tensor, t2: torch.Tensor) -> torch.Tensor:
         """Expected relative CRLB of the bound-projected ``pulse``; shared by train and val."""
         legal = project_pulse_to_bound(pulse, self.bound)
-        return expected_relative_crlb(legal, t1, t2, te_ms=self.te_ms)
+        return listed_loss(self, "relative_crlb")(legal, t1, t2, te_ms=self.te_ms)
 
     #: The open validation pass's design scores; ``None`` outside a pass.
     _pass_scores: dict[str, float] | None = None
@@ -354,33 +364,32 @@ class CRLBMRFPulseDesignStrategy(BaseTrainingStrategy):
             generator.train(was_training)
         return {k: float(v) for k, v in values.items()}
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch, target_batch
-        pulse = self._design(self.generator_model(input_batch))
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """The design, and the T1/T2 prior it is scored over."""
+        pulse = self._design(self.generator_model(prepared.model_input))
         t1, t2 = sample_log_uniform_prior(
             self.prior_samples, self.t1_range_ms, self.t2_range_ms, generator=self._prior_rng
         )
-        t1 = t1.to(pulse.device, non_blocking=True)
-        t2 = t2.to(pulse.device, non_blocking=True)
-        crlb = self._crlb_objective(pulse, t1, t2)
-        smooth = pulse.diff(dim=0).pow(2).mean()
-        total = crlb + self.lambda_beltrami * smooth
-        return {
-            "g_total_loss": total,
-            "crlb_objective": crlb.detach(),
-            "pulse_beltrami_smoothness": smooth.detach(),
-            "pulse_sar_proxy": sar_estimate(pulse).detach(),
-            "pulse_slew_proxy": slew_estimate(pulse).detach(),
-        }
+        prior = [t.to(pulse.device, non_blocking=True) for t in (t1, t2)]
+        return Prediction(pulse, intermediates=prior)
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            Term("crlb_objective", self._crlb_term, "relative_crlb"),
+            Term(
+                "pulse_beltrami_smoothness",
+                lambda ctx: shared_loss("temporal_difference_energy")(ctx.graded.pred),
+                self.lambda_beltrami,
+            ),
+            Term("pulse_sar_proxy", lambda ctx: sar_estimate(ctx.graded.pred), None),
+            Term("pulse_slew_proxy", lambda ctx: slew_estimate(ctx.graded.pred), None),
+        )
+
+    def _crlb_term(self, ctx: StepContext) -> torch.Tensor:
+        return self._crlb_objective(ctx.graded.pred, *ctx.prediction.intermediates)
 
 
-class CrossScannerMRFHarmonisationStrategy(BaseTrainingStrategy):
+class CrossScannerMRFHarmonisationStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Per-scanner time reparameterisation for cross-vendor MRF
     harmonisation (MRF §5).
 
@@ -401,6 +410,10 @@ class CrossScannerMRFHarmonisationStrategy(BaseTrainingStrategy):
         "image."
     )
 
+    inline_losses: ClassVar[frozenset[str] | None] = frozenset()
+    folds_image_losses: ClassVar[bool | None] = True
+    folded_total_column: ClassVar[str | None] = "harmonisation_residual"
+
     def __init__(self, env: TrainingEnvironment, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
         cfg = getattr(self.config.training, "cross_scanner_mrf_harmonisation", None)
@@ -414,45 +427,43 @@ class CrossScannerMRFHarmonisationStrategy(BaseTrainingStrategy):
         expose = getattr(self.config.data, "expose", None)
         self.requires_scanner_id = bool(getattr(expose, "scanner_id", False))
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch
-        # generator_model is a ScannerTimeReparam: forward returns τ[B, T].
-        b = input_batch.shape[0]
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
         # Per-scanner conditioning: pass scanner_id (when the batch provides it)
         # so the model indexes its per-scanner τ table instead of a single
         # global vector. Absent is allowed only when the arm does not declare
         # data.expose.scanner_id; otherwise every vendor would share scanner 0's τ.
-        resolved = self._resolve_legacy_batch(input_batch, kwargs)
+        resolved = self._resolve_legacy_batch(step.input_batch, step.extras)
         scanner_id = read_batch_field(resolved, "scanner_id")
         if scanner_id is None:
-            scanner_id = kwargs.get("scanner_id")
+            scanner_id = step.extras.get("scanner_id")
         if scanner_id is None and self.requires_scanner_id:
             raise ValueError(
                 "cross_scanner_mrf_harmonisation: data.expose.scanner_id is declared but the "
                 "batch carries no scanner_id, so every scanner would share one τ."
             )
-        tau = self.generator_model(batch_size=b, scanner_id=scanner_id)
-        # Warp the canonical fingerprint by τ; ``input_batch`` is the observed.
-        warped = apply_time_reparam(target_batch, tau)
-        residual = F.mse_loss(warped, input_batch)
-        # Anchor τ near identity using SRV regulariser surrogate (L2 on raw).
-        anchor = (
-            (tau - torch.linspace(0, tau.shape[-1] - 1, tau.shape[-1], device=tau.device))
-            .pow(2)
-            .mean()
+        return PreparedInputs(step.input_batch, batch_context={"scanner_id": scanner_id})
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        # generator_model is a ScannerTimeReparam: forward returns τ[B, T].
+        b = prepared.model_input.shape[0]
+        scanner_id = prepared.batch_context["scanner_id"]
+        return Prediction(self.generator_model(batch_size=b, scanner_id=scanner_id))
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        # Warp the canonical fingerprint (the target) by τ; the input is the observed one.
+        warped = apply_time_reparam(step.target_batch, prediction.output)
+        return LossInputs(pred=warped, target=step.input_batch)
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            Term(
+                "harmonisation_tau_anchor",
+                lambda ctx: shared_loss("time_warp_identity")(ctx.prediction.output),
+                self.lambda_anchor,
+            ),
         )
-        total = residual + self.lambda_anchor * anchor
-        return {
-            "g_total_loss": total,
-            "harmonisation_residual": residual.detach(),
-            "harmonisation_tau_anchor": anchor.detach(),
-        }
 
 
 __all__ = [

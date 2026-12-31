@@ -201,8 +201,6 @@ def _runnable_config():
         {
             "config_version": CANONICAL_CONFIG_VERSION,
             "data": {
-                "train_path": "/tmp/train",
-                "val_path": "/tmp/val",
                 "loader": {"batch_size": 2},
                 "dataset_type": "mrixfields",
             },

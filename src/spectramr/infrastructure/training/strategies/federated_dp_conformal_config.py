@@ -1,4 +1,4 @@
-"""Settings reader of FederatedDPConformalULFStrategy, moved out of the class file."""
+"""Settings reader of FederatedDPConformalULFStrategy."""
 
 from __future__ import annotations
 

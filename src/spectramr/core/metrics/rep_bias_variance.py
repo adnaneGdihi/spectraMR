@@ -42,23 +42,20 @@ share one unit and ``bias_squared`` is a plain difference.
 
 ``rep_cross_error``
     :math:`\overline{\operatorname{Re}\langle y_2-f,\;y_3-f\rangle}` for two repetitions
-    the estimator did not read. With :math:`y_k=x+d_k+n_k` and the :math:`d_k+n_k`
-    zero-mean and independent across repetitions, its expectation is
+    the estimator did not read: ``alt_kspace`` (:math:`y_2`) and ``heldout_a``
+    (:math:`y_3`, data.emit_heldout_repetitions). With :math:`y_k=x+d_k+n_k` and the
+    :math:`d_k+n_k` zero-mean and independent across repetitions, its expectation is
     :math:`\lVert f-x\rVert^2`: no noise level, no coil maps, and a repetition-specific
     discrepancy :math:`d_k` (motion, drift) drops out, where it stays in the corrected
     MSE at :math:`\lVert\bar d\rVert^2`. The difference of the two columns therefore
-    estimates the reference's discrepancy energy. The third repetition is recovered as
-    :math:`y_3=2t-y_2` from the leave-one-out reference :math:`t`, so the metric is
-    **valid only when the reference is the mean of exactly two repetitions, one of
-    them** ``alt_kspace`` (M4Raw groups of three); nothing in the batch can check this.
+    estimates the reference's discrepancy energy.
 
 ``rep_heldout_error``
-    :math:`\overline{\lVert y_3-f\rVert^2}` against the third repetition alone (recovered
-    as above, same validity limit). Its expectation is the error plus the noise of one
-    repetition, a constant across arms, so differences between arms are error
-    differences. It is the only column here that stays valid for an estimator that
-    **read** ``alt_kspace`` (a kernel taken from the second repetition): that
-    repetition's noise is then in the estimate, and in every reference containing it.
+    :math:`\overline{\lVert y_3-f\rVert^2}` against ``heldout_a`` alone. Its expectation
+    is the error plus the noise of one repetition, a constant across arms, so differences
+    between arms are error differences. It is the only column here that stays valid for an
+    estimator that **read** ``alt_kspace`` (a kernel taken from the second repetition):
+    that repetition's noise is then in the estimate, and in every reference containing it.
 
 Every metric raises on a missing context field and returns a device scalar.
 """
@@ -136,26 +133,18 @@ def _corrected_mse(
     return sample_mean(_corrected_mse_samples(metric, prediction, target, ctx))
 
 
-def _unread_pair(
-    metric: str, prediction: Tensor, target: Tensor | None, ctx: MetricContext
-) -> tuple[Tensor, Tensor, Tensor]:
-    """``(f, y2 - f, y3 - f)`` with ``y3 = 2t - y2`` and both repetitions aligned to ``f``."""
+def _unread(metric: str, f: Tensor, repetition: Tensor | None, field: str) -> Tensor:
+    """``y - f`` for a repetition ``y`` the estimator did not read, aligned to ``f``."""
+    y = images(repetition, field=field, metric=metric)
+    if y.shape != f.shape:
+        raise ValueError(f"{metric}: {field} {tuple(y.shape)} vs prediction {tuple(f.shape)}.")
+    return align(y, f) - f
+
+
+def _cross_error(metric: str, prediction: Tensor, ctx: MetricContext) -> Tensor:
     f = coil_images(prediction)
-    t = images(target, field="target", metric=metric)
-    second = images(ctx.alt_kspace, field="alt_kspace", metric=metric)
-    if t.shape != f.shape or second.shape != f.shape:
-        raise ValueError(
-            f"{metric}: target {tuple(t.shape)} and alt_kspace {tuple(second.shape)} must "
-            f"match the prediction {tuple(f.shape)}."
-        )
-    third = 2.0 * t - second
-    return f, align(second, f) - f, align(third, f) - f
-
-
-def _cross_error(
-    metric: str, prediction: Tensor, target: Tensor | None, ctx: MetricContext
-) -> Tensor:
-    _, u, v = _unread_pair(metric, prediction, target, ctx)
+    u = _unread(metric, f, ctx.alt_kspace, "alt_kspace")
+    v = _unread(metric, f, ctx.heldout_a, "heldout_a")
     return (u.real * v.real + u.imag * v.imag).sum(1).mean()
 
 
@@ -246,7 +235,10 @@ class BiasSquared(_RepBVMetric):
 
 
 @register_metric(
-    "rep_cross_error", requires_reference=True, needs=("alt_kspace",), direction="lower"
+    "rep_cross_error",
+    requires_reference=True,
+    needs=("alt_kspace", "heldout_a"),
+    direction="lower",
 )
 class RepCrossError(_RepBVMetric):
     """Error per pixel from two unread repetitions, with no noise level or maps."""
@@ -254,16 +246,19 @@ class RepCrossError(_RepBVMetric):
     name = "rep_cross_error"
 
     def compute(self, prediction: Tensor, target: Tensor | None, ctx: MetricContext) -> Tensor:
-        return _cross_error(self.name, prediction, target, ctx)
+        del target
+        return _cross_error(self.name, prediction, ctx)
 
 
 @register_metric(
-    "rep_heldout_error", requires_reference=True, needs=("alt_kspace",), direction="lower"
+    "rep_heldout_error", requires_reference=True, needs=("heldout_a",), direction="lower"
 )
 class RepHeldoutError(_RepBVMetric):
-    """Squared distance to the third repetition alone: error plus one repetition's noise."""
+    """Squared distance to a held-out repetition: error plus that repetition's noise."""
 
     name = "rep_heldout_error"
 
     def compute(self, prediction: Tensor, target: Tensor | None, ctx: MetricContext) -> Tensor:
-        return energy(_unread_pair(self.name, prediction, target, ctx)[2]).mean()
+        del target
+        f = coil_images(prediction)
+        return energy(_unread(self.name, f, ctx.heldout_a, "heldout_a")).mean()

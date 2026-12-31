@@ -59,27 +59,11 @@ class HealthCheckSupport:
             return
 
         try:
-            # Use full ModelFactory (includes manual registrations + decorator-based)
-            # ModelRegistry alone only has ~55 decorator entries, but ModelFactory
-            # adds 136+ more via _init_generators() for a total of ~191.
-            import warnings
+            from spectramr.models.construction.lookup import generator_classes
 
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", category=DeprecationWarning)
-                from spectramr.models.factories.model_factory import get_model_factory
-
-                factory = get_model_factory()
-                inner_reg = factory._model_creator._registry
-                self._model_registry = (
-                    set(inner_reg._generators.keys())
-                    if hasattr(inner_reg, "_generators")
-                    else set()
-                )
+            self._model_registry = set(generator_classes())
         except (ImportError, ModuleNotFoundError) as e:
             logger.warning("Model registry unavailable: %s", e)
-            self._model_registry = set()
-        except AttributeError as e:
-            logger.warning("ModelFactory registry access failed: %s", e)
             self._model_registry = set()
 
         try:
@@ -101,7 +85,7 @@ class HealthCheckSupport:
             import spectramr.models.losses  # noqa: F401
             from spectramr.models.losses.registry import LossRegistry
 
-            self._loss_registry = {n.lower() for n in LossRegistry._custom_losses}
+            self._loss_registry = {n.lower() for n in LossRegistry.list_selectable()}
         except (ImportError, ModuleNotFoundError, AttributeError) as e:
             logger.warning("Loss registry unavailable: %s", e)
             self._loss_registry = set()
@@ -148,6 +132,25 @@ class HealthCheckSupport:
             return infer_output_domain(config) == "image"
         except Exception:  # an inconsistent domain is the domain checks' finding
             return False
+
+    @classmethod
+    def _bridged_entries(cls, config: Any, entries: Any) -> list[Any]:
+        """The enabled ones of ``entries`` that LossBuilder applies to the prediction.
+
+        A loss the strategy requires reads tensors of the strategy's own forward, so neither the
+        builder's bridges nor ``losses.output_domain`` say anything about it.
+        """
+        from spectramr.infrastructure.training.strategies.required_losses import required_losses_for
+        from spectramr.models.losses.weights import canonical_loss_name
+
+        strategy_cls = cls._resolve_strategy_class(config)
+        own = {} if strategy_cls is None else required_losses_for(strategy_cls, config)
+        return [
+            entry
+            for entry in entries or []
+            if getattr(entry, "enabled", True)
+            and canonical_loss_name(getattr(entry, "name", "<unknown>")) not in own
+        ]
 
     @staticmethod
     def _resolve_strategy_class(config: Any) -> type | None:

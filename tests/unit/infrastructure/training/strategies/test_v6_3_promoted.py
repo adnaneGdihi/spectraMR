@@ -12,11 +12,14 @@ Each test instantiates the relevant module/helper and verifies:
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from spectramr.models.losses.registry import create_loss
 from spectramr.infrastructure.training.loop_state import LoopState
+from tests.utils.weight_table_stub import declare
 
 
 # ----------------------------------------------------------------------------
@@ -45,7 +48,7 @@ def test_diffeomorphic_smoothness_and_fold_penalty():
     s = DiffeomorphicReconStrategy.__new__(DiffeomorphicReconStrategy)
     s.loop_state = LoopState()
     v = torch.randn(1, 2, 16, 16) * 0.1
-    smooth = DiffeomorphicReconStrategy._smoothness(v)
+    smooth = create_loss("velocity_smoothness")(v)
     det = DiffeomorphicReconStrategy._jacobian_determinant(v)
     assert smooth.item() > 0
     assert det.shape == (1, 15, 15)
@@ -322,8 +325,7 @@ def test_girf_delta_identity():
     waveform = torch.randn(2, 3, 64)
     out = apply_girf(waveform, girf.kernel)
     assert torch.allclose(out, waveform, atol=1e-5)
-    # Untrained delta_distance is exactly zero.
-    assert girf.delta_distance().item() < 1e-12
+    assert create_loss("girf_ridge")(girf.kernel).item() < 1e-12  # untrained: the unit impulse
 
 
 def test_girf_cross_correlation_convention():
@@ -351,10 +353,12 @@ def test_girf_cross_correlation_convention():
 # PAC-Bayes bound: positive slack, monotonic in n
 # ----------------------------------------------------------------------------
 def test_pac_bayes_bound_monotone():
-    from spectramr.infrastructure.validation.pac_bayes_certificate import mcallester_bound
+    from spectramr.infrastructure.calibration.pac_bayes_certificate import (
+        pac_bayes_bound as mcallester_bound,
+    )
 
-    bound_small = mcallester_bound(0.1, kl=10.0, n=100, delta=0.05)
-    bound_large = mcallester_bound(0.1, kl=10.0, n=10_000, delta=0.05)
+    bound_small = mcallester_bound(0.1, 10.0, n=100, delta=0.05)
+    bound_large = mcallester_bound(0.1, 10.0, n=10_000, delta=0.05)
     assert bound_small > bound_large > 0.1
 
 
@@ -459,8 +463,8 @@ def test_coord_kspace_gen_raises_without_measured_kspace(monkeypatch) -> None:
         DiffusionTrainingStrategy, "_compute_losses_impl", lambda self, **kw: {"loss_total": 0.0}
     )
     s = object.__new__(CoordKSpaceGenStrategy)
-    s.loop_state = LoopState()
-    s.lambda_dc, s.lambda_radial = 1.0, 1e-2
+    s.loop_state, s.device, s.config = LoopState(), torch.device("cpu"), None
+    declare(s, siren_kspace_fidelity=1.0, radial_profile_match=1e-2)
     img = torch.zeros(1, 1, 4, 4)
     # ``kspace`` is an image-domain alias in the subject builder and must not be consumed.
     with pytest.raises(ValueError, match="measured_kspace"):
@@ -492,8 +496,21 @@ def test_field_probe_coupled_raises_without_b0_trace() -> None:
 def _stub_parent(monkeypatch, module: str, name: str) -> None:
     import importlib
 
+    from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
+
     parent = getattr(importlib.import_module(module), name)
-    monkeypatch.setattr(parent, "_compute_losses_impl", lambda self, **kw: {"loss_total": torch.zeros(())})
+    stub = shared_step_stub(lambda self, **kw: {"loss_total": torch.zeros(())})
+    monkeypatch.setattr(parent, "_compute_losses_impl", stub)
+
+
+def _stub_shared_step(monkeypatch) -> None:
+    from spectramr.infrastructure.training.strategies.reconstruction import (
+        ReconstructionTrainingStrategy,
+    )
+    from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
+
+    stub = shared_step_stub(lambda self, **kw: {"loss_total": torch.zeros(())})
+    monkeypatch.setattr(ReconstructionTrainingStrategy, "_compute_losses_impl", stub)
 
 
 _S = "spectramr.infrastructure.training.strategies."
@@ -502,7 +519,7 @@ _S = "spectramr.infrastructure.training.strategies."
 def test_mri_slam_raises_without_trajectory(monkeypatch) -> None:
     from spectramr.infrastructure.training.strategies.mri_slam_strategy import MRISLAMStrategy
 
-    _stub_parent(monkeypatch, _S + "reconstruction", "ReconstructionTrainingStrategy")
+    _stub_shared_step(monkeypatch)
     s = object.__new__(MRISLAMStrategy)
     s.loop_state = LoopState()
     s.lambda_photometric = 0.5
@@ -514,7 +531,7 @@ def test_mri_slam_raises_without_trajectory(monkeypatch) -> None:
 def test_mri_slam_raises_without_photometric_inputs_unless_the_lambda_is_zero(monkeypatch) -> None:
     from spectramr.infrastructure.training.strategies.mri_slam_strategy import MRISLAMStrategy
 
-    _stub_parent(monkeypatch, _S + "reconstruction", "ReconstructionTrainingStrategy")
+    _stub_shared_step(monkeypatch)
     s = object.__new__(MRISLAMStrategy)
     s.loop_state = LoopState()
     s.lambda_photometric = 0.5
@@ -522,6 +539,29 @@ def test_mri_slam_raises_without_photometric_inputs_unless_the_lambda_is_zero(mo
     batch = {"input": img, "subject_id": "s1", "trajectory": torch.zeros(1, 8, 2)}
     with pytest.raises(ValueError, match="prediction"):
         s._compute_losses_impl(img, img, 0, batch=batch)
+
+
+def test_mri_slam_trains_its_trajectory_and_advances_the_running_mean(monkeypatch) -> None:
+    from spectramr.infrastructure.training.strategies.mri_slam_strategy import MRISLAMStrategy
+
+    _stub_shared_step(monkeypatch)
+    s = object.__new__(MRISLAMStrategy)
+    s.lambda_photometric = 0.0
+    s.env = SimpleNamespace(opt_g=None)
+    delta = torch.nn.Parameter(torch.arange(16.0).reshape(8, 2) ** 2)
+    s._traj_deltas, s._traj_running = {"s1": delta}, {"s1": torch.zeros(8, 2)}
+    img = torch.zeros(1, 1, 4, 4)
+    batch = {"input": img, "subject_id": "s1", "trajectory": torch.zeros(1, 8, 2)}
+    out = s._compute_losses_impl(img, img, 0, batch=batch)
+    assert torch.allclose(s._traj_running["s1"], 0.01 * delta.detach())
+    drift = s.lambda_drift * (delta - s._traj_running["s1"]).square().mean()
+    assert torch.allclose(out["loss_trajectory_drift"], drift.detach())
+    out["loss_total"].backward()
+    assert delta.grad.abs().sum() > 0
+    with torch.no_grad():
+        before = s._traj_running["s1"].clone()
+        s._compute_losses_impl(img, img, 0, batch=batch)
+    assert torch.equal(s._traj_running["s1"], before)
 
 
 def test_bloch_bottleneck_raises_without_predicted_params(monkeypatch) -> None:
@@ -533,22 +573,6 @@ def test_bloch_bottleneck_raises_without_predicted_params(monkeypatch) -> None:
         monkeypatch, _S + "multi_param_mapping_strategy", "OneShotMultiParameterStrategy"
     )
     s = object.__new__(BlochBottleneckStrategy)
-    s.loop_state = LoopState()
-    img = torch.zeros(1, 1, 4, 4)
-    with pytest.raises(ValueError, match="predicted_params"):
-        s._compute_losses_impl(img, img, 0, batch={"input": img})
-
-
-def test_cycle_bloch_twin_raises_without_predicted_params(monkeypatch) -> None:
-    from spectramr.infrastructure.training.strategies.cycle_bloch_digital_twin_strategy import (
-        CycleBlochDigitalTwinStrategy,
-    )
-    from spectramr.infrastructure.training.strategies.cycle_bloch_strategy import CycleBlochStrategy
-
-    monkeypatch.setattr(
-        CycleBlochStrategy, "_compute_losses_impl", lambda self, **kw: {"loss_total": torch.zeros(())}
-    )
-    s = object.__new__(CycleBlochDigitalTwinStrategy)
     s.loop_state = LoopState()
     img = torch.zeros(1, 1, 4, 4)
     with pytest.raises(ValueError, match="predicted_params"):
@@ -580,7 +604,8 @@ def test_coord_kspace_gen_evaluates_a_shared_grid_once(monkeypatch, contrast: bo
     )
     torch.manual_seed(0)
     s = object.__new__(mod.CoordKSpaceGenStrategy)
-    s.lambda_dc, s.lambda_radial = 1.0, 1e-2
+    s.loop_state, s.device, s.config = LoopState(), torch.device("cpu"), None
+    declare(s, siren_kspace_fidelity=1.0, radial_profile_match=1e-2)
     net = torch.nn.Linear(3 if contrast else 2, 2, dtype=torch.float64)
     rows: list[int] = []
 

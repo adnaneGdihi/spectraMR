@@ -285,15 +285,14 @@ class TestEmaPartIsPreferred:
         assert torch.equal(model.weight, torch.zeros(2, 2))
 
     def test_the_gan_loader_restores_a_configured_discriminator(self, tmp_path, monkeypatch) -> None:
-        from types import SimpleNamespace
-
         from spectramr.infrastructure.inference.gan_inference_strategy import (
             GANInferenceStrategy,
         )
-        from spectramr.models.factories import model_factory
 
-        fake = SimpleNamespace(create_discriminator=lambda *_a, **_k: nn.Linear(2, 1, bias=False))
-        monkeypatch.setattr(model_factory, "get_model_factory", lambda: fake)
+        monkeypatch.setattr(
+            "spectramr.infrastructure.inference.gan_inference_strategy.construct_discriminator",
+            lambda *_a, **_k: nn.Linear(2, 1, bias=False),
+        )
         path = write_run_state(
             tmp_path / "best.pt",
             {"generator": {"weight": torch.zeros(2, 2)}, "discriminator": {"weight": torch.ones(1, 2)}},

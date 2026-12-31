@@ -932,3 +932,19 @@ def test_an_unknown_model_domain_raises():
     h = _Harness("complex", "image")
     with pytest.raises(ValueError, match="complex"):
         h._prepare_model_input(torch.zeros(1, 2, 4, 4))
+
+
+def test_a_solver_of_kspace_is_not_handed_an_inverse_transformed_input():
+    from types import SimpleNamespace
+    from typing import Any
+
+    from spectramr.models.generators.classical_recon import ClassicalRecon
+
+    harness: Any = _Harness(model_domain="image", input_type="image")
+    solver = ClassicalRecon(8, 2, method="cg_sense")
+    harness.env = SimpleNamespace(generator=solver)
+    k = torch.randn(1, 4, 16, 16, dtype=torch.complex64)
+    with pytest.raises(ValueError, match=r"Declare model\.model_domain: kspace"):
+        harness._prepare_model_input(k)
+    harness.config.model.model_domain = "kspace"
+    assert harness._prepare_model_input(k).shape[-2:] == (16, 16)

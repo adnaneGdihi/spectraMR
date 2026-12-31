@@ -25,6 +25,7 @@ from spectramr.data.batch_types import HOST_KEYS, TrainingBatch
 from spectramr.data.plane.device_batch import is_image
 from spectramr.data.plane.device_chain import PARTS, WORK, served_batches
 from spectramr.data.plane.device_checks import handed_over, settle
+from spectramr.data.plane.mixed_loader import MixedPass
 from spectramr.data.plane.open_passes import track_feed
 
 logger = logging.getLogger(__name__)
@@ -202,9 +203,17 @@ def open_feed(
     ``volumes_ahead=False`` runs a device chain's whole volumes one at a time at any depth: a
     consumer that scores a volume slice by slice gains nothing from the next one, and a raw
     multi-coil volume is gigabytes. The chain's stamp records it.
+    The sides of a mixed run's epoch (``MixedPass``) differ in keys and chain, so each gets a feed
+    of its own, ``depth`` ahead on its own stream, and the batches are ordered after the copy.
     """
     _close(previous)
     device = torch.device(device)
+    if isinstance(iterator, MixedPass):
+        feeds = {
+            side: open_feed(batches, device, depth, None, f"{knob}[{side}]", owner, volumes_ahead)
+            for side, batches in iterator.sides.items()
+        }
+        return _Feed(iterator.interleave(feeds), iterator)
     iterator = served_batches(iterator)
     if depth == 0:
         return _Feed(_blocking(iterator, device), iterator)

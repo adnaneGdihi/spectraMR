@@ -180,3 +180,109 @@ def test_check_nan_names_the_bad_map_and_reads_the_host_once(bad: float) -> None
     maps["t1"][0, 0, 1, 1] = bad
     with pytest.raises(RuntimeError, match=r"detected in Generator Output\[t1\]"):
         DisentangledMRI._check_nan(maps, "Generator Output")
+
+
+def test_a_constant_bias_field_stays_constant_at_the_border() -> None:
+    gen = BiasFieldGenerator(in_dim=8, output_resolution=(16, 16))
+    coeffs = torch.zeros(1, 10)
+    coeffs[0, 0] = 1.0
+    gen.poly_head = torch.nn.Flatten()  # ty: ignore[invalid-assignment]
+    field = gen(coeffs[..., None, None])
+    assert torch.allclose(field, field[..., 8:9, 8:9].expand_as(field))
+
+
+@pytest.mark.parametrize("order", ["polynomial_3", "lowrank_unet"])
+def test_the_bias_field_takes_the_decoded_size(order: str) -> None:
+    from spectramr.models.generators.disentangled_mri import DisentangledMRI
+
+    model = DisentangledMRI(
+        in_channels=1, style_dim=8, num_downsample=2, enable_bias_field=True, bias_field_order=order
+    ).eval()
+    content = model.enc_c(torch.randn(1, 1, 32, 48))
+    assert model.decode_tissue(content, torch.zeros(1, 8)).shape[-2:] == (32, 48)
+
+
+@pytest.mark.parametrize("use_vae", [False, True])
+def test_generate_decodes_as_forward_does(use_vae: bool) -> None:
+    from spectramr.models.generators.disentangled_mri import DisentangledMRI
+
+    model = DisentangledMRI(
+        in_channels=1, style_dim=8, num_downsample=2, use_vae=use_vae, enable_bias_field=True
+    ).eval()
+    x = torch.rand(1, 1, 32, 32)
+    assert torch.allclose(model.generate(x), model(x)[0])
+
+
+def _depth_model(**kwargs):
+    from spectramr.models.generators.disentangled_mri import DisentangledMRI
+
+    torch.manual_seed(0)
+    model = DisentangledMRI(
+        in_channels=2, dim=4, style_dim=4, num_downsample=1, num_res=1, **kwargs
+    ).eval()
+    if not model.output_tissue_params:
+        torch.nn.init.normal_(next(model.gen.final[0].parameters()), std=0.1)
+    return model
+
+
+@pytest.mark.parametrize("tissue", [False, True])
+def test_a_depth_last_volume_matches_slice_by_slice(tissue) -> None:
+    model = _depth_model(output_tissue_params=tissue)
+    volume = torch.rand(2, 2, 16, 24, 3)  # [B, C, H, W, D], D != H != W
+    output, mu, _ = model(volume)
+    for d in range(3):
+        sliced, mu_d, _ = model(volume[..., d])
+        if tissue:
+            for key, value in sliced.items():
+                assert torch.allclose(output[key][..., d], value, atol=1e-6), key
+        else:
+            assert torch.allclose(output[..., d], sliced, atol=1e-6)
+        assert torch.allclose(mu[d::3], mu_d, atol=1e-6)
+
+
+def test_a_style_slab_gives_each_volume_one_code_over_its_slices() -> None:
+    model = _depth_model()
+    volume, slab = torch.rand(2, 2, 16, 16, 5), torch.rand(2, 2, 16, 16, 3)
+    output, mu, _ = model(volume, slab, pool_style_over_depth=True)
+
+    codes = torch.stack([model.enc_s(slab[..., k]) for k in range(3)]).mean(dim=0)
+    assert torch.allclose(mu, codes.repeat_interleave(5, dim=0), atol=1e-6)
+    for d in range(5):
+        sliced, _, _ = model(volume[..., d], codes)
+        assert torch.allclose(output[..., d], sliced, atol=1e-6)
+
+
+def test_a_variational_model_refuses_a_style_slab() -> None:
+    model = _depth_model(use_vae=True)
+    with pytest.raises(ValueError, match="use_vae"):
+        model(
+            torch.rand(1, 2, 16, 16, 4),
+            torch.rand(1, 2, 16, 16, 2),
+            pool_style_over_depth=True,
+        )
+
+
+def test_style_codes_are_pooled_only_when_asked() -> None:
+    model = _depth_model()
+    volume = torch.rand(1, 2, 16, 16, 4)
+    _, mu, _ = model(volume, volume)
+    assert not torch.allclose(mu[0], mu[1])
+    with pytest.raises(ValueError, match="not pooled"):
+        model(volume, volume[..., :1])
+    with pytest.raises(ValueError, match="pool_style_over_depth"):
+        model(volume[..., 0], volume[..., 0], pool_style_over_depth=True)
+
+
+def test_a_nan_in_a_pooled_style_slab_is_replaced_with_zero() -> None:
+    model = _depth_model()
+    volume, slab = torch.rand(1, 2, 16, 16, 4), torch.rand(1, 2, 16, 16, 3)
+    slab[0, 0, 0, 0, 0] = float("nan")
+    got = model(volume, slab, pool_style_over_depth=True)[0]
+    want = model(volume, torch.nan_to_num(slab), pool_style_over_depth=True)[0]
+    assert torch.equal(got, want)
+
+
+def test_a_3d_model_keeps_its_depth_second_reading() -> None:
+    model = _depth_model(spatial_dims=3)
+    output, _, _ = model(torch.rand(1, 2, 16, 16, 16))
+    assert output.shape == (1, 1, 16, 16)  # one map from the 16-slice slab

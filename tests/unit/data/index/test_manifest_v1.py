@@ -232,3 +232,20 @@ def test_pairs_are_written_by_the_crate_and_a_reused_target_is_refused(tmp_path:
     rows.append({"path": "lq/b.nii.gz", "subject_id": "b", **pair})
     with pytest.raises(ValueError):
         write_v1("manifest_from_pairs", tmp_path, "flat_nifti", rows, tmp_path / "q.json")
+
+
+def _volumes(paths: list[str]) -> dict[str, list]:
+    return {"id": [f"{p}#echo1" for p in paths], "path": paths, "volume": ["echo1"] * len(paths)}
+
+
+def test_a_dicom_volume_is_named_after_its_manifest_id(tmp_path: Path) -> None:
+    columns = _volumes(["a/T1", "b/T1"]) | {"target_volume": ["echo2", None]}
+    first, second = records_from_columns(columns, tmp_path)
+    assert (first["file_id"], second["file_id"]) == ("a_T1_echo1", "b_T1_echo1")
+    assert (first["volume"], first["target_volume"]) == ("echo1", "echo2")
+    assert "target_volume" not in second
+
+
+def test_two_dicom_volumes_that_would_share_a_name_are_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="share the file id 'a_b_echo1'"):
+        records_from_columns(_volumes(["a/b", "a b"]), tmp_path)

@@ -3,7 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
-from spectramr.config.schemas.loss import GANLossesConfig
+from spectramr.config.schemas.loss import GANLossesConfig, LossConfigSchema
 
 
 class TestGANLossTranslationWeights:
@@ -16,14 +16,6 @@ class TestGANLossTranslationWeights:
         assert c.lambda_style == 1.0
         assert c.lambda_diversity == 1.0
 
-    def test_regulariser_strengths_default_to_one(self):
-        from spectramr.config.schemas.base import R1RegularizationConfig
-        from spectramr.config.schemas.loss import PINNLossesConfig
-
-        c = GANLossesConfig()
-        assert (c.lambda_gp, c.lambda_r1) == (1.0, 1.0)
-        assert PINNLossesConfig().lambda_unit_norm_coil == 1.0
-        assert R1RegularizationConfig().weight == 1.0
 
     def test_gan_loss_weight_custom_values(self):
         c = GANLossesConfig(
@@ -82,3 +74,8 @@ class TestDomainGRLBlock:
 def test_the_retired_lambda_nce_field_is_refused_by_name():
     with pytest.raises(ValueError, match="cut_patch_nce"):
         GANLossesConfig(lambda_nce=1.0)
+
+
+def test_the_deleted_registration_block_is_refused_by_name():
+    with pytest.raises(ValueError, match=r"losses\.registration.*local_cross_correlation_loss"):
+        LossConfigSchema(registration={"lambda_sim": 2.0})

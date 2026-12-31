@@ -125,6 +125,13 @@ class TransformChainConfig:
     extra_transforms: list = field(default_factory=list)
     graph_config: dict = field(default_factory=dict)
 
+    # data.pairing.contrasts and target_contrasts together: what a declared step may be served.
+    served_contrasts: tuple[str, ...] | None = None
+    # physics.data_consistency or a k-space reconstruction: the model reads the batch's k-space.
+    reads_measurement: bool = False
+    # data.fmri.tr_seconds of a functional run: what a declared slice time must lie below.
+    repetition_time_s: float | None = None
+
     # Dataset type (used to guard transforms against complex data)
     dataset_type: str = "image"
 
@@ -181,6 +188,8 @@ class TransformChainConfig:
 
     # ── Phase 4b-extra: multi-echo bundling + DWI metadata ────────────────────
     multi_echo_enabled: bool = False
+    #: ``quantitative.input_holds: complex``: two channels per image.
+    complex_images: bool = False
     dwi_metadata_enabled: bool = False
     dwi_metadata_strict: bool = False
 

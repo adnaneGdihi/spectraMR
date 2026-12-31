@@ -24,9 +24,7 @@ class DiffusionUNet(nn.Module, IGenerator):
         self.time_mlp = nn.Sequential(nn.Linear(bf, bf * 4), nn.SiLU(), nn.Linear(bf * 4, bf))
         self.enc1 = nn.Sequential(nn.Conv2d(in_channels, bf, 3, padding=1), _ResBlock(bf))
         self.enc2 = nn.Sequential(nn.Conv2d(bf, bf * 2, 3, stride=2, padding=1), _ResBlock(bf * 2))
-        self.mid = nn.Sequential(
-            _ResBlock(bf * 2), nn.MultiheadAttention(bf * 2, 4, batch_first=True), _ResBlock(bf * 2)
-        )
+        self.mid = nn.Sequential(_ResBlock(bf * 2))
         self.up2 = nn.ConvTranspose2d(bf * 2, bf, 2, stride=2)
         self.dec1 = nn.Sequential(nn.Conv2d(bf * 2, bf, 3, padding=1), _ResBlock(bf))
         self.head = nn.Conv2d(bf, out_channels, 1)
@@ -45,9 +43,7 @@ class DiffusionUNet(nn.Module, IGenerator):
         e1 = self.enc1(x)
         e1 = e1 + temb[:, :, None, None]
         e2 = self.enc2(e1)
-        B, C, H, W = e2.shape
-        mid = e2.flatten(2).permute(0, 2, 1)
-        mid = self.mid[0](e2)
+        mid = self.mid(e2)
         d1 = self.dec1(torch.cat([self.up2(mid), e1], 1))
         return self.head(d1)
 

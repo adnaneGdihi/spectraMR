@@ -1,33 +1,30 @@
-"""``calibrated_qmap_steps`` holds bodies moved out of the strategy class files, which delegate to them."""
+"""``calibrated_qmap_steps``: the configuration and loss computer of CalibratedQMapStrategy."""
 
-import importlib
 import inspect
+from types import SimpleNamespace
 
-import pytest
+import torch
 
-P = "spectramr.infrastructure.training.strategies."
-
-
-@pytest.mark.parametrize(
-    ("class_module", "cls", "method", "func"),
-    [
-        (
-            "calibrated_qmap_strategy",
-            "CalibratedQMapStrategy",
-            "_compute_losses_impl",
-            "calibrated_qmap_losses",
-        ),
-        (
-            "calibrated_qmap_strategy",
-            "CalibratedQMapStrategy",
-            "_configure_calibrated_qmap",
-            "configure_calibrated_qmap",
-        ),
-    ],
+from spectramr.infrastructure.training.strategies.calibrated_qmap_steps import RenderLoss
+from spectramr.infrastructure.training.strategies.calibrated_qmap_strategy import (
+    CalibratedQMapStrategy,
 )
-def test_method_delegates_to_moved_function(class_module, cls, method, func) -> None:
-    owner = getattr(importlib.import_module(P + class_module), cls)
-    moved = getattr(importlib.import_module(P + "calibrated_qmap_steps"), func)
-    assert method in vars(owner)
-    assert func in inspect.getsource(vars(owner)[method])
-    assert callable(moved)
+
+
+def test_the_render_loss_sums_the_series_and_logs_no_column_of_its_own() -> None:
+    owner = SimpleNamespace(
+        _gauge_prior=None,
+        _gain=lambda k: None,
+        _loss=lambda pred, target, context: (context["render"] - target).sum(),
+    )
+    y = torch.zeros(1, 3, 2, 2)
+    out = RenderLoss(owner).compute(
+        y, y, renders=[torch.ones(1, 1, 2, 2)] * 3, x=y, noise_power=None, masks=[y] * 3
+    )
+    assert float(out.total) == 12.0
+    assert out.components == {}
+
+
+def test_the_configuration_method_delegates_to_the_moved_function() -> None:
+    source = inspect.getsource(CalibratedQMapStrategy._configure_calibrated_qmap)
+    assert "configure_calibrated_qmap(self)" in source

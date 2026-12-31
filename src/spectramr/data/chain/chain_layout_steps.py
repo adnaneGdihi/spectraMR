@@ -64,7 +64,7 @@ def _append_spatial_consistency(
 
 def _append_multi_echo(transforms: list, config: TransformChainConfig) -> None:
     """Check the channel axis against the per-echo TE list, once the channel dim is stable."""
-    transforms.append(PLANE.twin("BundleMultiEcho")())
+    transforms.append(PLANE.twin("BundleMultiEcho")(complex_channels=config.complex_images))
 
 
 def _append_resample(transforms: list, config: TransformChainConfig) -> None:

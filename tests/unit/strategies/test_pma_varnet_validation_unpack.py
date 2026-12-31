@@ -48,7 +48,7 @@ def test_validation_step_unpacks_training_batch() -> None:
     s.env = SimpleNamespace(generator=None)
     s.device = torch.device("cpu")
 
-    def _losses(input_batch, target_batch, epoch):
+    def _losses(input_batch, target_batch, epoch, **kwargs):
         seen.update(input=input_batch, target=target_batch)
         s._last_prediction, s._last_target = tgt, tgt
         return {"loss": torch.tensor(0.0)}

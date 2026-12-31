@@ -63,7 +63,7 @@ class FlowSyntheticConfigSchema(BaseModel):
     )
     sampling_pattern: Literal["kt_vd_gaussian"] = Field(
         default="kt_vd_gaussian",
-        description="k-t pattern, resolved by kt_sampling.kt_sampling_pattern.",
+        description="k-t pattern, resolved by spectramr_io.",
     )
     sampling_sigma: float = Field(
         default=0.3, gt=0, description="Gaussian density width in normalised k-space coordinates."

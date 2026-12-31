@@ -16,7 +16,7 @@ noised-tissue-map input channel count plus any conditioning channels.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -51,6 +51,9 @@ class TissueParameterDiffusion(nn.Module, IGenerator):
     the bounds in
     :class:`spectramr.models.losses.pmps_losses.TissueParameterPhysicsConstraint`.
     """
+
+    #: ``generate`` is one forward pass at a time embedding training never uses.
+    needs_pixel_chain: ClassVar[bool] = True
 
     def __init__(
         self,

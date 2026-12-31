@@ -4,6 +4,7 @@ import torch
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.listed_loss_build import build_listed_losses
 from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
@@ -13,15 +14,19 @@ from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.losses.static_weight import static_loss_weight
 
+from .engine import LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term
+
 _LNCC = "local_cross_correlation_loss"
 _SMOOTH = "smoothness_loss"
 
-class B0MappingStrategy(BaseTrainingStrategy):
+class B0MappingStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Deformable registration-based image alignment (NOT B0 field estimation).
 
     HONESTY NOTE (audit 2026-07): despite the ``b0_mapping`` name, this strategy
     does **not** estimate a B0 off-resonance field map in Hz. Its
-    ``_compute_losses_impl`` runs a generic deformable image registration:
+    training step runs a generic deformable image registration:
 
         corrected, flow = generator(moving, fixed)
         loss = λ_sim · LNCC(corrected, fixed) + λ_smooth · Smoothness(flow)
@@ -86,45 +91,36 @@ class B0MappingStrategy(BaseTrainingStrategy):
         )
         self.lncc_loss, self.smooth_loss = built[_LNCC], built[_SMOOTH]
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """
-        Compute losses for B0 estimation.
-        input_batch: moving/64mT
-        target_batch: fixed/3T
-        """
-        if input_batch is None or target_batch is None:
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """The model takes (moving, fixed): input is 64mT, target is 3T."""
+        if step.input_batch is None or step.target_batch is None:
             raise ValueError("Batch must contain 'input' and 'target' for B0 estimation.")
+        return PreparedInputs(step.input_batch, batch_context={"target": step.target_batch})
 
-        # Forward pass
-        # model takes (moving, fixed)
-        # Using self.env.generator which is the B0Estimator
-        corrected, flow = self.env.generator(input_batch, target_batch)
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        corrected, flow = self.env.generator(prepared.model_input, prepared.batch_context["target"])
+        return Prediction(corrected, intermediates=[flow])
 
-        # Compute losses
-        loss_sim = self.lncc_loss(corrected, target_batch)
-        loss_smooth = self.smooth_loss(flow)
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """LNCC is negative and minimised; smoothness grades the deformation field."""
+        w_sim, w_smooth = self._objective_weights()
+        return (
+            Term("sim_loss", lambda ctx: self.lncc_loss(ctx.graded.pred, ctx.target), w_sim),
+            Term(
+                "smooth_loss",
+                lambda ctx: self.smooth_loss(ctx.prediction.intermediates[0]),
+                w_smooth,
+            ),
+        )
 
-        loss = self._objective(loss_sim, loss_smooth)
-
-        return {
-            "g_total_loss": loss,  # Required by BaseTrainingStrategy
-            "sim_loss": loss_sim,
-            "smooth_loss": loss_smooth,
-        }
+    def _objective_weights(self) -> tuple[float, float]:
+        table = self._weight_table
+        return static_loss_weight(table, _LNCC), static_loss_weight(table, _SMOOTH)
 
     def _objective(self, loss_sim: torch.Tensor, loss_smooth: torch.Tensor) -> torch.Tensor:
-        """Weighted sum (LNCC is negative, minimize it): one owner for training and ``val_loss``."""
-        table = self._weight_table
-        return (
-            static_loss_weight(table, _LNCC) * loss_sim
-            + static_loss_weight(table, _SMOOTH) * loss_smooth
-        )
+        """``val_loss``: the training terms' weighted sum."""
+        w_sim, w_smooth = self._objective_weights()
+        return w_sim * loss_sim + w_smooth * loss_smooth
 
     @torch.no_grad()
     def validation_step(

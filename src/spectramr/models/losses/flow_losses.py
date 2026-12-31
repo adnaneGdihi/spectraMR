@@ -82,6 +82,11 @@ class ThroughPlaneFluxConservationLoss(nn.Module):
         outlet_mask: torch.Tensor,
         voxel_area: float = 1.0,
     ) -> torch.Tensor:
+        for name, mask in (("inlet_mask", inlet_mask), ("outlet_mask", outlet_mask)):
+            if mask.shape != v_through_plane.shape:
+                raise ValueError(
+                    f"{name} {tuple(mask.shape)} is not of the velocity {tuple(v_through_plane.shape)}"
+                )
         inlet = (v_through_plane * inlet_mask).sum(dim=(-2, -1)) * voxel_area
         outlet = (v_through_plane * outlet_mask).sum(dim=(-2, -1)) * voxel_area
         return (inlet - outlet).abs().mean()

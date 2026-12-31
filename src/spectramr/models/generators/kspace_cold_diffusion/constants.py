@@ -73,6 +73,15 @@ OUTPUT_RESIDUAL_INPUT_KEY = "output_residual_input"
 #: Buffer stamped into a generator built with ``output_residual: none``.
 OUTPUT_RESIDUAL_NONE_KEY = "output_residual_none"
 
+#: ``model_kwargs.network_log_scale``: how the network's ``log1p`` seat scales the channels beside
+#: the coils and the prediction. ``unmatched`` leaves the S-map spectra linear and the prediction at
+#: the feature norm's unit scale. ``matched`` compresses the spectra too and multiplies the
+#: prediction by the compressed coils' RMS, which ``kspace_feature_norm: rms`` divides out.
+VALID_NETWORK_LOG_SCALES: tuple[str, ...] = ("unmatched", "matched")
+
+#: Buffer stamped into a ``network_log_scale: matched`` generator; its absence means ``unmatched``.
+NETWORK_LOG_SCALE_MATCHED_KEY = "network_log_scale_matched"
+
 #: Backbones that add their own input to their output; a second residual would double it.
 _OWN_INPUT_RESIDUAL_KNOB: dict[str, tuple[str, bool]] = {
     "nafnet": ("global_residual", False),

@@ -36,30 +36,29 @@ from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
 from spectramr.infrastructure.physics.data_consistency import ConformalDataConsistency
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
-from spectramr.infrastructure.training.strategies.loss_folding import (
-    declared_loss_weights,
-    scheduled_overrides,
-)
-from spectramr.infrastructure.training.strategies.loss_folding_apply import (
-    fold_builder_image_losses,
-)
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.mixins.utils import (
     _callable_accepts_kwarg,
 )
 from spectramr.infrastructure.training.strategies.sfc_conformal_losses import (
     _inline_weight,
-    adaptive_sfc_terms,
-    conformal_diffusion_terms,
+    conformal_dc,
+    noised_target,
 )
 from spectramr.models.blocks.space_filling_curves import BeltramiSFCBlock
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
+
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term, graded_loss
 
 logger = logging.getLogger(__name__)
 
 
-class AdaptiveSFCHSSCStrategy(BaseTrainingStrategy):
+class AdaptiveSFCHSSCStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """HSSC-style reconstruction with a learnable Beltrami SFC.
 
     The strategy attaches a :class:`BeltramiSFCBlock` to the
@@ -178,31 +177,42 @@ class AdaptiveSFCHSSCStrategy(BaseTrainingStrategy):
             self.sfc.train(was_training)
         return self.env.generator(input_batch, **self._order_kwargs(sfc_out, soft=False))
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch
-        out, recon = adaptive_sfc_terms(self, input_batch, target_batch)
-        aux = fold_builder_image_losses(
-            getattr(self.env, "losses", None),
-            self._weight_table,
-            scheduled_overrides(self),
-            recon,
-            target_batch,
-            out,
-            inline_managed=self.inline_losses,
-            iteration=resolve_loop_iteration(self),
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """The input, and along which order the model scans it when the order is learned."""
+        context: dict[str, Any] = {"target": step.target_batch}
+        if self.sfc is None:
+            return PreparedInputs(step.input_batch, batch_context=context)
+        context["sfc"] = sfc_out = self._scan_order(step.input_batch)
+        return PreparedInputs(
+            step.input_batch,
+            forward_kwargs=self._order_kwargs(sfc_out, soft=True),
+            batch_context=context,
         )
-        if aux is not None:
-            out["g_total_loss"] = out["g_total_loss"] + aux
-        return out
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        recon = Term("adaptive_sfc_recon", graded_loss("l1"), "l1")
+        if self.sfc is None:
+            return (recon,)
+        return (
+            recon,
+            Term(
+                "adaptive_sfc_beltrami_reg",
+                lambda ctx: shared_loss("beltrami_coefficient_energy")(
+                    ctx.prepared.batch_context["sfc"]["mu"]
+                ),
+                self.lambda_mu,
+            ),
+            Term(
+                "adaptive_sfc_trajectory_smoothness",
+                lambda ctx: shared_loss("trajectory_spacing_l1")(
+                    ctx.prepared.batch_context["sfc"]["phi"]
+                ),
+                self.lambda_traj,
+            ),
+        )
 
 
-class ConformalDiffusionReconStrategy(BaseTrainingStrategy):
+class ConformalDiffusionReconStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Diffusion reconstruction in conformally-mapped k-space.
 
     Forward pass: noise injection in k-space, denoising via the
@@ -252,28 +262,18 @@ class ConformalDiffusionReconStrategy(BaseTrainingStrategy):
         self.sigma_max = float(getattr(cfg, "sigma_max", 1.0)) if cfg else 1.0
         self.dc = ConformalDataConsistency(alpha=alpha)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch
-        out, recon = conformal_diffusion_terms(self, input_batch, target_batch, **kwargs)
-        aux = fold_builder_image_losses(
-            getattr(self.env, "losses", None),
-            self._weight_table,
-            scheduled_overrides(self),
-            recon,
-            target_batch,
-            out,
-            inline_managed=self.inline_losses,
-            iteration=resolve_loop_iteration(self),
-        )
-        if aux is not None:
-            out["g_total_loss"] = out["g_total_loss"] + aux
-        return out
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        return noised_target(self, step.target_batch)
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        batch = step.extras.get("batch", {})
+        recon = conformal_dc(self, prediction.output, step.input_batch, batch)
+        return LossInputs(pred=recon, target=prepared.batch_context["target"])
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (Term("conformal_diffusion_dsm", graded_loss("l2"), "l2"),)
 
 
 __all__ = [

@@ -148,6 +148,17 @@ def run_ablation_pipeline(config_path: Path, fractions: list[float]) -> dict[str
     return results
 
 
+def _walk(config_dict: dict, path: str) -> tuple[Any, str]:
+    """The container holding ``path``'s last key, creating missing parents."""
+    *parents, leaf = path.split(".")
+    target = config_dict
+    for part in parents:
+        if part not in target:
+            target[part] = {}
+        target = target[part]
+    return target, leaf
+
+
 def create_ablation_variant(
     base_config: TrainingSettings,
     ablation_spec: dict[str, Any],
@@ -190,34 +201,15 @@ def create_ablation_variant(
 
     # Apply overrides (feature-specific changes)
     for override_path, value in ablation_spec.get("overrides", {}).items():
-        parts = override_path.split(".")
-        target = config_dict
-        for part in parts[:-1]:
-            if part not in target:
-                target[part] = {}
-            target = target[part]
-        target[parts[-1]] = value
+        target, leaf = _walk(config_dict, override_path)
+        target[leaf] = value
 
     # Apply enable/disable flags (boolean features)
-    for feature in ablation_spec.get("enabled", []):
-        parts = feature.split(".")
-        target = config_dict
-        for part in parts[:-1]:
-            if part not in target:
-                target[part] = {}
-            target = target[part]
-        if isinstance(target, dict):
-            target[parts[-1]] = True
-
-    for feature in ablation_spec.get("disabled", []):
-        parts = feature.split(".")
-        target = config_dict
-        for part in parts[:-1]:
-            if part not in target:
-                target[part] = {}
-            target = target[part]
-        if isinstance(target, dict):
-            target[parts[-1]] = False
+    for key, flag in (("enabled", True), ("disabled", False)):
+        for feature in ablation_spec.get(key, []):
+            target, leaf = _walk(config_dict, feature)
+            if isinstance(target, dict):
+                target[leaf] = flag
 
     return TrainingSettings(**config_dict)
 

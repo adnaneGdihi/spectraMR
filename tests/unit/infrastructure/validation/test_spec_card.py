@@ -95,8 +95,6 @@ def test_spec_card_reads_the_decomposed_data_blocks():
     settings = TrainingSettings.settings_from_dict(
         {
             "data": {
-                "train_path": "/tmp/t",
-                "val_path": "/tmp/v",
                 "sampling": {"patch_size": [256, 256, 1]},
                 "coils": {"processing_mode": "rss"},
                 "processing": {"normalization_type": "none"},

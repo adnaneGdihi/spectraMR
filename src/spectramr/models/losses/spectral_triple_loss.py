@@ -31,8 +31,8 @@ class SpectralTripleIntertwiningLoss(nn.Module):
 
     The loss expects the *predicted HF spinor* :math:`U\psi^{\rm ULF}` as
     ``prediction`` and the *ground-truth HF spinor* :math:`\psi^{\rm HF}` as
-    ``target``. The ULF source is supplied as ``ulf_state`` in ``kwargs``
-    (defaults to ``target`` for in-place testing).
+    ``target``. The ULF source is supplied as ``ulf_state``; without one there is
+    no second field to intertwine and only the HF residual is penalised.
 
     Args:
         intertwining_weight: Coefficient :math:`\lambda` on the Dirac
@@ -72,14 +72,9 @@ class SpectralTripleIntertwiningLoss(nn.Module):
         self,
         prediction: torch.Tensor,
         target: torch.Tensor,
+        ulf_state: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor:
-        ulf_state = kwargs.get("ulf_state", target)
-        if isinstance(ulf_state, torch.Tensor):
-            ulf_spinor = self._to_spinor(ulf_state)
-        else:
-            ulf_spinor = self._to_spinor(target)
-
         pred_spinor = self._to_spinor(prediction)
         target_spinor = self._to_spinor(target)
 
@@ -94,10 +89,13 @@ class SpectralTripleIntertwiningLoss(nn.Module):
         d_target = discrete_dirac_2d(target_spinor, field_strength=self.b0_hf)
         d_pred = discrete_dirac_2d(pred_spinor, field_strength=self.b0_hf)
         intertwine_hf = reduce((d_pred - d_target).abs().pow(2))
+        if ulf_state is None:
+            # Standing the target in for the source would pull the prediction to field_ratio * target.
+            return recon + self.intertwining_weight * intertwine_hf
         # Connes-distance cross-field penalty: the Dirac action on the ULF
         # input lower-bounds the Dirac action on the prediction (modulo the
         # field-strength scaling factor).
-        d_ulf = discrete_dirac_2d(ulf_spinor, field_strength=self.b0_ulf)
+        d_ulf = discrete_dirac_2d(self._to_spinor(ulf_state), field_strength=self.b0_ulf)
         field_ratio = self.b0_hf / self.b0_ulf
         intertwine_cross = reduce((d_pred - field_ratio * d_ulf).abs().pow(2))
 

@@ -23,11 +23,12 @@ import torch
 from spectramr.config.schemas.data import DataProcessingConfigSchema
 from spectramr.core.metrics.data_range_contract import QuantileScaleContract
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
+from spectramr.infrastructure.training.strategies.mixins.validation import ValidationMixin
 from spectramr.infrastructure.training.utils.metric_views import MetricViews
 from tests.unit.core.metrics._host_scalar_grid import NOT_APPLICABLE, VALUE_GRID
 
 
-class _Mixin(MetricsMixin):
+class _Mixin(MetricsMixin, ValidationMixin):
     """Bare host — ``_apply_metric_transforms`` touches no other strategy state."""
 
 
@@ -1077,7 +1078,7 @@ def test_default_validation_applies_declared_chains_like_train_step(monkeypatch)
             self.seen = x
             return x
 
-    class _Probe(MetricsMixin):
+    class _Probe(MetricsMixin, ValidationMixin):
         validation_metrics_computer = SimpleNamespace(get_metric_names=lambda: ["psnr"])
 
         def _validation_generator_forward(self, input_batch: torch.Tensor, batch_idx=None) -> torch.Tensor:

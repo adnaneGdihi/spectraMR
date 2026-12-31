@@ -25,6 +25,7 @@ from spectramr.config.schemas.data.ingestion_paired import (
     PngPairedConfigSchema,
 )
 from spectramr.config.schemas.data.layout_check import LayoutCheckConfigSchema
+from spectramr.config.schemas.data.mixed import MixedDataConfigSchema
 from spectramr.config.schemas.data.modality_maps import (
     PhaseContrastConfigSchema,
     QuantitativeConfigSchema,
@@ -37,12 +38,15 @@ from spectramr.config.schemas.data.modality_signal import (
 from spectramr.config.schemas.data.modes import DataModesSchema
 from spectramr.config.schemas.data.multidomain import MultiDomainConfigSchema
 from spectramr.config.schemas.data.precision import PrecisionConfigSchema
+from spectramr.config.schemas.data.scan_import import ScanImportConfigSchema
+from spectramr.config.schemas.data.scanner_twin import ScannerTwinConfigSchema
+from spectramr.config.schemas.data.solver_items import SolverItemsConfigSchema
 from spectramr.config.schemas.data.temporal import TemporalConfigSchema
 from spectramr.config.schemas.flow_synthetic import FlowSyntheticConfigSchema
 
 
 class _DataBlockFields(BaseModel):
-    model_config = ConfigDict(protected_namespaces=(), extra="ignore", frozen=True)
+    model_config = ConfigDict(protected_namespaces=(), extra="forbid", frozen=True)
 
     # [CONTRAST-AWARE] Per-contrast normalization configuration
     input_contrast: ContrastConfigSchema | None = Field(
@@ -141,6 +145,18 @@ class _DataBlockFields(BaseModel):
         description="Analytic 4D-flow phantom served by dataset_type='flow_synthetic'; "
         "its venc and encoding scheme come from data.phase_contrast.",
     )
+    solver_items: SolverItemsConfigSchema = Field(
+        default_factory=SolverItemsConfigSchema,
+        description="Which references of dataset_type='solver_items' are scored, and up to what.",
+    )
+    scan_import: ScanImportConfigSchema = Field(
+        default_factory=ScanImportConfigSchema,
+        description="How DICOM, vendor image and raw scanner files become inputs of the arm.",
+    )
+    scanner_twin: ScannerTwinConfigSchema = Field(
+        default_factory=ScannerTwinConfigSchema,
+        description="Simulated patients, protocols and scanners of dataset_type='scanner_twin'.",
+    )
     perfusion: PerfusionConfigSchema = Field(
         default_factory=PerfusionConfigSchema,
         description="DCE tracer-kinetic perfusion ingestion (time axis, AIF "
@@ -172,6 +188,10 @@ class _DataBlockFields(BaseModel):
         description="Two-domain training (domain adaptation). When enabled, "
         "DataPipelineDirector.build_multi_domain_dataloaders returns one "
         "loader per declared domain.",
+    )
+
+    mixed: MixedDataConfigSchema | None = Field(
+        None, description="Real scans in a share of the simulated run's training batches."
     )
 
     # ── BART / non-Cartesian k-space ingestion (spec E2) ────────────────────

@@ -130,3 +130,10 @@ class TestHJBPrimitiveExercised:
         const = torch.full_like(target, float(target.mean()))
         out = loss(const, target)
         assert out > 1e-4
+
+
+def test_a_single_time_sample_is_refused() -> None:
+    """With one frame the time derivative is identically zero and no HJB residual exists."""
+    x = torch.randn(2, 1, 16, 16)
+    with pytest.raises(ValueError, match="control time"):
+        HJBResidualLoss()(x, x)

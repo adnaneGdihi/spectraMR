@@ -15,6 +15,10 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from spectramr.config.schemas.data.constants import (
+    DICOM_DATASET_TYPE,
+    is_paired_nifti_dataset_type,
+)
 from spectramr.data.splits.declared_subjects import RELEASE
 from spectramr.data.splits.resolve import split_by_strategy, subject_column
 from spectramr.data.splits.split_provenance import IndexSplit, PartitionStamp
@@ -29,11 +33,14 @@ __all__ = [
     "declares_hint_test",
     "declares_paired_test",
     "declares_test_set_in",
+    "declares_twin_heldout",
     "holdout_site_on_paired_route",
     "index_source",
     "is_config_owned",
     "paired_population",
     "partition_paired_records",
+    "reads_paired_manifest",
+    "refuse_ignored_targets",
 ]
 
 Records = list[dict[str, Any]]
@@ -67,6 +74,28 @@ def declares_paired_test(data: Any) -> bool:
     return bool(_read(data, "enable_test_split")) or bool(
         _read(_read(data, "split"), "test_subjects")
     )
+
+
+def reads_paired_manifest(data: Any) -> bool:
+    """Whether the split comes from ``data.source.paired_manifest_path``: always for the paired NIfTI
+    types, and for ``dicom``, which has one type for single volumes and pairs, where it is set."""
+    dataset_type = _read(data, "dataset_type")
+    return is_paired_nifti_dataset_type(dataset_type) or (
+        dataset_type == DICOM_DATASET_TYPE
+        and bool(_read(_read(data, "source"), "paired_manifest_path"))
+    )
+
+
+def refuse_ignored_targets(dataset_type: str, *sides: Sequence[Mapping[str, Any]]) -> None:
+    """Raise where records of ``data.source.index_path`` name a target, which that route never serves."""
+    pairs = [r for side in sides for r in side if r.get("target_path")]
+    if pairs:
+        raise ValueError(
+            f"{len(pairs)} records of data.source.index_path name a target_path, which dataset_type "
+            f"{dataset_type!r} does not serve from there: give the manifest as "
+            "data.source.paired_manifest_path (with dataset_type 'nifti_paired' for NIfTI), or list "
+            "single volumes."
+        )
 
 
 def declares_hint_test(data: Any) -> bool:
@@ -104,7 +133,14 @@ def declares_test_set_in(data: Any) -> bool:
     source = _read(data, "source")
     if _read(source, "test_index_path") or declares_hint_test(data) or declares_carved_test(data):
         return True
+    if declares_twin_heldout(data):
+        return True
     return bool(_read(source, "paired_manifest_path")) and declares_paired_test(data)
+
+
+def declares_twin_heldout(data: Any) -> bool:
+    """Whether the route holds out its own patients (``scanner_twin``: no manifest, a seeded set)."""
+    return str(_read(data, "dataset_type")) == "scanner_twin"
 
 
 def holdout_site_on_paired_route(data: Any) -> bool:

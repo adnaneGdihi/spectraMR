@@ -84,14 +84,14 @@ def make(
             axes[r][c].set_xticks([])
             axes[r][c].set_yticks([])
             if r == 0:
-                axes[r][c].set_title(col_titles[c], fontsize=6)
-        axes[r][0].set_ylabel(str(case.get("rank", case.get("case_id", f"case {r}"))), fontsize=6)
+                axes[r][c].set_title(col_titles[c])
+        axes[r][0].set_ylabel(f"case {r + 1}" if case.get("rank", "case") == "case" else str(case["rank"]))
         m = case.get("metrics", {}) or {}
         txt = "  ".join(
             f"{k.upper()} {v:.3g}" for k, v in m.items() if k in ("ssim", "psnr", "nmse")
         )
         if txt:
-            axes[r][2].set_xlabel(txt, fontsize=4)
+            axes[r][2].set_xlabel(txt)
     fig.subplots_adjust(left=0.06, right=0.98, top=0.92, bottom=0.05, wspace=0.05, hspace=0.22)
     if metadata is not None:
         stamp_figure(fig, metadata)

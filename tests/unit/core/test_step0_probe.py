@@ -113,16 +113,3 @@ def test_a_shared_subgraph_is_walked_once():
     shared = w * 2
     loss = (shared + shared * 3).sum()
     assert reached_models(loss, {id(w): "generator"}) == {"generator"}
-
-
-def test_reported_sum_drops_zero_weight_terms_from_report_and_sum_alike():
-    from spectramr.core.step0_probe import reported_sum
-
-    w = torch.ones(2, requires_grad=True)
-    a, b = (w * 2).sum(), torch.zeros(())
-    sink = LossTermSink()
-    with armed(sink):
-        total = reported_sum({"a": (a, 1.0), "b": (b, 0.0)})
-    assert [o.name for o in sink.observations] == ["a"]
-    assert torch.equal(total, a)
-    assert reported_sum({"b": (b, 0.0)}) is None

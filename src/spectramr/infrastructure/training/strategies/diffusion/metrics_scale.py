@@ -4,6 +4,7 @@ import torch
 
 from spectramr.data.batch_types import align_scale_to_batch
 from spectramr.infrastructure.training.strategies.diffusion.config_reads import resolved_once
+from spectramr.infrastructure.training.strategies.guide_gain_seam import guide_declared
 from spectramr.infrastructure.training.strategies.input_noise_gain_seam import gain_declared
 from spectramr.infrastructure.training.utils.data_adapters import TorchIOAdapter
 
@@ -100,16 +101,24 @@ def scale_and_rung_state(self, ctx):
     _measured_maps = self._rung_measured_maps
     _gain_declared = gain_declared(self.validation_metrics_computer)
     _gain_proposals = self._rung_gain_proposals if _gain_declared else None
+    _guide_declared = guide_declared(self.validation_metrics_computer)
+    _guide_proposals = self._rung_guide_proposals if _guide_declared else None
     self._zf_measurement = None
     self._rung_mask = None
     self._rung_acquired = None
     self._rung_measured_maps = None
     self._rung_gain_proposals = None
+    self._rung_guide_proposals = None
     # The t=0 probe (``emit_reports=False``) scores no gain; a scored rung must carry it.
     if _gain_declared and emit_reports and _gain_proposals is None:
         raise RuntimeError(
             "ring_input_noise_gain_* is declared, but this validation path ran no second "
             "forward on heldout_a; only kspace_cold_diffusion cascade validation does."
+        )
+    if _guide_declared and emit_reports and _guide_proposals is None:
+        raise RuntimeError(
+            "ring_guide_gain_* is declared, but this validation path ran no placebo-guide "
+            "forward; only kspace_cold_diffusion cascade validation does."
         )
     zf_for_metrics = None
     # Read-and-clear, like the measurement above: the t=0 pre-DC probe
@@ -138,6 +147,7 @@ def scale_and_rung_state(self, ctx):
     ctx._decompress_scored = _decompress_scored
     ctx._ensemble_members = _ensemble_members
     ctx._gain_proposals = _gain_proposals
+    ctx._guide_proposals = _guide_proposals
     ctx._heldout_for_metrics = _heldout_for_metrics
     ctx._log_scaled = _log_scaled
     ctx._maps_kw = _maps_kw

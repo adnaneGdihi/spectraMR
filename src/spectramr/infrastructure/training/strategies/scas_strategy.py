@@ -27,7 +27,9 @@ from spectramr.infrastructure.optimization.relaxed_bernoulli import (
     expected_density,
     gumbel_sigmoid,
 )
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 
+from .engine import LossTerm
 from .loupe_strategy import LOUPEStrategy
 from .mixins.reconstruction import _as_aux_mapping
 from .mixins.validation_context import flatten_like
@@ -138,36 +140,25 @@ class SCASStrategy(LOUPEStrategy):
             mask = self._eval_mask(logits.detach())
         return mask[:, None, None, :], logits
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        input_batch = step.input_batch
         if not isinstance(input_batch, torch.Tensor):
             raise TypeError(f"scas expects a tensor input_batch, got {type(input_batch).__name__}")
         training = bool(self.generator_model.training)
-        scout = self._scout_from(kwargs.get("batch"), input_batch)
+        scout = self._scout_from(step.extras.get("batch"), input_batch)
         mask, logits = self._per_sample_mask(scout, training)
         masked = self._apply_learned_mask(input_batch, mask)
-        # Skip LOUPE's body: it would apply its shared mask on top of this one.
-        base = ReconstructionTrainingStrategy._compute_losses_impl(
-            self, input_batch=masked, target_batch=target_batch, epoch=epoch, **kwargs
+        # Skip LOUPE's plan: it would apply its shared mask on top of this one.
+        step, terms = ReconstructionTrainingStrategy._plan_step(
+            self, replace(step, input_batch=masked)
         )
         if not training:
-            return base
+            return step, terms
         self._steps_seen += 1
-        cfg = self._adaptive_cfg
-        density_loss = cfg.density_penalty_lambda * (
-            expected_density(logits) - cfg.target_rate
-        ).pow(2)
-        base["loss_scas_density"] = density_loss
-        for total_key in ("loss_total", "g_total_loss"):
-            if total_key in base:
-                base[total_key] = base[total_key] + density_loss
-                break
-        return base
+        density = self._density_term("loss_scas_density", lambda: expected_density(logits))
+        return step, (*terms, density)
 
     def validation_batch_context(
         self,

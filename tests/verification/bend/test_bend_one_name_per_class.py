@@ -60,9 +60,8 @@ def _loss_entries(with_fields: bool) -> dict[str, object]:
 def surfaces() -> dict[str, Surface]:
     inputs = _name_surfaces_live.live_inputs()
     from spectramr.core.metrics.registry import MetricsRegistry as M
-    from spectramr.models.factories.model_factory import ModelFactory
+    from spectramr.models.construction.lookup import discriminator_class, generator_class
 
-    creator = ModelFactory()._model_creator
     loss_exempt = _exempt("alias loss_registry[", "alias src/spectramr/models/losses/weights.py")
     strategies = inputs["strategies"]
     return {
@@ -74,8 +73,8 @@ def surfaces() -> dict[str, Surface]:
         ),
         "model": Surface(
             "model",
-            {n: creator.generator_kwargs_route(n)[1] for n in inputs["generators"]},
-            _exempt("m2o model_factory.generator: "),
+            {n: generator_class(n) for n in inputs["generators"]},
+            _exempt("m2o model_registry: "),
         ),
         "strategy": Surface(
             "strategy",
@@ -91,8 +90,8 @@ def surfaces() -> dict[str, Surface]:
         },
         "discriminator": Surface(
             "discriminator",
-            {n: creator._registry.get_discriminator_class(n) for n in inputs["discriminators"]},
-            _exempt("m2o model_factory.discriminator: "),
+            {n: discriminator_class(n) for n in inputs["discriminators"]},
+            _exempt("m2o model_registry: "),
         ),
         # The legacy lambda_<x> fields declare the same classes the loss lists do.
         "loss_with_fields": Surface("loss_with_fields", _loss_entries(True), loss_exempt),

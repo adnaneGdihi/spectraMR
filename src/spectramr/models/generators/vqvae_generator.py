@@ -137,28 +137,10 @@ class VQVAEGenerator(nn.Module, IGenerator):
         """No-op: the layers keep PyTorch's default initialisation."""
         pass
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through VQ-VAE.
-
-        Args:
-            x: Input tensor [B, C, H, W]
-
-        Returns:
-            Reconstructed output [B, C, H, W]"""
-        # Encode
-        z = self.encoder(x)
-
-        # Quantize
-        z_q, vq_loss, perplexity = self.quantizer(z)
-
-        # Decode
-        x_hat = self.decoder(z_q)
-
-        # Store losses for training
-        self.vq_loss = vq_loss
-        self.perplexity = perplexity
-
-        return x_hat
+    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:  # ty: ignore[incompatible-method-override]
+        """Reconstruct ``x``; ``vq_loss`` is the commitment term the training step adds."""
+        z_q, vq_loss, _indices = self.quantizer(self.encoder(x))
+        return {"reconstruction": self.decoder(z_q), "vq_loss": vq_loss}
 
     def generate(self, z: torch.Tensor, **kwargs) -> torch.Tensor:
         """Generate from latent space.
@@ -204,40 +186,3 @@ class VQVAEGenerator(nn.Module, IGenerator):
     def name(self) -> str:
         """Returns the model name."""
         return "VQVAEGenerator"
-
-
-def create_vqvae_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    latent_dim: int = 64,
-    num_embeddings: int = 512,
-    commitment_cost: float = 0.25,
-    decay: float = 0.99,
-    hidden_dims: tuple[int, ...] = (64, 128, 256),
-    **kwargs,
-) -> VQVAEGenerator:
-    """Factory function for creating VQ-VAE generators.
-
-    Args:
-        in_channels: Number of input/output channels
-        out_channels: Number of output classes (unused for VQ-VAE)
-        latent_dim: Dimension of latent space
-        num_embeddings: Number of codebook entries
-        commitment_cost: Weight for commitment loss
-        decay: EMA decay rate for codebook updates
-        hidden_dims: Hidden dimensions for encoder/decoder
-        **kwargs: Additional arguments passed to VQVAEGenerator
-
-    Returns:
-        Configured VQ-VAE generator
-
-    """
-    return VQVAEGenerator(
-        in_channels=in_channels,
-        out_channels=in_channels,
-        latent_dim=latent_dim,
-        num_embeddings=num_embeddings,
-        commitment_cost=commitment_cost,
-        decay=decay,
-        hidden_dims=hidden_dims,
-    )

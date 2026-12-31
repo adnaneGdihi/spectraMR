@@ -43,6 +43,7 @@ from collections.abc import Sequence
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.models.blocks.hilbert_order import HilbertOrder
 from spectramr.models.blocks.sfc_windowed_attention import CrossDomainBlock
 from spectramr.models.layers.complex_layers import ComplexLinear
@@ -218,10 +219,10 @@ class XDTA(nn.Module):
     def forward(
         self,
         k_obs: torch.Tensor,
-        mask: torch.Tensor,
-        x_init: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        x_init: torch.Tensor | None = None,
         cond: torch.Tensor | Sequence[int] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
         r"""Run the dual-stream cross-domain attention backbone.
 
         Args:
@@ -234,10 +235,17 @@ class XDTA(nn.Module):
                     or a sequence resolved via :data:`COND_VOCAB`. None
                     means unconditional.
 
+        A real image alone (contrast translation) feeds both streams, with its own k-space
+        fully sampled, and only the image estimate is returned.
+
         Returns:
             k_hat: ``(B, 1, H, W)`` complex — refined k-space
             x_hat: ``(B, 1, H, W)`` real    — refined image
         """
+        if x_init is None:
+            if mask is not None or torch.is_complex(k_obs):
+                raise ValueError("XDTA needs x_init beside k-space; only a real image goes alone.")
+            return self.forward(fft2c(k_obs), None, k_obs, cond)[1]
         B = k_obs.shape[0]
 
         # Cast to required dtypes
@@ -261,7 +269,7 @@ class XDTA(nn.Module):
                     [COND_VOCAB[c] if isinstance(c, str) else int(c) for c in cond],
                     device=z_k.device,
                     dtype=torch.long,
-                )
+                ).unsqueeze(0)  # one token list for the whole batch
             cond_vec = self.cond_embed(cond).mean(dim=1, keepdim=True)  # (B, 1, d_model)
             z_k = z_k + cond_vec
             z_x = z_x + cond_vec

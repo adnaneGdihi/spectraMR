@@ -13,25 +13,16 @@ from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
+from spectramr.core.metrics.registry import shared_metric
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+
+from .engine import PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
 from .reconstruction import ReconstructionTrainingStrategy
 
 
-def compute_lora_modulation_loss(
-    model: Any, batch: dict[str, Any], *, lambda_l1: float = 1.0
-) -> dict[str, torch.Tensor]:
-    """L1 reconstruction of the target via the low-rank-modulated shared backbone."""
-    x = batch["input"]
-    y = batch["target"]
-    b_s = batch["field_strength"].reshape(-1).float()
-    b_t = batch["field_strength_target"].reshape(-1).float()
-    pred = model(x, field_strength=b_s, field_strength_target=b_t)
-    loss_l1 = F.l1_loss(pred, y)
-    return {"loss_total": lambda_l1 * loss_l1, "loss_l1": loss_l1}
-
-
-class LoRAModulationStrategy(ReconstructionTrainingStrategy):
+class LoRAModulationStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train the continuous low-rank modulation cross-field translator (B-3.6)."""
 
     reads_raw_batch_target = True
@@ -58,24 +49,17 @@ class LoRAModulationStrategy(ReconstructionTrainingStrategy):
                     f"(lora_rank={getattr(gen, 'lora_rank', '?')}, width={getattr(gen, 'width', '?')}, "
                     f"freeze_field={getattr(gen, 'freeze_field', '?')})"
                 )
-        cfg = getattr(self.config.training, "lora_modulation", None)
-        self._lm_lambda_l1 = self._declared_inline_l1_weight()
+        self._declared_inline_l1_weight()  # raises when losses.image_losses declares no l1
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "LoRAModulationStrategy requires a mapping batch (dict/TrainingBatch) from the "
-                f"mrixfields dataset; got {type(batch)!r}."
-            )
-        return compute_lora_modulation_loss(
-            self.env.generator, batch, lambda_l1=self._live_loss_weight("l1")
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
+        return PreparedInputs(
+            model_input=batch["input"],
+            forward_kwargs={
+                "field_strength": batch["field_strength"].reshape(-1).float(),
+                "field_strength_target": batch["field_strength_target"].reshape(-1).float(),
+            },
+            batch_context={"target": batch["target"]},
         )
 
     def validation_step(
@@ -125,8 +109,7 @@ class LoRAModulationStrategy(ReconstructionTrainingStrategy):
         with torch.no_grad():
             o1 = gen(x, field_strength=_full(0.05), field_strength_target=_full(3.0))
             o2 = gen(x, field_strength=_full(1.5), field_strength_target=_full(7.0))
-        denom = o1.abs().mean().clamp_min(1e-8)
-        sens = ((o1 - o2).abs().mean() / denom).detach()
+        sens = shared_metric("relative_output_change", o1.device)(o2, o1).detach()
         return {"val_field_sensitivity": float(sens)}
 
     def _validation_forward(

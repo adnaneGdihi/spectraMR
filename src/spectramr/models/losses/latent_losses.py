@@ -16,7 +16,6 @@ from torch.utils.hooks import RemovableHandle
 
 from spectramr.models.losses.kl_divergence import KLDivergenceLoss
 from spectramr.models.losses.registry import register_loss
-from spectramr.models.losses.vq_losses import VQLoss  # Import canonical VQLoss
 
 _LATENT_REGULARIZATION_TYPES = ("l2", "sparsity", "diversity")
 
@@ -234,69 +233,3 @@ def create_beta_kl_loss(
 
     """
     return KLDivergenceLoss(beta=beta)
-
-
-def create_annealed_kl_loss(
-    beta_start: float = 0.0,
-    beta_end: float = 1.0,
-    annealing_steps: int = 10000,
-) -> KLDivergenceLoss:
-    """Create annealed KL divergence loss.
-
-    Now uses KLDivergenceLoss from spectramr.models.losses.kl_divergence
-
-    Args:
-        beta_start: Initial beta value
-        beta_end: Final beta value
-        annealing_steps: Number of annealing steps
-
-    Returns:
-        KLDivergenceLoss instance
-
-    """
-    return KLDivergenceLoss(
-        beta=1.0,  # The class handles annealing internally scaling this
-        annealing_start=beta_start,
-        annealing_end=beta_end,
-        annealing_steps=annealing_steps,
-    )
-
-
-def create_vq_loss(
-    commitment_weight: float = 0.25,
-    codebook_weight: float = 1.0,
-    reconstruction_weight: float = 1.0,
-) -> VQLoss:
-    """Create VQ loss for VQ-VAE models.
-
-    Args:
-        commitment_weight: Weight for commitment loss
-        codebook_weight: Weight for codebook loss
-        reconstruction_weight: Weight for reconstruction loss
-
-    Returns:
-        VQLoss instance
-
-    """
-    return VQLoss(
-        commitment_weight=commitment_weight,
-        codebook_weight=codebook_weight,
-        reconstruction_weight=reconstruction_weight,
-    )
-
-
-def create_latent_diffusion_loss(
-    prediction_type: str = "epsilon",
-    aux_weight: float = 0.0,
-) -> LatentDiffusionLoss:
-    """Create latent diffusion loss.
-
-    Args:
-        prediction_type: Type of prediction
-        aux_weight: Weight for auxiliary loss
-
-    Returns:
-        LatentDiffusionLoss instance
-
-    """
-    return LatentDiffusionLoss(prediction_type=prediction_type, aux_weight=aux_weight)

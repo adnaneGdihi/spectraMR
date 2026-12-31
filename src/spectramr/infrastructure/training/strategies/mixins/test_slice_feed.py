@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 import torch
+
+from spectramr.core.module_utils import unwrap_model
+from spectramr.data.plane.writers.volume_outputs import write_volume_outputs
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +31,9 @@ def feed_test_slice_writer(
     its zero-filled image. An input that transform cannot bring to the target's grid (a
     super-resolution arm's smaller image) is not comparable and is drawn blank.
     """
+    model = unwrap_model(getattr(getattr(strategy, "env", None), "generator", None))
+    if getattr(model, "takes_volumes", False) is True and hasattr(model, "primitives"):
+        _write_volumes(Path(writer.out_dir).parent / "volumes", model, prediction, batch_index)
     with torch.no_grad():
         views = strategy._metric_transform_views(
             prediction, target, val_config, batch_data=batch_data
@@ -49,6 +56,18 @@ def feed_test_slice_writer(
             batch_data=batch_data,
             batch_index=batch_index,
         )
+
+
+def _write_volumes(out_dir: Path, model: Any, prediction: torch.Tensor, batch_index: int | None) -> None:
+    """One file set per case: a 4-D prediction is one volume with depth folded into the batch."""
+    volume = prediction[0, 0] if prediction.ndim == 5 else prediction[:, 0].permute(1, 2, 0)
+    primitives = model.primitives(tuple(volume.shape))
+    write_volume_outputs(
+        out_dir,
+        f"case{batch_index or 0:04d}",
+        volume.float().cpu().numpy(),
+        {name: value.float().cpu().numpy() for name, value in primitives.items()},
+    )
 
 
 __all__ = ["feed_test_slice_writer"]

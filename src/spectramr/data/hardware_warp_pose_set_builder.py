@@ -33,7 +33,9 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from spectramr_io.spatial import Grid
 
+from spectramr.data.encodings import read_nifti
 from spectramr.data.hardware_warp_artifacts import write_pose_set
 from spectramr.data.plane.writers.service import WRITER
 from spectramr.infrastructure.physics import repeat_session_registration as rsr
@@ -161,6 +163,13 @@ def _resolve_provenance(
     return str(unit), str(version)
 
 
+def _read_volume(path: Path, device: torch.device | str) -> tuple[torch.Tensor, Grid]:
+    data, affine = read_nifti(path)
+    if data.shape[0] != 1:
+        raise ValueError(f"{path}: expected one volume, got {data.shape[0]}")
+    return data[0].float().to(device), Grid.from_affine(affine, data.shape[1:])
+
+
 def build_pose_set(
     pairs: Sequence[SessionPair],
     out_dir: Path | str,
@@ -170,15 +179,14 @@ def build_pose_set(
     software_version: str | None = None,
     registration_kwargs: dict[str, Any] | None = None,
     pose_set_name: str = "pose_set.json",
+    device: torch.device | str = "cpu",
 ) -> tuple[Path, dict[str, Any]]:
     """Register every pair, save its residual beside the pose set and write the pose set.
 
     Returns ``(pose_set_path, pose_set)``. Residuals are saved under ``out_dir/residuals/`` and
     referenced relative to ``out_dir``, which is what ``load_pair_residuals`` resolves against.
+    The registration runs on ``device``.
     """
-    rsr.require_sitk()
-    import SimpleITK as sitk  # noqa: N813
-
     if not pairs:
         raise ValueError("no session pairs to register; the pose set would be empty")
     out = Path(out_dir)
@@ -188,10 +196,11 @@ def build_pose_set(
     center: torch.Tensor | None = None
     records = []
     for k, pair in enumerate(pairs):
-        fixed = sitk.ReadImage(str(pair.fixed.path), sitk.sitkFloat32)
-        moving = sitk.ReadImage(str(pair.moving.path), sitk.sitkFloat32)
         reg = rsr.register_session_pair(
-            fixed, moving, ball_radius_mm=ball_radius_mm, **(registration_kwargs or {})
+            *_read_volume(pair.fixed.path, device),
+            *_read_volume(pair.moving.path, device),
+            ball_radius_mm=ball_radius_mm,
+            **(registration_kwargs or {}),
         )
         if center is None:
             center = reg.center

@@ -47,12 +47,11 @@ this audit is what makes that checkable instead of remembered.
 
 from __future__ import annotations
 
-import typing
-from collections.abc import Iterator
 from dataclasses import dataclass
 
 from pydantic import BaseModel
 
+from .introspection import nested_models
 from .removals import REMOVALS, RemovalRecord, removals_for_block
 from .renames import RENAMES, Posture, RenameRecord, renames_for_block
 
@@ -116,23 +115,6 @@ class MountFinding:
         return f"[{self.kind}] block={self.block!r} posture={self.posture!r}: {self.detail}"
 
 
-def _models_in(annotation: object) -> Iterator[type[BaseModel]]:
-    """Every ``BaseModel`` reachable through a (possibly generic) annotation.
-
-    Descends ``X | None``, ``list[X]``, ``dict[str, X]`` and any nesting of
-    them. Stops at the model rather than recursing into its fields — walking
-    fields is :func:`schema_classes`' job, and doing it here would recurse
-    forever on a self-referential schema.
-    """
-    stack: list[object] = [annotation]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, type) and issubclass(current, BaseModel):
-            yield current
-            continue
-        stack.extend(typing.get_args(current))
-
-
 def schema_classes(root: type[BaseModel]) -> set[type[BaseModel]]:
     """Every schema class reachable from ``root`` by following model fields.
 
@@ -148,7 +130,7 @@ def schema_classes(root: type[BaseModel]) -> set[type[BaseModel]]:
             continue
         seen.add(cls)
         for field in cls.model_fields.values():
-            stack.extend(_models_in(field.annotation))
+            stack.extend(nested_models(field.annotation))
     return seen
 
 

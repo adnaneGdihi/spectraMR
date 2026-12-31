@@ -20,6 +20,7 @@ Wired components:
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 from typing import Any, ClassVar
@@ -28,11 +29,18 @@ import torch
 
 from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
 from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 
+from .engine import LossTerm
+from .engine.terms import PredictionTerm
 from .reconstruction import ReconstructionTrainingStrategy
 
 logger = logging.getLogger(__name__)
+
+#: The constant spherical harmonic, ``1 / (2 sqrt(pi))``.
+_Y00 = 0.5 / math.sqrt(math.pi)
 
 
 def build_sh_basis_unit_sphere(
@@ -174,79 +182,74 @@ class QSpaceDiffusionStrategy(ReconstructionTrainingStrategy):
         coefs = coefs.squeeze(-1)
         return coefs.view(B, H, W, -1).permute(0, 3, 1, 2)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        # F6 (round 6 2026-05-17): orchestrator-kwargs canonical signature.
-        # See TODO/audit/smoke_audit_20260516.md §F6.
-        base = super()._compute_losses_impl(
-            input_batch=input_batch, target_batch=target_batch, epoch=epoch, **kwargs
-        )
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        signal = read_batch_field(batch, "dwi_signal", "prediction")
-        if signal is None or signal.dim() != 4:
-            # No (B, N_dir, H, W) diffusion signal to regularise in this batch —
-            # the q-space term is N/A here. This is the term not applying, not a
-            # silent fallback of the mechanism (contrast the b_vectors branch).
-            return base
-        # Canonical directions key is 'b_vectors' — exactly what LoadDWIMetadata
-        # writes. Pre-#350 this read 'bvecs', which nothing produced, so get()
-        # always returned None and the strategy silently degraded to vanilla
-        # reconstruction (pitfall #16). A batch that carries a diffusion signal but
-        # no directions is a broken DWI pipeline: raise, don't quietly drop the
-        # regulariser (pitfall #9).
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """The angular regularisers, on a batch that carries diffusion directions."""
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
+        step, terms = super()._plan_step(step)
+        loaded = read_batch_field(batch, "dwi_signal", "prediction")
+        if loaded is not None and loaded.dim() != 4:
+            loaded = None
         b_vectors = read_batch_field(batch, "b_vectors")
         if b_vectors is None:
+            if loaded is None:
+                return step, terms  # not a diffusion batch: the angular terms do not apply
             raise ValueError(
                 "QSpaceDiffusionStrategy: the batch has a (B, N_dir, H, W) diffusion "
                 "signal but no 'b_vectors' (gradient directions), so the SH / "
                 "Laplace-Beltrami regulariser cannot run. Ensure LoadDWIMetadata is "
                 "in the transform pipeline (it attaches 'b_vectors')."
             )
-        bvecs = _shared_directions(b_vectors)
+        basis, orders = build_sh_basis_unit_sphere(
+            _shared_directions(b_vectors), max_order=self.sh_max_order
+        )
 
-        # No silent fallback (pitfall #3/#9): a malformed bvecs shape, an
-        # lstsq non-convergence, or a device mismatch must fail loudly so the
-        # arm does not quietly train as vanilla reconstruction without the
-        # q-space regulariser. Co-locate the SH basis with ``signal`` before
-        # the lstsq so the (otherwise hidden) device mismatch cannot occur.
-        Y, orders = build_sh_basis_unit_sphere(bvecs, max_order=self.sh_max_order)
-        Y = Y.to(signal.device)
-        orders = orders.to(signal.device)
-        coefs = self.fit_sh_coefs(signal, Y)
+        @functools.cache  # one least-squares fit per step
+        def coefs(pred: torch.Tensor) -> torch.Tensor:
+            signal = self._diffusion_signal(pred, loaded, n_directions=basis.shape[0])
+            return self.fit_sh_coefs(signal, basis.to(signal.device))
 
-        # Laplace-Beltrami penalty: ∑ L(L+1) c_L²
-        K = coefs.shape[1]
-        if orders.shape[0] >= K:
-            w = (orders[:K] * (orders[:K] + 1.0)).to(coefs.device).view(1, K, 1, 1)
-        else:
-            w = torch.ones((1, K, 1, 1), device=coefs.device)
-        smooth_l = self.lambda_smooth * (w * coefs.pow(2)).mean()
-        base["loss_sh_laplace_beltrami"] = smooth_l
+        def laplace_beltrami(pred: torch.Tensor) -> torch.Tensor:
+            c = coefs(pred)
+            w = (orders * (orders + 1.0)).to(c.device).view(1, -1, 1, 1)
+            return shared_loss("sh_laplace_beltrami")(c, w)
 
-        # B=0 anchor (first SH coefficient ↔ isotropic component).
-        # ``base`` is the parent's loss ``dict`` and never has ``new_zeros``;
-        # the SH coefficients live on ``signal.device`` after the move above.
-        b0_anchor = torch.zeros((), device=signal.device)
+        own = [PredictionTerm("loss_sh_laplace_beltrami", laplace_beltrami, self.lambda_smooth)]
         m0_map = read_batch_field(batch, "M0_map")
-        if m0_map is not None and K >= 1:
-            b0_anchor = self.lambda_b0 * (coefs[:, 0:1] - m0_map).abs().mean()
-            base["loss_b0_anchor"] = b0_anchor
+        if m0_map is not None:
+            # The isotropic signal is c_00 * Y_00, not the coefficient itself.
+            own.append(
+                PredictionTerm(
+                    "loss_b0_anchor",
+                    lambda pred: shared_loss("l1")(coefs(pred)[:, 0:1] * _Y00, m0_map),
+                    self.lambda_b0,
+                )
+            )
+        if basis.shape[1] > 6:
+            own.append(
+                PredictionTerm(
+                    "loss_sh_sparse_high",
+                    lambda pred: shared_loss("sh_high_order_l1")(coefs(pred)),
+                    self.lambda_sparse_high,
+                )
+            )
+        return step, (*terms, *own)
 
-        # Angular sparsity on high-order coefficients.
-        if K > 6:
-            high = coefs[:, 6:].abs().mean()
-            sparse_high = self.lambda_sparse_high * high
-            base["loss_sh_sparse_high"] = sparse_high
-        else:
-            sparse_high = torch.zeros((), device=signal.device)
+    @staticmethod
+    def _diffusion_signal(
+        pred: torch.Tensor, loaded: torch.Tensor | None, *, n_directions: int
+    ) -> torch.Tensor:
+        """The ``(B, N_dir, H, W)`` signal to regularise: this step's prediction when it is one.
 
-        for total_key in ("loss_total", "g_total_loss"):
-            if total_key in base:
-                base[total_key] = base[total_key] + smooth_l + b0_anchor + sparse_high
-                break
-        return base
+        A signal read from the batch is loader data, so its penalties cannot train the generator.
+        """
+        if pred.dim() == 4 and pred.shape[1] == n_directions:
+            return pred
+        if loaded is None:
+            raise ValueError(
+                f"QSpaceDiffusionStrategy: the batch declares {n_directions} diffusion directions, "
+                f"but the prediction {tuple(pred.shape)} has no channel per direction and the batch carries no "
+                "'dwi_signal', so the angular regulariser has nothing to act on."
+            )
+        return loaded

@@ -1,7 +1,8 @@
 # Nature-style Matplotlib defaults for spectramr reports.
 # Loaded by spectramr.infrastructure.reporting.style.use_default_style("nature").
-font.family: sans-serif
-font.sans-serif: Helvetica, Arial, DejaVu Sans, Bitstream Vera Sans
+# DejaVu Sans is listed again so glyphs the first face lacks still draw.
+font.family: sans-serif, DejaVu Sans
+font.sans-serif: Arial, Helvetica, Liberation Sans, DejaVu Sans
 font.size: 7
 axes.labelsize: 7
 axes.titlesize: 7
@@ -11,7 +12,15 @@ legend.fontsize: 6
 figure.titlesize: 8
 
 axes.linewidth: 0.5
-axes.edgecolor: 222222
+axes.edgecolor: 475263
+axes.labelcolor: 18212E
+text.color: 18212E
+xtick.color: 475263
+ytick.color: 475263
+xtick.labelcolor: 18212E
+ytick.labelcolor: 18212E
+axes.titlelocation: left
+axes.axisbelow: True
 axes.spines.top: False
 axes.spines.right: False
 axes.grid: False
@@ -31,9 +40,10 @@ legend.frameon: False
 
 savefig.format: pdf
 savefig.bbox: tight
-savefig.pad_inches: 0.01
+savefig.pad_inches: 0.03
 savefig.dpi: 600
 
-axes.prop_cycle: cycler('color', ['000000', 'E69F00', '56B4E9', '009E73', 'F0E442', '0072B2', 'D55E00', 'CC79A7'])
+# design_tokens.CATEGORICAL, pinned by test_palette.py.
+axes.prop_cycle: cycler('color', ['2a78d6', 'eb6834', '1baf7a', 'eda100', 'e87ba4', '008300', '6250d6', 'e34948'])
 
 image.cmap: viridis

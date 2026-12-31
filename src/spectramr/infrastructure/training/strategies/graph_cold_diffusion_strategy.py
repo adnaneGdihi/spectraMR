@@ -27,7 +27,20 @@ from spectramr.config.schemas.training.base import resolve_cold_degradation
 from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    DeclaredLossComputer,
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+    declared_losses,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
 )
@@ -42,7 +55,7 @@ from spectramr.models.capabilities import StrategyCapabilities
 logger = logging.getLogger(__name__)
 
 
-class GraphColdDiffusionStrategy(BaseTrainingStrategy):
+class GraphColdDiffusionStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Cold Diffusion Strategy: deterministic k-space-undersampling degradation.
 
     Unlike standard diffusion (Gaussian noise), cold diffusion defines degradation
@@ -434,27 +447,26 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
     #: No term is computed inline; every declared loss is folded through ``losses_dict``.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute Cold Diffusion loss.
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            Term("timestep_mean", lambda ctx: ctx.prepared.batch_context["t"].float().mean(), None),
+        )
 
-        Executes the forward degradation process (undersampling + B0) and computes
-        reconstruction loss in the image domain.
+    def _step_computer(
+        self, terms: tuple[LossTerm, ...]
+    ) -> tuple[DeclaredLossComputer, dict[str, Any]]:
+        """The reconstruction computer owns every declared loss, k-space to image included."""
+        if not hasattr(self, "loss_computer") or self.loss_computer is None:
+            from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
 
-        Args:
-            input_batch: Input tensor (image or k-space).
-            target_batch: Ground truth target (fully sampled).
-            epoch: Current training epoch.
-            **kwargs: Additional context (e.g., 'batch_data').
+            self.loss_computer = UnifiedReconstructionLossComputer(
+                config=self.config, device=self.device
+            )
+        return self.loss_computer, declared_losses(self)
 
-        Returns:
-            Dictionary containing 'g_total_loss' and component losses.
-        """
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """The forward process (undersampling or Rician noise) applied to the clean target."""
+        target_batch = step.target_batch
         B = target_batch.shape[0]
         device = target_batch.device
 
@@ -467,21 +479,21 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
 
         # 2. Apply physics-based degradation (forward diffusion)
         x_t, trajectory, _target_signal, rung_mask = self._apply_degradation(
-            target_batch, t, t_val=t_val, **kwargs
+            target_batch, t, t_val=t_val, **step.extras
         )
 
-        # 3. Model prediction: degraded signal, trajectory, timestep and the rung mask.
+        # 3. Model inputs: degraded signal, trajectory, timestep and the rung mask.
         forward_kwargs = self._build_forward_kwargs(x_t, t, trajectory, mask=rung_mask)
-        # Real-stacked, as validation's chained input reaches the generator.
-        pred_signal = self.env.generator(interleave_complex_channels(x_t), **forward_kwargs)
+        # Real-stacked, as validation's chained input reaches the generator. A non-finite
+        # prediction is left to the executor's pre-backward guard.
+        return PreparedInputs(interleave_complex_channels(x_t), forward_kwargs, {"t": t})
 
-        # A non-finite prediction is left to the executor's pre-backward guard;
-        # a zero-grad leaf here trained nothing and synced the host every step.
-
-        # 4. Compute loss via SSOT loss_computer; the bridge declared by
-        # losses.policy.output_domain is the one owner of k-space -> image for the loss.
-        pred_image = pred_signal
-        target_image = target_batch
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        # The bridge declared by losses.policy.output_domain is the one owner of
+        # k-space -> image for the loss.
+        target_image = step.target_batch
 
         # [STABILITY FIX] Normalize both prediction and target to a bounded range
         # based on the target scale to prevent exploding gradients from
@@ -491,42 +503,20 @@ class GraphColdDiffusionStrategy(BaseTrainingStrategy):
             .amax(dim=tuple(range(1, target_image.dim())), keepdim=True)
             .clamp(min=1e-8)
         )
-        pred_image = pred_image / scale_factor
-        target_image = target_image / scale_factor
-
-        # GraphColdDiffusionStrategy delegates all reconstruction loss to the loss_computer
-
-        env_losses = self.env.losses if self.env and hasattr(self.env, "losses") else {}
-        if not hasattr(self, "loss_computer") or self.loss_computer is None:
-            from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
-
-            self.loss_computer = UnifiedReconstructionLossComputer(
-                config=self.config, device=self.device
-            )
 
         # Extract sensitivity maps for physics losses
+        kwargs = {k: v for k, v in step.extras.items() if k != "iteration"}
         batch_data = kwargs.get("batch_data", {})
         if "sensitivity_maps" not in kwargs and "sensitivity_maps" in batch_data:
             kwargs["sensitivity_maps"] = batch_data["sensitivity_maps"]
         elif "sensitivity_maps" not in kwargs and "smaps" in batch_data:
             kwargs["sensitivity_maps"] = batch_data["smaps"]
 
-        loss_output = self.loss_computer.compute(
-            pred=pred_image,
-            target=target_image,
-            epoch=epoch,
-            losses_dict=env_losses,
-            **kwargs,
+        return LossInputs(
+            pred=prediction.output / scale_factor,
+            target=target_image / scale_factor,
+            kwargs=kwargs,
         )
-
-        total_loss = loss_output.total
-        extra_losses = loss_output.components
-
-        return {
-            "g_total_loss": total_loss,
-            "timestep_mean": t.float().mean(),
-            **extra_losses,
-        }
 
     def _prediction_image(self, pred_signal: torch.Tensor) -> torch.Tensor:
         """The generator's output as an image, the one conversion training and validation share."""

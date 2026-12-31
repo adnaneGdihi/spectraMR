@@ -540,7 +540,7 @@ def _integrity_arm(tmp_path: Path) -> str:
             # log1p runs inside the k-space normalization, so both flags declare compression (#2353).
             "processing": {"enable_kspace_normalization": True, "enable_log_scaling": True},
         },
-        "undersampling": {"enabled": True},
+        "undersampling": {},
         "physics": {"data_consistency": {"enabled": True, "method": "soft"}},
         "optimization": {},
         "logging": {},

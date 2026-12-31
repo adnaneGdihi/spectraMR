@@ -129,7 +129,7 @@ def _resolved_paradigm(config: Any) -> str | None:
 
 
 def _declared_compute_budget(config: Any) -> dict[str, Any] | None:
-    """The strategy's declared compute budget (SPEC-LIFECYCLE-001 X8); None when no strategy resolves."""
+    """The config's memory budget and the strategy's estimate facts; None when no strategy resolves."""
     from dataclasses import asdict
 
     from spectramr.domain.exceptions import ConfigurationError
@@ -139,8 +139,11 @@ def _declared_compute_budget(config: Any) -> dict[str, Any] | None:
         cls = declared_strategy_class(config)
     except ConfigurationError:
         return None
-    budget = getattr(getattr(cls, "capabilities", None), "compute_budget", None)
-    return None if budget is None else asdict(budget)
+    facts = getattr(getattr(cls, "capabilities", None), "compute_budget", None)
+    if facts is None:
+        return None
+    memory = getattr(getattr(config, "optimization", None), "memory", None)
+    return {"peak_budget_gb": getattr(memory, "peak_budget_gb", None), **asdict(facts)}
 
 
 def _resolved_inference_family(config: Any) -> str | None:

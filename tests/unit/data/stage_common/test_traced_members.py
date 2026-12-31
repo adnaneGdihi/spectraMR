@@ -1,14 +1,13 @@
-"""The traced compose's recording helpers and the reference-grid and rotation rules both backends share."""
+"""The traced compose's recording helpers and the rotation rule both backends share."""
 
 from __future__ import annotations
 
 import math
 
-import numpy as np
 import pytest
 import torch
 
-from spectramr.data.stage_common import reference_grid, spiral_rotation, traced_members
+from spectramr.data.stage_common import spiral_rotation, traced_members
 
 
 def test_plane_takes_the_central_slice_of_a_volume() -> None:
@@ -41,17 +40,6 @@ def test_record_members_defers_the_change_test_to_settle() -> None:
     trace.settle()
     assert set(member.tensors) == set(member.views) == {"a"}
     assert member.params["changed"] == ["a"] and member.settle is None
-
-
-def test_affine_origins_close_uses_the_tolerance() -> None:
-    class _Step:
-        _AFFINE_TOLERANCE_MM = reference_grid.AFFINE_TOLERANCE_MM
-
-    a, b = np.eye(4), np.eye(4)
-    b[:3, 3] = [9.0, 0.0, 0.0]
-    assert reference_grid.affine_origins_close(_Step(), a, b)
-    b[:3, 3] = [10.0, 0.0, 0.0]
-    assert not reference_grid.affine_origins_close(_Step(), a, b)
 
 
 def test_linear_rotation_wraps_into_one_turn() -> None:

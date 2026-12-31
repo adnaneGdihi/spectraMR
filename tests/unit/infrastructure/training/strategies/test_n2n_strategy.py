@@ -218,15 +218,17 @@ def test_direction_pair_targets_the_second_slot_and_needs_three():
         pair_from_stack(*_stack(2), "direction_pair")
 
 
-def test_direction_metrics_recover_the_third_repetition_from_the_reference():
+def test_direction_metrics_read_the_heldout_repetition():
     x = _stack(3)[0][..., 0]
     second, third = x + 1.0, x + 5.0
     head = _FakeHead()
     metrics = _direction_strategy(head)._direction_metrics(
-        x, 0.5 * (second + third), {"input_alt": second}
+        x, {"input_alt": second, "heldout_a": third}
     )
     assert metrics == {"val_rep_direction_captured": 1.0, "val_rep_direction_total": 2.0}
-    assert torch.equal(head.seen[1], second) and torch.allclose(head.seen[2], third)
+    assert torch.equal(head.seen[1], second) and torch.equal(head.seen[2], third)
+    with pytest.raises(ValueError, match="emit_heldout_repetitions"):
+        _direction_strategy(head)._direction_metrics(x, {"input_alt": second})
 
 
 def test_direction_pair_refuses_another_model_and_a_missing_mean():

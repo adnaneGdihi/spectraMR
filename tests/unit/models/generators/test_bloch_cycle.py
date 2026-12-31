@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from spectramr.models.factories.model_factory import ModelCreationError, ModelFactory
+from spectramr.models.construction.construct import construct_generator
 from spectramr.models.generators.bloch_cycle_network import BlochCycleNetwork
 
 TINY = {"in_channels": 1, "features": (4, 8, 16), "depth": 2}
@@ -19,7 +19,8 @@ def test_bloch_cycle_forward():
     x = torch.randn(2, 1, 16, 16)
     model = BlochCycleNetwork(**TINY)
     assert model(x).shape == (2, 1, 16, 16)
-    out, (maps, signal) = model.forward_with_intermediates(x)
+    maps, signal = model.forward_with_intermediates(x)
+    out = model(x)
     assert maps.shape == (2, 3, 16, 16)
     assert (maps >= 0).all()
     torch.testing.assert_close(out, signal)
@@ -77,7 +78,7 @@ def test_num_bloch_modules_adds_refinement_stages():
 
 def test_a_non_learnable_relaxation_is_held_at_its_fixed_value():
     model = BlochCycleNetwork(**TINY, t2_learnable=False, t2_fixed_ms=80.0)
-    _, (maps, _) = model.forward_with_intermediates(torch.randn(1, 1, 16, 16))
+    maps, _ = model.forward_with_intermediates(torch.randn(1, 1, 16, 16))
     assert torch.all(maps[:, 2] == 80.0)
     with pytest.raises(ValueError, match="t1_fixed_ms"):
         BlochCycleNetwork(**TINY, t1_learnable=False)
@@ -98,7 +99,7 @@ def test_the_factory_threads_the_declared_knobs():
         "feature_dim": 8,
         "num_residual_blocks": 1,
     }
-    model = ModelFactory().create_generator(
+    model = construct_generator(
         "bloch_cycle_network",
         **TINY,
         out_channels=1,
@@ -134,3 +135,21 @@ def test_inprogress_arm_model_kwargs_are_all_consumed(arm):
     schema = class_constructor_schema(BlochCycleNetwork)
     declared = dict(model.get("model_kwargs") or {})
     assert [k for k in declared if read_schema(schema, k) is Declaration.UNDECLARED] == []
+
+
+def test_the_strategy_grades_the_signal_and_not_the_maps() -> None:
+    """``_generate_predictions`` takes the last entry; a nested pair handed it the maps."""
+    from types import SimpleNamespace
+
+    from spectramr.infrastructure.training.strategies.reconstruction import (
+        ReconstructionTrainingStrategy,
+    )
+
+    model = BlochCycleNetwork(1, 1, features=(8, 16), depth=1).eval()
+    strategy = ReconstructionTrainingStrategy.__new__(ReconstructionTrainingStrategy)
+    strategy.env = SimpleNamespace(generator=model)  # ty: ignore[invalid-assignment]
+    strategy._apply_input_conditioning = lambda x, ctx: x  # ty: ignore[invalid-assignment]
+    strategy._finish_prediction = lambda out: out  # ty: ignore[invalid-assignment]
+    x = torch.rand(1, 1, 16, 16)
+    prediction, _ = strategy._generate_predictions(x, {}, {})
+    assert torch.equal(prediction, model(x))

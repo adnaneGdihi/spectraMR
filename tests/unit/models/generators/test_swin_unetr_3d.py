@@ -2,29 +2,17 @@
 
 from __future__ import annotations
 
-import warnings
-
 import pytest
 import torch
 
+from spectramr.models.construction.construct import construct_generator
 from spectramr.models.generators.swin_unetr_3d import SwinUNETR3D
 
 _TINY = {"feature_size": 12, "depths": [1, 1, 1, 1], "num_heads": [1, 2, 2, 4], "window_size": 2}
 
 
-def _factory():
-    from spectramr.models.init_registry import populate_model_registry
-
-    populate_model_registry()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        from spectramr.models.factories.model_factory import ModelFactory
-
-        return ModelFactory()
-
-
 def test_factory_builds_and_runs_a_16_slice_patch() -> None:
-    model = _factory().create_generator(
+    model = construct_generator(
         model_type="monai_swin_unetr_3d",
         in_channels=1,
         out_channels=1,

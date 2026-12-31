@@ -23,7 +23,7 @@ def setup_remediation():
 
 def setup_physics_mocks():
     """Mock physics modules for environments with incomplete installations.
-    
+
     Provides stubs for MRI physics operations:
     - FFT operations (fft2c, ifft2c)
     - Data consistency layers
@@ -41,7 +41,6 @@ def setup_physics_mocks():
         "spectramr.infrastructure.physics.epg",
         "spectramr.infrastructure.physics.sense",
         "spectramr.infrastructure.physics.motion_simulation",
-        "spectramr.infrastructure.physics.noise_simulation",
         "spectramr.infrastructure.physics.sampling",
         "spectramr.infrastructure.physics.nufft_ops",
         "spectramr.infrastructure.physics.b0_mapping",
@@ -56,7 +55,7 @@ def setup_physics_mocks():
 
 def setup_diffusion_mocks():
     """Mock diffusion modules for environments with incomplete installations.
-    
+
     Provides stubs for diffusion models:
     - Standard Gaussian diffusion (DDPM/DDIM)
     - Cold diffusion (deterministic degradation)
@@ -88,7 +87,7 @@ def setup_diffusion_mocks():
 
 def setup_time_series_mocks():
     """Mock time-series and recurrent models for temporal MRI.
-    
+
     Provides stubs for:
     - LSTM/RNN temporal reconstruction
     - Variational RNN (VRNN)

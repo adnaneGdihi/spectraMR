@@ -108,7 +108,7 @@ def _crate_few_shot(records, n, seed):
 
     ids = [r["subject_id"].casefold() for r in records]
     empty = {"kind": "pre_split", "by": "indices", "val": [], "test": []}
-    train, _, _, selected = split_records({"subject_id": ids}, empty, 0, {"few_shot": (n, seed)})
+    train, _, _, selected, _ = split_records({"subject_id": ids}, empty, 0, {"few_shot": (n, seed)})
     return [records[i] for i in train], list(selected)
 
 

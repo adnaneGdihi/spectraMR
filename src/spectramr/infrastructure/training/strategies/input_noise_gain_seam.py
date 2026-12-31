@@ -35,9 +35,14 @@ SECOND_REPETITION_KEY = "heldout_a"
 
 
 def refuse_unscorable_gain(
-    *, declared: bool, exposes_pre_dc: bool, owns_validation: bool, own_validation_path: bool
+    *,
+    declared: bool,
+    exposes_pre_dc: bool,
+    owns_validation: bool,
+    own_validation_path: bool,
+    names: str = "ring_input_noise_gain_*",
 ) -> None:
-    """Raise when a declared gain could never be scored on this strategy and generator."""
+    """Raise when the declared metrics ``names`` could never be scored on this strategy and generator."""
     if not declared:
         return
     reasons = []
@@ -48,7 +53,7 @@ def refuse_unscorable_gain(
     if own_validation_path:
         reasons.append("this strategy overrides the cold-diffusion validation path")
     if reasons:
-        raise ValueError(f"ring_input_noise_gain_* is declared, but {'; '.join(reasons)}.")
+        raise ValueError(f"{names} is declared, but {'; '.join(reasons)}.")
 
 
 def pre_dc_proposal(out: Any) -> torch.Tensor:

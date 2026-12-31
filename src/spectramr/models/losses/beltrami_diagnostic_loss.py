@@ -10,8 +10,7 @@ The input is a displacement :math:`d = u + i v`, and the map it induces is
         = \\frac{(u_x - v_y) + i (v_x + u_y)}
                 {(2 + u_x + v_y) + i (v_x - u_y)},
 
-so a zero displacement (the identity map) has :math:`\\mu = 0`, matching
-:func:`spectramr.infrastructure.physics.beltrami_faithfulness.beltrami_from_displacement`.
+so a zero displacement (the identity map) has :math:`\\mu = 0`.
 
 The map is quasiconformal iff :math:`\\| \\mu \\|_\\infty < 1`. The
 loss returns :math:`\\| \\mu \\|_\\infty` (or its squared mean) as a
@@ -46,6 +45,9 @@ import torch.nn.functional as F
 
 from spectramr.models.losses.registry import register_loss
 
+#: Jacobian determinant below which ``penalty`` counts a pixel as collapsing (identity is 1).
+MIN_JACOBIAN_DET = 0.05
+
 
 @register_loss(name="beltrami_diagnostic")
 class BeltramiDiagnosticLoss(nn.Module):
@@ -54,9 +56,9 @@ class BeltramiDiagnosticLoss(nn.Module):
     Args:
         reduction: ``"infty"`` returns the per-batch maximum
             ``||mu||_inf``; ``"mean"`` returns the per-pixel mean
-            ``|mu|``; ``"penalty"`` returns the soft penalty
-            ``relu(|mu| - 1).pow(2).mean()`` which is zero exactly
-            when the map is quasiconformal.
+            ``|mu|``; ``"penalty"`` returns
+            ``relu(|mu| - 1)^2 + relu(1 - det J / min_det)^2`` averaged over
+            pixels, zero when no pixel folds or collapses.
         eps: stabilizer for the denominator.
     """
 
@@ -101,8 +103,8 @@ class BeltramiDiagnosticLoss(nn.Module):
             # Per-slice Beltrami on the in-plane (u, v): vectorize batch and depth.
             # The displacement is the 3-D model's own NCDHW output, so depth is dim 2.
             B, _, D, H, W = field.shape
-            inplane = field[:, :2].permute(0, 2, 1, 3, 4).reshape(B * D, 2, H, W)
-            mu_abs = self._beltrami_2d(inplane)
+            field = field[:, :2].permute(0, 2, 1, 3, 4).reshape(B * D, 2, H, W)
+            mu_abs = self._beltrami_2d(field)
         else:
             raise ValueError(
                 "Beltrami input must be (B,2,H,W) or (B,2|3,D,H,W), got "
@@ -114,8 +116,9 @@ class BeltramiDiagnosticLoss(nn.Module):
             return mu_abs.amax()
         if self.reduction == "mean":
             return mu_abs.mean()
-        # "penalty": softplus-style hinge above the QC bound.
-        return torch.relu(mu_abs - 1.0).pow(2).mean()
+        # |mu| alone stays <= 1 on a collapse, so the determinant term is what catches it.
+        collapse = torch.relu(1.0 - self._jacobian_det(field) / MIN_JACOBIAN_DET)
+        return (torch.relu(mu_abs - 1.0).pow(2) + collapse.pow(2)).mean()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -170,6 +173,11 @@ class BeltramiDiagnosticLoss(nn.Module):
         positive = ratio > 0
         safe = torch.where(positive, ratio, torch.ones_like(ratio))
         return torch.where(positive, safe.sqrt(), torch.zeros_like(ratio))
+
+    def _jacobian_det(self, field: torch.Tensor) -> torch.Tensor:
+        """``det J`` of ``z + d`` for a ``(B, 2, H, W)`` field."""
+        u, v = field[:, 0], field[:, 1]
+        return (1.0 + self._dx(u)) * (1.0 + self._dy(v)) - self._dy(u) * self._dx(v)
 
     @staticmethod
     def _dx(t: torch.Tensor) -> torch.Tensor:

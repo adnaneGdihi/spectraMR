@@ -36,7 +36,7 @@ class McCannGeodesicICNN(nn.Module):
     # field_strength == field_strength_target, for which McCann is correctly the identity
     # (zero increment). Both make the identity-collapse heuristic a false positive. dead_loss
     # is suppressed for the same reason the identity start causes it: the real objective is
-    # computed by McCannFieldPathStrategy (compute_mccann_loss), NOT the placeholder
+    # computed by McCannFieldPathStrategy, NOT the placeholder
     # image_losses, and the zero-increment identity drives that placeholder l1 to ~0 on the
     # probe's phantom — a false dead-loss verdict (the arm trains on the cluster, g_total=0.0758).
     # The input-invariance (#20) check stays active and passes (the map is input-dependent).

@@ -10,10 +10,14 @@ from spectramr.data.batch_types import BatchAdapter
 from spectramr.infrastructure.training.loop_state import LoopState
 from tests.utils.amp_helper_stub import amp_off_helper
 from spectramr.infrastructure.training.strategies.field_flow_strategy import (
-    compute_field_flow_losses,
+    FieldFlowStrategy,
     integrate_field_flow,
 )
 from spectramr.models.generators.field_velocity_unet import FieldVelocityUNet
+from tests.unit.infrastructure.training.strategies._inline_step import (
+    inline_step,
+    inline_strategy,
+)
 from tests.utils.config_block_stub import block_stub
 from tests.utils.weight_table_stub import weight_table
 
@@ -29,6 +33,23 @@ class _OracleVelocity(nn.Module):
         return self.velocity.expand_as(x)
 
 
+def _losses(
+    model,
+    batch: dict,
+    lambda_straightness: float = 0.0,
+    velocity_norm: str = "l2",
+    velocity_weight: float = 1.0,
+) -> dict:
+    strategy = inline_strategy(
+        FieldFlowStrategy,
+        model,
+        {"field_flow_velocity": velocity_weight},
+        _lambda_straightness=lambda_straightness,
+        _ff_velocity_norm=velocity_norm,
+    )
+    return inline_step(strategy, batch)
+
+
 def _batch() -> dict:
     return {
         "input": torch.rand(2, 1, 8, 8),
@@ -40,9 +61,9 @@ def _batch() -> dict:
 
 def test_loss_keys_and_finite() -> None:
     m = FieldVelocityUNet(width=8)
-    out = compute_field_flow_losses(m, _batch(), lambda_straightness=0.01)
-    assert {"loss_total", "loss_velocity", "loss_straightness"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _losses(m, _batch(), lambda_straightness=0.01)
+    assert {"g_total_loss", "loss_velocity", "loss_straightness"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_velocity_loss_zero_for_matching_oracle() -> None:
@@ -58,7 +79,7 @@ def test_velocity_loss_zero_for_matching_oracle() -> None:
         "field_strength_target": torch.tensor([b_t]),
     }
     oracle = _OracleVelocity(torch.ones(1, 1, 4, 4))  # u = 1 since span=1
-    out = compute_field_flow_losses(oracle, batch, lambda_straightness=0.0)
+    out = _losses(oracle, batch, lambda_straightness=0.0)
     assert float(out["loss_velocity"]) < 1e-10
 
 
@@ -94,8 +115,8 @@ def test_velocity_regression_reduces() -> None:
     out = None
     for _ in range(60):
         opt.zero_grad(set_to_none=True)
-        out = compute_field_flow_losses(m, batch, lambda_straightness=0.0)
-        out["loss_total"].backward()
+        out = _losses(m, batch, lambda_straightness=0.0)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
             first = float(out["loss_velocity"].detach())
@@ -198,6 +219,8 @@ def test_validation_step_end_to_end_no_batch_context_collision() -> None:
     strat.env = types.SimpleNamespace(generator=oracle)
     strat._ff_n_steps = 8
     strat._ff_solver = "euler"
+    strat._lambda_straightness = 0.0
+    strat._ff_velocity_norm = "l2"
     # metrics off -> exercise the unpack/batch_context/_validation_forward path only
     strat.state = types.SimpleNamespace(
         config=types.SimpleNamespace(
@@ -237,8 +260,8 @@ def test_velocity_norm_knob_changes_loss() -> None:
     m = FieldVelocityUNet(width=8)
     batch = _batch()
     torch.manual_seed(0)
-    l2 = float(compute_field_flow_losses(m, batch, velocity_norm="l2")["loss_velocity"].detach())
-    l1 = float(compute_field_flow_losses(m, batch, velocity_norm="l1")["loss_velocity"].detach())
+    l2 = float(_losses(m, batch, velocity_norm="l2")["loss_velocity"].detach())
+    l1 = float(_losses(m, batch, velocity_norm="l1")["loss_velocity"].detach())
     assert abs(l2 - l1) > 1e-8
 
 
@@ -248,33 +271,15 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     # batch=<TrainingBatch>, which is NOT a dict. The original `isinstance(batch, dict)`
     # guard rejected it and crashed every MICCAI arm at step 0; the dict-only helper tests
     # never exercised this path. The guard must accept any mapping exposing .get.
-    import types
-
-    from spectramr.data.batch_types import BatchAdapter
-    from spectramr.infrastructure.training.strategies.field_flow_strategy import (
-        FieldFlowStrategy,
-    )
     tb = BatchAdapter.from_dict(_batch())
-    strat = object.__new__(FieldFlowStrategy)
-    strat.loop_state = LoopState()
-    strat._loss_weight_table = weight_table({"field_flow_velocity": 1.0})
-    strat.env = types.SimpleNamespace(generator=FieldVelocityUNet(width=8))
-
-    out = strat._compute_losses_impl(
-        input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
-    )
-    assert torch.isfinite(out["loss_total"])
+    out = _losses(FieldVelocityUNet(width=8), tb)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 # --- Multi-contrast: contrast_id threaded to the velocity model (train + val) ---
 
 
 def test_contrast_id_threaded_train_and_validation() -> None:
-    from spectramr.infrastructure.training.strategies.field_flow_strategy import (
-        compute_field_flow_losses,
-        integrate_field_flow,
-    )
-
     seen: dict = {}
 
     def spy(x, *, field_strength, contrast_id=None, **_):
@@ -289,7 +294,7 @@ def test_contrast_id_threaded_train_and_validation() -> None:
         "field_strength_target": torch.tensor([7.0, 7.0]),
         "contrast_id": cid,
     }
-    compute_field_flow_losses(spy, batch)
+    _losses(spy, batch)
     assert seen["cid"] is cid  # training forward threads it
     seen.clear()
     integrate_field_flow(
@@ -302,5 +307,5 @@ def test_velocity_term_is_scaled_by_its_declared_weight() -> None:
     m = FieldVelocityUNet(width=8)
     batch = _batch()
     torch.manual_seed(0)
-    out = compute_field_flow_losses(m, batch, velocity_weight=3.0)
-    assert torch.allclose(out["loss_total"], 3.0 * out["loss_velocity"])
+    out = _losses(m, batch, velocity_weight=3.0)
+    assert torch.allclose(out["g_total_loss"], 3.0 * out["loss_velocity"])

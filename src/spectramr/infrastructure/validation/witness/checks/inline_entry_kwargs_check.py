@@ -45,7 +45,9 @@ def entry_kwargs_defects(settings: object, strategy_cls: type | None) -> list[st
             if not kwargs or not getattr(entry, "enabled", True):
                 continue
             try:
-                reject_kwargs_ignored_by_inline_strategy(strategy_cls, entry.name, kwargs)
+                reject_kwargs_ignored_by_inline_strategy(
+                    strategy_cls, entry.name, kwargs, settings
+                )
             except ConfigurationError as exc:
                 out.append(f"losses.{list_name}: {exc}")
     return out

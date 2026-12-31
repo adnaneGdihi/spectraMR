@@ -14,12 +14,20 @@ Generative Models" (NeurIPS 2022).
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
 
+from spectramr.core.module_utils import unwrap_model
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+
 from .diffusion import DiffusionTrainingStrategy
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin
+from .listed_loss_build import pair_term
+from .target_role_fold import target_role_computer
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +37,7 @@ _RUNG_STASHES = (
     "_rung_mask",
     "_rung_measured_maps",
     "_rung_gain_proposals",
+    "_rung_guide_proposals",
     "_rung_input_fingerprint",
     "_ensemble_members",
     "_residual_rung",
@@ -36,16 +45,23 @@ _RUNG_STASHES = (
 )
 
 
-class EDMTrainingStrategy(DiffusionTrainingStrategy):
+class EDMTrainingStrategy(InlineObjectiveMixin, DiffusionTrainingStrategy):
     """Diffusion strategy with Karras EDM noise schedule + preconditioning."""
 
     capabilities = replace(DiffusionTrainingStrategy.capabilities, paradigm="edm")
 
-    #: Loss ownership (issue #1918). The EDM denoising term is computed inline; declared
+    #: Loss ownership (issue #1918). The EDM denoising term is ``score_matching``; declared
     #: ``losses.image_losses`` are folded onto it against the clean target.
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "score_matching": "image_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"score_matching"})
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = True
     empty_loss_stack_is_design: ClassVar[bool] = True
+    #: The only reader of ``training.diffusion.parameterization``; elsewhere the key raises.
+    reads_parameterization: ClassVar[bool] = True
+    _step_computer = target_role_computer
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -101,17 +117,23 @@ class EDMTrainingStrategy(DiffusionTrainingStrategy):
         f = self.env.generator(c_in.view(view) * noised, c_noise)
         return c_skip.view(view) * noised + c_out.view(view) * f
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Sample sigma per Karras log-normal, apply preconditioning, regress."""
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        def weighted(ctx: StepContext) -> tuple[torch.Tensor, ...]:
+            return ctx.graded.pred, ctx.target, ctx.prepared.batch_context["weight"]
+
+        return (pair_term(self, "loss_edm", "score_matching", weighted),)
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """Sample sigma per Karras log-normal and apply the preconditioning."""
         gen = getattr(self.env, "generator", None)
         if gen is None:
             raise ValueError("EDMTrainingStrategy needs env.generator; none is set.")
+        if not getattr(unwrap_model(gen), "consumes_time", True):
+            raise ValueError(
+                f"{type(unwrap_model(gen)).__name__} builds no time embedding, so it cannot be a "
+                "denoiser F(x, c_noise): one map would be fitted to every noise level. Declare the "
+                "backbone's time_dim."
+            )
 
         from spectramr.models.diffusion.edm_schedule import (
             edm_loss_weight,
@@ -119,7 +141,7 @@ class EDMTrainingStrategy(DiffusionTrainingStrategy):
         )
 
         # The prepared target, not ``batch["target"]``: it carries ``pre_loss_target``.
-        clean = target_batch
+        clean = step.target_batch
         if clean is None:
             raise ValueError("EDMTrainingStrategy needs a target batch; none was passed.")
 
@@ -157,12 +179,23 @@ class EDMTrainingStrategy(DiffusionTrainingStrategy):
                 ),
             },
         )
-        f = gen(model_input, c_noise)
-        denoised = c_skip * noised + c_out * f
-        weight = edm_loss_weight(sigma, self._sigma_data).view(b, *([1] * (clean.dim() - 1)))
-        loss = (weight * (denoised - clean).pow(2)).mean()
-        components = {"loss_edm": loss.detach()}
-        aux = self._apply_builder_image_losses(denoised, clean, components)
-        if aux is not None:
-            loss = loss + aux
-        return {"loss_total": loss, **components}
+        return PreparedInputs(
+            model_input,
+            batch_context={
+                "gen": gen,
+                "c_noise": c_noise,
+                "c_skip": c_skip,
+                "c_out": c_out,
+                "noised": noised,
+                "weight": edm_loss_weight(sigma, self._sigma_data).view(
+                    b, *([1] * (clean.dim() - 1))
+                ),
+                "target": clean,
+            },
+        )
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """The denoised estimate ``c_skip * noised + c_out * F``."""
+        ctx = prepared.batch_context
+        f = ctx["gen"](prepared.model_input, ctx["c_noise"])
+        return Prediction(ctx["c_skip"] * ctx["noised"] + ctx["c_out"] * f)

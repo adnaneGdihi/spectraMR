@@ -25,6 +25,7 @@ from ._fitness_lib import (
     scan_large_files,
     stale_entries,
 )
+from ._unwired_scan import repo_unreferenced_symbols
 
 pytestmark = pytest.mark.architecture
 
@@ -39,6 +40,7 @@ CURRENT_SCANS = {
     "deep_inheritance.txt": lambda: scan_deep_inheritance(max_depth=2),
     "dispatch_hell.txt": lambda: scan_dispatch_hell(min_branches=3),
     "exception_dispatch.txt": scan_exception_dispatch,
+    "unwired_symbols.txt": lambda: set(repo_unreferenced_symbols()),
 }
 
 #: Baselines a scanner here cannot re-derive on its own. The two signature-drift

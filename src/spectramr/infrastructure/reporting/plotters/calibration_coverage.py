@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.palette import REFERENCE
 from spectramr.infrastructure.reporting.style import (
     colour_for,
     column_width,
@@ -34,7 +35,7 @@ def make(
         return None
     use_default_style()
     fig, ax = plt.subplots(figsize=(column_width("single"), column_width("single")))
-    ax.plot([0, 1], [0, 1], color="#999999", lw=0.7, ls="--", label="ideal")
+    ax.plot([0, 1], [0, 1], color=REFERENCE, lw=0.7, ls="--", label="ideal")
     methods = df["method"].unique() if "method" in df.columns else [None]
     for i, m in enumerate(methods):
         sub = df if m is None else df[df["method"] == m]
@@ -49,7 +50,7 @@ def make(
     ax.set_ylabel("empirical coverage")
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
-    ax.legend(loc="best", fontsize=5)
+    ax.legend(loc="best")
     fig.tight_layout()
     if metadata is not None:
         stamp_figure(fig, metadata)

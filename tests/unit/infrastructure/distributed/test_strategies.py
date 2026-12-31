@@ -386,3 +386,17 @@ def test_ddp_shuffle_is_the_single_rank_sampler_stream(monkeypatch) -> None:
     assert other.stream(SeedStream.SAMPLER_ORDER, SAMPLER_KIND_RESUMABLE) == plan.stream(
         SeedStream.SAMPLER_ORDER, SAMPLER_KIND_RESUMABLE
     )
+
+
+def test_the_real_validation_loader_follows_shard_across_ranks(monkeypatch) -> None:
+    from spectramr.data.builders import data_loader_builder
+    from spectramr.infrastructure.distributed import strategies
+
+    monkeypatch.setattr(strategies, "dp_world_size", lambda: 2)
+    monkeypatch.setattr(strategies, "require_plan", lambda: None)
+    monkeypatch.setattr(
+        data_loader_builder, "wrap_with_distributed_sampler", lambda loader, **kw: "sharded"
+    )
+    loaders = {"val": object(), "val_real": object()}
+    whole = strategies._wrap_with_distributed_samplers(loaders, shard_val=False)
+    assert whole == loaders

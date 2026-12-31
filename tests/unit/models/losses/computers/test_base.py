@@ -170,3 +170,8 @@ def test_every_computer_owns_a_skip_counter():
     with torch.no_grad():
         built._stack_components({"a": torch.tensor(float("nan")), "b": torch.tensor(1.0)})
     assert float(built._nonfinite.total) == 1.0
+
+
+def test_public_weight_accessors_follow_the_private_resolver(probe):
+    assert probe.weight_table is probe._weight_table
+    assert probe.applied_weight("l1", epoch=0, iteration=0) == probe._get_loss_weight("l1")

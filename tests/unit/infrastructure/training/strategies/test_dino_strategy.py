@@ -13,8 +13,10 @@ import yaml
 from pydantic import ValidationError
 
 from spectramr.config.settings import TrainingSettings
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.dino_strategy import DINOPretrainingStrategy
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+from tests.utils.weight_table_stub import weight_table
 
 _FIXTURE = Path(__file__).parents[4] / "_fixtures" / "minimal_settings" / "mae.yaml"
 _BLOCK = {
@@ -52,6 +54,8 @@ def _strategy(settings: TrainingSettings) -> DINOPretrainingStrategy:
     torch.manual_seed(0)
     gen = _Encoder()
     s = object.__new__(DINOPretrainingStrategy)
+    s.loop_state = LoopState()
+    s._loss_weight_table = weight_table({"dino_centred_cross_entropy": 1.0})
     s.config, s.device, s.logging_service = settings, torch.device("cpu"), None
     s.env = SimpleNamespace(generator=gen, opt_g=torch.optim.SGD(gen.parameters(), lr=0.1))
     s._owned_modules, s._owned_wrappers = {}, {}
@@ -63,8 +67,8 @@ def _strategy(settings: TrainingSettings) -> DINOPretrainingStrategy:
 def _loss(s: DINOPretrainingStrategy, seed: int = 1) -> torch.Tensor:
     torch.manual_seed(seed)
     out = s._compute_losses_impl(torch.randn(4, 1, 16, 16), None, 0)
-    assert set(out) == {"loss_total", "loss_dino"}
-    return out["loss_total"]
+    assert set(out) == {"g_total_loss", "loss_dino"}
+    return out["g_total_loss"]
 
 
 def test_the_factory_resolves_dino_from_loaded_settings(tmp_path: Path) -> None:

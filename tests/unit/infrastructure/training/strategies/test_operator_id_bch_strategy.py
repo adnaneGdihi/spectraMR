@@ -53,9 +53,8 @@ def test_the_strategy_declares_the_two_losses_it_builds() -> None:
         OperatorIdBCHTrainingStrategy,
     )
 
-    assert OperatorIdBCHTrainingStrategy.inline_losses == frozenset(
-        {"structured_gaussian_nll", "pushforward_mmd"}
-    )
+    assert OperatorIdBCHTrainingStrategy.inline_losses == frozenset({"pushforward_mmd"})
+    assert set(OperatorIdBCHTrainingStrategy.required_losses) == {"structured_gaussian_nll"}
     assert OperatorIdBCHTrainingStrategy.folds_image_losses is False
 
 
@@ -148,3 +147,12 @@ def test_entry_kwargs_reach_the_nll_and_mmd_losses() -> None:
 def test_unknown_nll_entry_kwarg_raises() -> None:
     with pytest.raises(Exception, match="bogus"):
         _built_with(structured_gaussian_nll={"bogus": 1})
+
+
+def test_no_posterior_column_is_reported_without_laplace() -> None:
+    strat = _make_strategy()
+    strat._op_cfg = strat._op_cfg.model_copy(update={"operator_posterior": "none"})
+
+    (reporter,) = strat._step_reporters()
+
+    assert reporter.report(None) == {}

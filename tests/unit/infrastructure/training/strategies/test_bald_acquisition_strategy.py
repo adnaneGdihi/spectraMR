@@ -48,11 +48,11 @@ def wrapper(monkeypatch):
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
-        from spectramr.models.factories.model_factory import ModelFactory
+        from spectramr.models.construction.construct import construct_generator
 
     def build(p: float):
         torch.manual_seed(0)
-        return ModelFactory().create_generator(
+        return construct_generator(
             model_type="bald_active_recon",
             in_channels=2,
             out_channels=1,

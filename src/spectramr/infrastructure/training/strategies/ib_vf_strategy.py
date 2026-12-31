@@ -30,6 +30,10 @@ import torch
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.infrastructure.training.strategies.engine import LossTerm, StepContext
+from spectramr.infrastructure.training.strategies.engine.parts import with_step_batch
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.infrastructure.training.strategies.ib_vf_features import (
     ib_features,
 )
@@ -40,7 +44,7 @@ from spectramr.infrastructure.training.strategies.virtual_fiducial_strategy impo
 )
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.encoders.nav_encoder_1d import NavEncoder1D
-from spectramr.models.losses.infonce_critic import InfoNCECritic
+from spectramr.models.losses.registry import create_loss
 
 logger = logging.getLogger(__name__)
 
@@ -108,8 +112,8 @@ class IBVFTrainingStrategy(ConcreteVirtualFiducialStrategy):
         )
         # Two critics — one for the maximisation term, one for the
         # minimisation (parameters are independent so each can specialise).
-        self.critic_max = InfoNCECritic(**critic_kwargs)
-        self.critic_min = InfoNCECritic(**critic_kwargs)
+        self.critic_max = create_loss("infonce_critic", **critic_kwargs)
+        self.critic_min = create_loss("infonce_critic", **critic_kwargs)
 
         # The 1-D navigator encoder is a STRATEGY-OWNED module, NOT the main
         # generator: the main generator reconstructs the 2-D image for the
@@ -216,50 +220,22 @@ class IBVFTrainingStrategy(ConcreteVirtualFiducialStrategy):
     #: Image, k-space and complex entries fold through ``_apply_domain_losses``; latent is dropped.
     folded_loss_lists: ClassVar[frozenset[str] | None] = frozenset({"image_losses", "kspace_losses", "complex_losses"})
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor | None = None,
-        target_batch: torch.Tensor | None = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """VF reconstruction losses + the IB / InfoNCE regulariser.
-
-        Forwards to the parent VF loss path (NAMED kwargs, per the canonical
-        contract) for the reconstruction + marker terms, then adds
-        :math:`L_{IB}` computed from the navigator latent ``z_m``, the motion
-        proxy ``theta_hat`` and the anatomy nuisance ``anatomy_features``.
-        """
-        # Resolve a dict batch (legacy callers) and forward the available
-        # tensors to the parent under the canonical contract.
-        resolved = self._resolve_legacy_batch(input_batch, kwargs)
-        if resolved is not None and not isinstance(resolved, torch.Tensor):
-            kwargs.setdefault("batch", resolved)
-
-        base = super()._compute_losses_impl(
-            input_batch=input_batch,
-            target_batch=target_batch,
-            epoch=epoch,
-            **kwargs,
-        )
-
-        # Reconstruct the same complex target the parent consumed (nested
-        # config only; no re-parse of YAML).
-        target = pick_present(target_batch, input_batch)
+    def _plan_step(self, step: TrainingStepInput) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        """The VF step, then :math:`L_{IB}` on the same complex target as a last term."""
+        # A dict batch handed as ``input_batch`` (legacy callers) is the step's batch.
+        resolved = self._resolve_legacy_batch(step.input_batch, step.extras)
+        if step.batch is None and resolved is not None and not isinstance(resolved, torch.Tensor):
+            step = with_step_batch(step, resolved)
+        step, terms = super()._plan_step(step)
+        target = pick_present(step.target_batch, step.input_batch)
         if target is None:
-            return base
-        target_complex = twin_image_target(self.config, target)
-        z_m, theta_hat, anatomy_features = self._ib_features(target_complex, kwargs.get("batch"))
-        ib_loss = self._ib_term(z_m, theta_hat, anatomy_features)
+            return step, terms
 
-        # Component entries are detached (parent convention); the live IB tensor
-        # is folded into the total so its gradient reaches the generator + critics.
-        base["loss_ib"] = ib_loss.detach()
-        for total_key in ("g_total_loss", "g_loss_total", "loss_total", "total"):
-            if total_key in base:
-                base[total_key] = base[total_key] + ib_loss
-                break
-        return base
+        def ib(ctx: StepContext) -> torch.Tensor:
+            target_complex = twin_image_target(self.config, target)
+            return self._ib_term(*self._ib_features(target_complex, step.batch))
+
+        return step, (*terms, Term("loss_ib", ib, 1.0))
 
 
 __all__ = ["IBVFTrainingStrategy"]

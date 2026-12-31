@@ -6,7 +6,7 @@ Provides a configurable system for computing validation metrics using the SSOT r
 import inspect
 import logging
 import math
-from collections.abc import Collection, Generator, Iterator
+from collections.abc import Callable, Collection, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -154,8 +154,16 @@ class ValidationMetricsComputer:
             spec.name: spec for spec in self.config.metrics if spec.enabled
         }
 
+        if wrong := sorted(n for n in self._metric_specs if MetricsRegistry.is_strategy_only(n)):
+            raise ValueError(
+                f"Metrics {wrong} are computed by their own training strategy from arguments "
+                "a (prediction, target) pair does not carry; a metrics list cannot name them."
+            )
+
         # Cache for stateful metric instances
         self._metric_instances: dict[str, Any] = {}
+        #: Set by the strategy that declares a frozen downstream scorer (MetricViews calls it).
+        self.downstream_scorer: Callable[..., dict[str, float]] | None = None
         self._reuse = InstanceReuse()
         self._summary_suspended = False
         self._subset_skips: frozenset[str] = frozenset()

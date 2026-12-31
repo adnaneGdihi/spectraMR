@@ -111,7 +111,3 @@ class Dynamic3DGS(nn.Module):
             "delta_rot": delta_rot,  # Apply later
             "canonical": canonical_params,
         }
-
-
-def create_dynamic_3dgs() -> Dynamic3DGS:
-    return Dynamic3DGS()

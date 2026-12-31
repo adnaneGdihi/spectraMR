@@ -201,6 +201,33 @@ class OptionSurfaceHealthChecks:
             ),
         )
 
+    def check_strategy_knobs_are_read(self, config: TrainingSettings) -> list[HealthCheckResult]:
+        """Report ``training:`` keys the declared strategy never reads.
+
+        Advisory (``info``): existing arms carry such keys, and a ``warning`` would exit 2.
+        Only a strategy that declares ``read_training_extras`` on its own class is checked.
+        """
+        training = config.training
+        if training is None or not training.model_extra:
+            return []
+        strategy = self._resolve_strategy_class(config)
+        known = None if strategy is None else strategy.__dict__.get("read_training_extras")
+        unread = [] if known is None else sorted(set(training.model_extra) - known)
+        if not unread:
+            return []
+        keys = [f"training.{name}" for name in unread]
+        return [
+            HealthCheckResult(
+                passed=True,
+                check_name="strategy_knobs_are_read",
+                message=f"{strategy.__name__} never reads: {', '.join(keys)}",
+                severity="info",
+                category="schema",
+                yaml_keys=keys,
+                fix_hint="Delete the key, or move it to the block that owns it.",
+            )
+        ]
+
     def check_knob_applicability(self, config: TrainingSettings) -> list[HealthCheckResult]:
         """Reject a config block enabled outside the regime it is meaningful for.
 

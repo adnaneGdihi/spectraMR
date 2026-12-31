@@ -133,11 +133,10 @@ def test_schema_is_frozen() -> None:
         cfg.save_interval = 99
 
 
-def test_extra_fields_silently_ignored() -> None:
-    """``extra='ignore'`` accepts unknown fields without raising."""
-    # Should NOT raise — extra='ignore' is lenient.
-    cfg = CheckpointConfigSchema(unknown_legacy_field=42)
-    assert not hasattr(cfg, "unknown_legacy_field")
+def test_an_unknown_key_is_refused_and_a_dead_one_dropped() -> None:
+    assert not hasattr(CheckpointConfigSchema(save_best=True), "save_best")
+    with pytest.raises(ValidationError, match="no setting 'unknown_legacy_field'"):
+        CheckpointConfigSchema(unknown_legacy_field=42)
 
 
 # ---------------------------------------------------------------------------

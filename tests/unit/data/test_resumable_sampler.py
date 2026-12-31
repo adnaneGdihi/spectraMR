@@ -151,3 +151,12 @@ def test_a_patch_queue_is_advanced_by_every_served_batch() -> None:
     assert skip_consumed_batches(loader, 3, served_batches=13) is True
     assert advanced == [26]
     assert list(sampler) == list(range(6, 10))
+
+
+def test_one_epoch_can_be_cut_to_a_window_of_its_order() -> None:
+    from spectramr.data.resumable_sampler import ResumableSequentialSampler
+
+    sampler = ResumableSequentialSampler(range(10))
+    sampler.skip_next_epoch(3, take=4)
+    assert list(sampler) == [3, 4, 5, 6]
+    assert list(sampler) == list(range(10))

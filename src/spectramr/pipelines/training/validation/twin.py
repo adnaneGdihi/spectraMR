@@ -25,7 +25,7 @@ def _twin_feed(strategy: Any, staged: Any, target: Any, i: int, call: Any, confi
 
     def step_with_input(corrupted: torch.Tensor) -> Any:
         twin_batch = _with_input(staged, corrupted)
-        _flatten_validation_fields(twin_batch, config)
+        _flatten_validation_fields(twin_batch, config, strategy)
         twin_input, _ = _unpack_validation_pair(strategy, twin_batch)
         return call(twin_batch, twin_input, target, i)
 

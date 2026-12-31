@@ -20,15 +20,8 @@ A user with a pretrained score model can pass it in via ``ScoreEstimator``
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 
 import torch
-
-
-@dataclass
-class ScoreEstimatorConfig:
-    sigma_levels: list[float]
-    bandwidth_floor: float = 1e-2  # to prevent /0 for tiny sigma
 
 
 def empirical_score(x: torch.Tensor, references: torch.Tensor, sigma: float) -> torch.Tensor:

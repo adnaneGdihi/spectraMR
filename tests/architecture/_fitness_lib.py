@@ -472,7 +472,7 @@ def accepts_canonical_call(
     return params[: len(canonical)] == canonical and len(required) <= len(canonical)
 
 
-def _decorator_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+def _decorator_names(fn: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
     out: set[str] = set()
     for dec in fn.decorator_list:
         node = dec.func if isinstance(dec, ast.Call) else dec
@@ -840,9 +840,16 @@ def resolve_dotted(node: ast.AST, bound: dict[str, str]) -> str | None:
 
 
 def _helper_closure(
-    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef], roots: Iterable[str], skip: frozenset[str]
+    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    roots: Iterable[str],
+    skip: frozenset[str],
+    *,
+    references: bool = False,
 ) -> list[str]:
-    """``roots`` plus every same-module function they call by bare name or ``self.``/``cls.``."""
+    """``roots`` plus every same-module function they call by bare name or ``self.``/``cls.``.
+
+    ``references`` also follows one that is only passed on, e.g. ``functools.cache(self._f)``.
+    """
     seen: list[str] = []
     todo = [n for n in sorted(roots) if n in functions]
     while todo:
@@ -852,9 +859,9 @@ def _helper_closure(
         seen.append(name)
         owner = name.rpartition(".")[0]
         for node in ast.walk(functions[name]):
-            if not isinstance(node, ast.Call):
+            if not references and not isinstance(node, ast.Call):
                 continue
-            f = node.func
+            f = node if references else node.func
             if isinstance(f, ast.Name):
                 callee = f.id
             elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in ("self", "cls") and owner:

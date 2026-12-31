@@ -17,6 +17,14 @@ RECORDS: list[RemovalRecord] = [
         "built the generator's power_law ramp; no loadable config declared it.",
         live="undersampling.schedule_type",
     ),
+    # A removal, not a rename: the frozen configs of existing runs carry it and must rebuild.
+    RemovalRecord(
+        "training.batch_size",
+        "2026-12-26",
+        "One batch size, owned by the loader. The `training:` copy was an untyped extra the "
+        "data pipeline never read, and it could disagree with the one that ran.",
+        live="data.loader.batch_size",
+    ),
     RemovalRecord(
         "training.lambda_recon",
         "2026-11-26",

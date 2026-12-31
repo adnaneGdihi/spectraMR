@@ -47,16 +47,15 @@ built after ``base.__init__``'s AMP pass; (I3) route detached losses through
 from __future__ import annotations
 
 import logging
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.module_utils import unwrap_model
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
-from spectramr.infrastructure.training.step_io import accepts_step_io
+from spectramr.infrastructure.training.step_io import TrainingStepInput, accepts_step_io
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.mixins.adversarial import (
     AdversarialMixin,
@@ -77,13 +76,24 @@ from spectramr.models.generators.stargan_v2 import (
     StyleEncoder,
 )
 from spectramr.models.initialization.initializer import refuse_non_default_scheme
+from spectramr.models.losses.elementary import shared_loss
 from spectramr.models.losses.gan_loss_library import LSGANLoss, R1RegularizationLoss
+from spectramr.models.losses.registry import create_loss
 from spectramr.models.losses.static_weight import static_loss_weight
+
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term, ValueTerm
 
 logger = logging.getLogger(__name__)
 
 
-class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
+def _drawn(ctx: StepContext) -> list[torch.Tensor]:
+    """``[first style, second fake]`` of this step."""
+    return ctx.prediction.intermediates
+
+
+class StarGANv2TrainingStrategy(InlineObjectiveMixin, BaseTrainingStrategy, AdversarialMixin):
     """Multi-domain (five FIELD levels) StarGAN v2 translation.
 
     Resolves the primary ``stargan_v2_generator`` / ``stargan_v2_discriminator``
@@ -196,10 +206,13 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         self._enable_r1: bool = bool(
             getattr(_gan_cfg_setup, "enable_r1", True) if _gan_cfg_setup is not None else True
         )
-        self._adv = LSGANLoss(
-            label_smoothing=float(_gan_cfg_setup.label_smoothing) if _gan_cfg_setup is not None else 0.0
+        smoothing = (
+            float(_gan_cfg_setup.label_smoothing) if _gan_cfg_setup is not None else 0.0
         )
-        self._r1 = R1RegularizationLoss(weight=self._lambda_r1())
+        self._adv = cast(LSGANLoss, create_loss("gan_lsgan", label_smoothing=smoothing))
+        self._r1 = cast(
+            R1RegularizationLoss, create_loss("r1_regularization", weight=self._lambda_r1())
+        )
 
         device = getattr(self, "device", torch.device("cpu"))
         for module in (
@@ -346,64 +359,67 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
     # ------------------------------------------------------------------ #
     # Loss computation (generator side — the required extension point)
     # ------------------------------------------------------------------ #
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute the StarGAN-v2 generator-side losses for one batch.
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """``adv_g + style + diversity + cycle``, logged as weighed; no paired L1 to the target.
 
-        Returns ``{g_total_loss, adv_g, style, diversity, cycle}`` where ``style`` /
-        ``diversity`` / ``cycle`` are already lambda-weighted (so
-        ``g_total = adv_g + style + diversity + cycle``). The discriminator loss is
-        owned by the D-closure, not returned here. No paired pixel-L1 to the target.
+        The two fakes are pushed apart at a constant weight: the paper decays it over
+        training, and that schedule is intentionally not built here.
         """
-        batch = self._resolve_batch(kwargs.get("batch"), input_batch)
         lambda_style, lambda_diversity, lambda_cycle = self._weights()
+        return (
+            Term("adv_g", self._adversarial, "adversarial"),
+            ValueTerm("style", self._style_recovery, lambda_style),
+            ValueTerm(
+                "diversity",
+                lambda ctx: -shared_loss("l1")(ctx.graded.pred, _drawn(ctx)[1]),
+                lambda_diversity,
+            ),
+            ValueTerm(
+                "cycle",
+                lambda ctx: shared_loss("l1")(self._translated_back(ctx), ctx.prepared.model_input),
+                lambda_cycle,
+            ),
+        )
 
+    def _adversarial(self, ctx: StepContext) -> torch.Tensor:
+        """D's score on the fake, at the TARGET domain head, pushed to real."""
+        scores = self.forward_of("discriminator")(
+            ctx.graded.pred, ctx.prepared.batch_context["y_trg"]
+        )
+        return self._adv.compute_generator_loss(scores)
+
+    def _style_recovery(self, ctx: StepContext) -> torch.Tensor:
+        """The style encoder must recover the injected style."""
+        y_trg = ctx.prepared.batch_context["y_trg"]
+        found = self.forward_of("style_encoder")(ctx.graded.pred, y_trg)
+        return shared_loss("l1")(found, _drawn(ctx)[0])
+
+    def _translated_back(self, ctx: StepContext) -> torch.Tensor:
+        """The fake at the source's own style: the only reconstruction anchor."""
+        x, y_src = ctx.prepared.model_input, ctx.prepared.batch_context["y_src"]
+        return self.forward_of("generator")(
+            ctx.graded.pred, self.forward_of("style_encoder")(x, y_src)
+        )
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = self._resolve_batch(step.extras.get("batch"), step.input_batch)
         device = getattr(self, "device", torch.device("cpu"))
-        x = batch["input"].to(device)
-        y_trg = self._field_to_domain(batch["field_strength_target"]).to(device)
-        y_src = self._field_to_domain(batch["field_strength"]).to(device)
-        batch_size = x.shape[0]
+        return PreparedInputs(
+            batch["input"].to(device),
+            batch_context={
+                "y_trg": self._field_to_domain(batch["field_strength_target"]).to(device),
+                "y_src": self._field_to_domain(batch["field_strength"]).to(device),
+            },
+        )
 
-        # Two latents → two styles → two fakes (the diverse branch).
-        z1 = self._sample_latents(batch_size, device)
-        z2 = self._sample_latents(batch_size, device)
-        s1 = self.forward_of("mapping")(z1, y_trg)
-        s2 = self.forward_of("mapping")(z2, y_trg)
-        # One call: both styles decode the same encoding of x.
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """Two latents, two styles, two fakes; one call decodes both from one encoding of x."""
+        x, y_trg = prepared.model_input, prepared.batch_context["y_trg"]
+        z1, z2 = (self._sample_latents(x.shape[0], x.device) for _ in range(2))
+        s1, s2 = (self.forward_of("mapping")(z, y_trg) for z in (z1, z2))
         fakes = self.forward_of("generator")(x, torch.stack((s1, s2), dim=1))
         x_fake, x_fake2 = fakes.unbind(dim=1)
-
-        # Adversarial: push D's score on the fake (at the TARGET domain head) → real.
-        adv_g = self._adv.compute_generator_loss(self.forward_of("discriminator")(x_fake, y_trg))
-
-        # Style reconstruction: the style encoder must recover the injected style.
-        style = F.l1_loss(self.forward_of("style_encoder")(x_fake, y_trg), s1) * lambda_style
-
-        # Style diversification: MAXIMISE the L1 gap between the two fakes (negative
-        # sign → contributes negatively to the minimised total). A constant
-        # lambda_diversity is used for this baseline; the paper decays it over
-        # training — that schedule is intentionally NOT built here.
-        diversity = -(x_fake - x_fake2).abs().mean() * lambda_diversity
-
-        # Cycle: re-encode the SOURCE style from the real source and translate the
-        # fake back — the only reconstruction anchor (no paired L1 to target).
-        s_src = self.forward_of("style_encoder")(x, y_src)
-        x_cycle = self.forward_of("generator")(x_fake, s_src)
-        cycle = F.l1_loss(x_cycle, x) * lambda_cycle
-
-        g_total = adv_g + style + diversity + cycle
-        return {
-            "g_total_loss": g_total,
-            "adv_g": adv_g,
-            "style": style,
-            "diversity": diversity,
-            "cycle": cycle,
-        }
+        return Prediction(x_fake, intermediates=[s1, x_fake2])
 
     # ------------------------------------------------------------------ #
     # Two-optimiser alternating step (D on discriminator, G on G+F+E)
@@ -536,11 +552,11 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
     ) -> torch.Tensor:
         """Translate ``input`` at its target FIELD.
 
-        Reference-guided when a ``reference`` image (the real target-field sample) is
-        available: ``G(x, E(reference, y_trg))``. Otherwise latent-guided with a
-        deterministic zero latent: ``G(x, F(0, y_trg))``. The target domain is read
-        from ``field_strength_target`` (the loop forwards it), as training does;
-        absent, it raises. ``*args`` absorbs a positional ``batch_context``
+        Latent-guided with a deterministic zero latent: ``G(x, F(0, y_trg))``. A caller may
+        pass a ``reference`` image of the target field for ``G(x, E(reference, y_trg))``; the
+        batch's own target is never one, since it is the image the result is graded against.
+        The target domain is read from ``field_strength_target`` (the loop forwards it), as
+        training does; absent, it raises. ``*args`` absorbs a positional ``batch_context``
         from the base ``validation_step`` contract.
         """
         self.generator.eval()
@@ -559,8 +575,6 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         if batch is not None and hasattr(batch, "get"):
             if fst is None:
                 fst = batch.get("field_strength_target")
-            if reference is None:
-                reference = batch.get("target")
 
         if fst is None:
             raise ValueError(
@@ -583,12 +597,10 @@ class StarGANv2TrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
         field_strength_target: Any = None,
         **kwargs: Any,
     ) -> dict[str, float]:
-        """Translate ``input`` at its target field (reference-guided by ``target``
-        when available) and score against ``target`` when a metrics computer is
-        present (evaluation only — NOT a training pixel loss)."""
+        """Translate ``input`` at its target field (latent-guided) and score against ``target``
+        when a metrics computer is present (evaluation only — NOT a training pixel loss)."""
         pred = self._validation_forward(
             input_batch,
-            reference=target_batch,
             field_strength_target=field_strength_target,
             **kwargs,
         )

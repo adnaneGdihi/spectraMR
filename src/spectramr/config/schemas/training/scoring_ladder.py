@@ -31,7 +31,7 @@ class ScoringLadderConfigSchema(StrictSchema):
     @field_validator("undersampling", mode="before")
     @classmethod
     def _no_unknown_undersampling_key(cls, value: Any) -> Any:
-        # AccelerationConfigSchema is extra="ignore"; a typo here would vanish.
+        # AccelerationConfigSchema drops its DEAD_KEYS; a ladder refuses them too.
         if isinstance(value, Mapping):
             unknown = sorted(set(value) - set(AccelerationConfigSchema.model_fields))
             if unknown:

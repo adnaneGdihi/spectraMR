@@ -158,7 +158,7 @@ class Loop:
 
         config = self.strategy.config
         staged = _stage_validation_batch(dict(self.batch), self.strategy, None)
-        _flatten_validation_fields(staged, config)
+        _flatten_validation_fields(staged, config, self.strategy)
         x, target = _unpack_validation_pair(self.strategy, staged)
         self.staged = staged
         scored = self.strategy.validation_step(x, target, batch_data=staged, batch_idx=0)

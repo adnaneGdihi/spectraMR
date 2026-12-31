@@ -13,10 +13,14 @@ from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.core.metrics.registry import shared_metric
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.elementary import shared_loss
 
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
+from .engine.terms import Term, ValueTerm, graded_loss, shared_parts
 from .reconstruction import ReconstructionTrainingStrategy
 
 #: Reductions ``rate_reduction`` may name. Registered here so an unknown value RAISES
@@ -47,10 +51,10 @@ def _kl_rate(mu: torch.Tensor, logvar: torch.Tensor, reduction: str = "sum") -> 
             f"recoverability_vib.rate_reduction={reduction!r} is not implemented; "
             f"supported: {_RATE_REDUCTIONS}."
         )
-    per_dim = 0.5 * (mu.pow(2) + logvar.exp() - logvar - 1.0)
+    rate = shared_loss("kl")(mu.flatten(1), logvar.flatten(1))
     if reduction == "mean_per_dim":
-        return per_dim.mean()
-    return per_dim.sum() / mu.shape[0]
+        return rate / mu[0].numel()
+    return rate
 
 
 def _kl_rate_free_bits(
@@ -78,46 +82,14 @@ def _kl_rate_free_bits(
        encoder that has already collapsed stays collapsed. It prevents drift; it does
        not rescue. Set it in units that bind from iteration 0.
     """
-    rate = _kl_rate(mu, logvar, reduction)
+    return _floor_free_bits(_kl_rate(mu, logvar, reduction), free_bits)
+
+
+def _floor_free_bits(rate: torch.Tensor, free_bits: float) -> torch.Tensor:
     return rate.clamp_min(free_bits) if free_bits > 0.0 else rate
 
 
-def compute_recoverability_vib_loss(
-    model: Any,
-    batch: dict[str, Any],
-    *,
-    beta: float = 1.0e-3,
-    lambda_recon: float = 1.0,
-    free_bits: float = 0.0,
-    rate_reduction: str = "sum",
-) -> dict[str, torch.Tensor]:
-    """IB Lagrangian: reconstruction + beta * rate (the recoverability budget).
-
-    ``free_bits`` floors the rate PENALTY (not the reported rate) so the encoder
-    cannot collapse to a measurement-independent DC blob (see ``_kl_rate_free_bits``).
-    ``rate_reduction`` sets the units of both the rate and that floor (see
-    :func:`_kl_rate`).
-    """
-    x = batch["input"]
-    y = batch["target"]
-    mu, logvar = model.encode(x)
-    z = model.reparameterize(mu, logvar)
-    recon = model.decode(z, x.shape[-2:])
-    loss_recon = F.l1_loss(recon, y)
-    # honest reported budget (unclamped), in the configured units
-    rate = _kl_rate(mu, logvar, rate_reduction)
-    rate_penalty = rate.clamp_min(free_bits) if free_bits > 0.0 else rate
-    total = lambda_recon * loss_recon + beta * rate_penalty
-    # rate_nats is a REPORTED metric (the recoverability budget); detach so logging never
-    # converts a grad tensor to a scalar. loss_total retains grad via `total` above.
-    return {
-        "loss_total": total,
-        "loss_recon": loss_recon.detach(),
-        "rate_nats": rate.detach(),
-    }
-
-
-class RecoverabilityVIBStrategy(ReconstructionTrainingStrategy):
+class RecoverabilityVIBStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train the deep-VIB recoverability-ceiling restorer (B-2.3)."""
 
     reads_raw_batch_target = True
@@ -176,28 +148,32 @@ class RecoverabilityVIBStrategy(ReconstructionTrainingStrategy):
             return beta * min(1.0, max(0, iteration) / warmup)
         return beta
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "RecoverabilityVIBStrategy requires a mapping batch (dict/TrainingBatch); "
-                f"got {type(batch)!r}."
-            )
-        iteration = resolve_loop_iteration(self)
-        return compute_recoverability_vib_loss(
-            self.env.generator,
-            batch,
-            beta=self._effective_beta(iteration),
-            lambda_recon=self._live_loss_weight("l1"),
-            free_bits=getattr(self, "_vib_free_bits", 0.0),
-            rate_reduction=getattr(self, "_vib_rate_reduction", "sum"),
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """``recon + beta * rate``; ``rate_nats`` is the reported budget, without the floor."""
+        part = shared_parts(self._rate_parts)
+        return (
+            Term("loss_recon", graded_loss("l1"), "l1"),
+            Term("rate_nats", part("rate"), None),
+            ValueTerm("loss_rate_penalty", part("penalty")),
         )
+
+    def _rate_parts(self, ctx: StepContext) -> dict[str, torch.Tensor]:
+        """The rate, and ``beta * max(rate, free_bits)`` at the warm-up's ``beta``."""
+        mu, logvar = ctx.prediction.intermediates
+        rate = _kl_rate(mu, logvar, self._vib_rate_reduction)
+        floored = _floor_free_bits(rate, self._vib_free_bits)
+        return {"rate": rate, "penalty": self._effective_beta(ctx.step.iteration) * floored}
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
+        return PreparedInputs(batch["input"], batch_context={"target": batch["target"]})
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        model: Any = self.env.generator
+        x = prepared.model_input
+        mu, logvar = model.encode(x)
+        z = model.reparameterize(mu, logvar)
+        return Prediction(model.decode(z, x.shape[-2:]), intermediates=[mu, logvar])
 
     def _validation_witnesses(
         self, input_batch: Any, target_batch: Any, batch_context: Any
@@ -231,8 +207,7 @@ class RecoverabilityVIBStrategy(ReconstructionTrainingStrategy):
             o2 = gen(
                 torch.flip(x, dims=[-2, -1])
             )  # flip BOTH spatial dims (any-direction collapse)
-        denom = o1.abs().mean().clamp_min(1e-8)
-        i_sens = float(((o1 - o2).abs().mean() / denom).detach())
+        i_sens = float(shared_metric("relative_output_change", o1.device)(o2, o1).detach())
         out = {
             "val_recoverability_rate": rate,
             "val_input_sensitivity": i_sens,

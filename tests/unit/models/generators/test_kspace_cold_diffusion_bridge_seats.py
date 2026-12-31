@@ -131,6 +131,7 @@ def test_the_generator_record_carries_units_domain_norm_and_residual() -> None:
         "seats": ["log1p"],
         "network_kspace_units": "none",
         "network_log_compress": True,
+        "network_log_scale": "unmatched",
         "loader_log1p": False,
         "network_domain": "kspace",
         "feature_norm": "rms",

@@ -1,5 +1,6 @@
 """Model/target output domain."""
 
+from spectramr.config.schemas.loss import LOSS_LIST_DOMAINS
 from spectramr.config.settings import TrainingSettings
 from spectramr.infrastructure.validation.config_health.results import HealthCheckResult
 
@@ -93,6 +94,15 @@ class OutputDomainHealthChecks:
                     "automatically by LossBuilder (legacy implicit "
                     "auto-bridge — Phase 4d migration pending)."
                 ),
+                severity="info",
+            )
+
+        lists = [getattr(losses_cfg, name, None) or [] for name in LOSS_LIST_DOMAINS]
+        if any(lists) and not any(self._bridged_entries(config, entries) for entries in lists):
+            return HealthCheckResult(
+                passed=True,
+                check_name="model_loss_output_domain",
+                message="every declared loss is computed by the strategy on its own tensors.",
                 severity="info",
             )
 

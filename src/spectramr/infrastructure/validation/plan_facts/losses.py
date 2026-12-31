@@ -22,7 +22,7 @@ class LossFact:
     sources: tuple[str, ...] = (
         "loss_ownership_checks.declared_list_entries",
         "losses.canonical_loss_name",
-        "loss_folding.declared_inline_losses",
+        "loss_folding.inline_losses_for",
         "loss_folding.list_folding",
     )
 
@@ -31,7 +31,7 @@ def loss_fact(settings: Any, cls: type | None) -> LossFact:
     """The loss fact, read against the strategy class ``cls`` (``None``: none resolved)."""
     from spectramr.infrastructure.training.strategies.loss_folding import (
         LOSS_LISTS,
-        declared_inline_losses,
+        inline_losses_for,
         list_folding,
     )
     from spectramr.infrastructure.validation.witness.checks.loss_ownership_checks import (
@@ -40,12 +40,12 @@ def loss_fact(settings: Any, cls: type | None) -> LossFact:
     from spectramr.models.losses.registry import LossRegistry
     from spectramr.models.losses.weights import canonical_loss_name
 
-    available = set(LossRegistry.list_available())
+    available = set(LossRegistry.list_selectable())
     folding = list_folding(cls) if cls is not None else dict.fromkeys(LOSS_LISTS)
     entries = tuple(
         (lst, name, canonical_loss_name(name), name in available, folding[lst])
         for lst in LOSS_LISTS
         for name in declared_list_entries(settings, lst)
     )
-    inline = (declared_inline_losses(cls) if cls is not None else None) or frozenset()
+    inline = (inline_losses_for(cls, settings) if cls is not None else None) or frozenset()
     return LossFact(entries=entries, inline=inline)

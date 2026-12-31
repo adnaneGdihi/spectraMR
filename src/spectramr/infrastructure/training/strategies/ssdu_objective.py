@@ -7,7 +7,9 @@ score. ``SSDUReconstructionStrategy._ssdu_objective`` delegates here with itself
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -81,18 +83,26 @@ def split_record(strategy: Any) -> dict[str, Any]:
     }
 
 
-def ssdu_objective(
+@dataclass(frozen=True, slots=True)
+class SsduSplit:
+    """One draw of the split: what the network is fed and what its outputs are scored on."""
+
+    source: torch.Tensor
+    lams: torch.Tensor
+    maps: torch.Tensor | None
+    loss_context: dict[str, Any]
+
+
+def ssdu_split(
     strategy: Any,
     batch_context: dict[str, Any],
-    target_batch: torch.Tensor,
-    generator: torch.Generator,
+    generator: torch.Generator | None,
     batch: Any,
     *,
-    declare_input: bool = False,
     split_generators: Any = None,
     noise_generators: Any = None,
-) -> dict[str, torch.Tensor]:
-    """Split, (corrupt,) reconstruct and score: the one owner of the SSDU loss."""
+) -> SsduSplit:
+    """Split the acquired mask and, under Robust SSDU, corrupt the measurement first."""
     y, acquired, maps = strategy._measurement(batch_context)
 
     # ``num_masks`` splits from one draw, stacked (K, B, 1, H, W); each Lambda gets its
@@ -108,9 +118,8 @@ def ssdu_objective(
         check_support="_acs_fit_checked" not in vars(strategy),
     )
     strategy._acs_fit_checked = True
-    lam = lams[0]
-    mask_dtype = y.real.dtype
     source = y
+    loss_weights: torch.Tensor | None = None
     if strategy.noisier2noise:
         # Eq. 25: corrupt, then split. The loss covers all of Omega (Eq. 26),
         # weighted (1+a^2)/a^2 on Lambda (Eq. 35).
@@ -122,19 +131,33 @@ def ssdu_objective(
             coil_factor=strategy._coil_factor,
             sample_generators=noise_generators,
         )
-        loss_mask = acquired
-        loss_weights: torch.Tensor | None = robust_loss_weights(lam, acquired, strategy.alpha)
+        theta_masks = [acquired]
+        loss_weights = robust_loss_weights(lams[0], acquired, strategy.alpha)
     else:
-        loss_weights = None
         if strategy.score_structural_zeros:
             # y is zero off the acquired band by construction, so these are scored without a reference.
             thetas = thetas.bool() | ~batch_support(batch, acquired)
-        loss_mask = thetas[0]
+        theta_masks = list(thetas.unbind(0))
+    loss_context = {
+        "target_kspace": y,
+        "theta_masks": theta_masks,
+        "loss_weights": loss_weights,
+        "coil_sensitivities": maps,
+    }
+    if len(lams) == 1:
+        # The single-split losses read this key; under K splits it is absent, so they raise.
+        loss_context["theta_mask"] = theta_masks[0]
+    return SsduSplit(source, lams, maps, loss_context)
 
+
+def ssdu_reconstruct(
+    strategy: Any, batch_context: dict[str, Any], split: SsduSplit, *, declare_input: bool = False
+) -> torch.Tensor:
+    """One forward per Lambda, complex: ``[B, ...]`` for one split, ``[K, B, ...]`` for several."""
     fakes: list[torch.Tensor] = []
-    for index, split_lam in enumerate(lams.unbind(0)):
+    for index, lam in enumerate(split.lams.unbind(0)):
         lr_image, forward_kwargs, bc = strategy._network(
-            batch_context, source * split_lam.to(mask_dtype), split_lam, maps
+            batch_context, split.source * lam.to(split.source.real.dtype), lam, split.maps
         )
         if declare_input and index == 0:
             strategy._declare_model_input(
@@ -142,49 +165,61 @@ def ssdu_objective(
                 extra={"model_input_key": "model_input_image"},
                 in_kspace_keys=set(),
             )
-        fakes.append(strategy._generate_predictions(lr_image, forward_kwargs, bc)[0])
-    hr_fakes = fakes[0]
+        fake = strategy._generate_predictions(lr_image, forward_kwargs, bc)[0]
+        fakes.append(interleaved_to_complex(fake))
+    return fakes[0] if len(fakes) == 1 else torch.stack(fakes)
 
+
+def ssdu_losses(strategy: Any) -> dict[str, Callable[..., torch.Tensor]]:
+    """``loss_<name>`` to ``f(prediction, target, context)``, at its declared live weight."""
     env_losses: dict[str, Any] = (
         (getattr(strategy.env, "losses", None) or {}) if strategy.env else {}
     )
-    theta_masks = [loss_mask] if strategy.noisier2noise else list(thetas.unbind(0))
-    context = {
-        "target_kspace": y,
-        "theta_masks": theta_masks,
-        "loss_weights": loss_weights,
-        "coil_sensitivities": maps,
-    }
-    if len(fakes) == 1:
-        # The single-split losses read this key; under K splits it is absent, so they raise.
-        context["theta_mask"] = loss_mask
-        prediction = interleaved_to_complex(hr_fakes)
-    else:
-        prediction = torch.stack([interleaved_to_complex(fake) for fake in fakes])
-    total = hr_fakes.new_zeros(())
-    components: dict[str, torch.Tensor] = {}
-    ran_ssdu = False
     weights = strategy._ssdu_weights()
+    scored: dict[str, Callable[..., torch.Tensor]] = {}
     for name, loss_fn in env_losses.items():
-        if "ssdu" in name:
-            if name not in weights:
-                raise ValueError(
-                    f"the SSDU loss {name!r} was built but the loss-weight table has "
-                    f"no entry for it ({sorted(weights)})."
-                )
-            # At its declared weight (non-negotiable 8); it used to be ignored.
-            val = strategy._live_loss_weight(name) * loss_fn(
-                prediction, target_batch, context=context
+        if "ssdu" not in name:
+            continue
+        if name not in weights:
+            raise ValueError(
+                f"the SSDU loss {name!r} was built but the loss-weight table has "
+                f"no entry for it ({sorted(weights)})."
             )
-            total = total + val
-            components[f"loss_{name}"] = val
-            ran_ssdu = True
-    if not ran_ssdu:
+        scored[f"loss_{name}"] = partial(_weighted, strategy, name, loss_fn)
+    if not scored:
         raise ValueError(
             "SSDU strategy requires an 'ssdu' or 'multi_mask_ssdu' loss in "
             "config.objectives -- none was built. (pitfall #9: no silent fallback.)"
         )
+    return scored
 
-    result: dict[str, torch.Tensor] = {"g_total_loss": total, "loss": total}
-    result.update(components)
-    return result
+
+def _weighted(
+    strategy: Any, name: str, loss_fn: Any, prediction: Any, target: Any, context: dict[str, Any]
+) -> torch.Tensor:
+    return strategy._live_loss_weight(name) * loss_fn(prediction, target, context=context)
+
+
+def ssdu_objective(
+    strategy: Any,
+    batch_context: dict[str, Any],
+    target_batch: torch.Tensor,
+    batch: Any,
+    *,
+    split_generators: Any,
+    noise_generators: Any = None,
+) -> torch.Tensor:
+    """The training objective's total on per-sample seeded splits, for validation."""
+    split = ssdu_split(
+        strategy,
+        batch_context,
+        None,
+        batch,
+        split_generators=split_generators,
+        noise_generators=noise_generators,
+    )
+    prediction = ssdu_reconstruct(strategy, batch_context, split)
+    total = split.source.real.new_zeros(())
+    for loss in ssdu_losses(strategy).values():
+        total = total + loss(prediction, target_batch, split.loss_context)
+    return total

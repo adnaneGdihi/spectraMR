@@ -7,9 +7,6 @@ project, including Structured LATent (SLAT) representations from TRELLIS.
 
 from .slat import (
     BaseRenderer,
-    ISLATDecoder,
-    ISLATEcoder,
-    ISLATRepresentation,
     RendererOutput,
     SLATConfig,
     TrellisGaussianRenderer,
@@ -19,9 +16,6 @@ from .slat import (
 
 __all__ = [
     # SLAT representations
-    "ISLATRepresentation",
-    "ISLATEcoder",
-    "ISLATDecoder",
     "SLATConfig",
     # Renderers
     "RendererOutput",

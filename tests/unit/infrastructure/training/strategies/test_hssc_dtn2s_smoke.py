@@ -19,6 +19,7 @@ import torch
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.hermitian import is_hermitian
 from spectramr.infrastructure.training.loop_state import LoopState
+from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.dtn2s_strategy import DTN2SStrategy
 from spectramr.infrastructure.training.strategies.hssc_strategy import HSSCStrategy
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
@@ -37,8 +38,8 @@ class TestRegistration:
         # The classes were already imported at module-load time above
         assert HSSCStrategy is not None
         assert DTN2SStrategy is not None
-        assert HSSCStrategy.__bases__[0].__name__ == "BaseTrainingStrategy"
-        assert DTN2SStrategy.__bases__[0].__name__ == "BaseTrainingStrategy"
+        assert issubclass(HSSCStrategy, BaseTrainingStrategy)
+        assert issubclass(DTN2SStrategy, BaseTrainingStrategy)
 
 
 class TestHSSCHelpers:

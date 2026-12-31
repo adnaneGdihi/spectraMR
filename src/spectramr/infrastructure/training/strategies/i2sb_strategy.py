@@ -12,17 +12,23 @@ from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as torch_functional
 
 from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin
+from .stochastic_interpolants_step import velocity_term
 from .stochastic_interpolants_strategy import StochasticInterpolantsStrategy
 
 _BLOCH_KNOBS = ("lambda_bloch", "bloch_cache_resolution")
 
 
-class BridgeVelocityLossMixin:
-    """The bridge velocity-matching step; subclasses add a penalty via ``_manifold_term``."""
+class BridgeVelocityLossMixin(InlineObjectiveMixin):
+    """The bridge velocity-matching step; subclasses add a penalty via ``_manifold_terms``.
+
+    Hosted on :class:`StochasticInterpolantsStrategy`, whose forward and image fold it keeps.
+    """
 
     @staticmethod
     def _interpolant_source(batch: Any, input_batch: Any, x1: torch.Tensor) -> torch.Tensor:
@@ -35,52 +41,49 @@ class BridgeVelocityLossMixin:
             return torch.randn_like(x1)
         return StochasticInterpolantsStrategy._interpolant_source(batch, input_batch, x1)
 
-    def _manifold_term(self, x1_hat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """``(weighted term, raw term)`` added to the velocity loss, or ``None`` for plain I2SB."""
-        return None
+    def _manifold_terms(self) -> tuple[LossTerm, ...]:
+        """Penalties on the endpoint estimate added to the velocity loss; none for plain I2SB."""
+        return ()
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (velocity_term(self, "loss_sb_velocity"), *self._manifold_terms())
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
         gen = getattr(self.env, "generator", None)
         if gen is None:
             raise RuntimeError(f"{type(self).__name__}: env.generator is None.")
 
-        x1 = self._prepared_target(target_batch)
-        x0 = self._interpolant_source(batch, input_batch, x1)
+        x1 = self._prepared_target(step.target_batch)
+        x0 = self._interpolant_source(batch, step.input_batch, x1)
 
-        b = x1.shape[0]
-        t = torch.rand(b, device=x1.device).view(b, *([1] * (x1.dim() - 1)))
+        t = self._draw_time(x1)  # ty: ignore[missing-attribute]
         z = torch.randn_like(x1)
         sigma_t = self._sigma(t)
         sigma_dot = self._sigma_dot(t)
 
         i_t = (1 - t) * x0 + t * x1 + sigma_t * z
-        true_velocity = (x1 - x0) + sigma_dot * z
+        return PreparedInputs(
+            i_t,
+            batch_context={
+                "gen": gen,
+                "t": t,
+                "x0": x0,
+                "z": z,
+                "sigma_dot": sigma_dot,
+                "true_velocity": (x1 - x0) + sigma_dot * z,
+                "target": x1,
+            },
+        )
 
-        # Signature introspection, never except-TypeError, so an in-forward TypeError propagates.
-        pred = gen(i_t, t.flatten()) if self._generator_accepts_time(gen) else gen(i_t)
-
-        velocity_loss = torch_functional.mse_loss(pred, true_velocity)
-
-        # x0 + b_theta estimates x1 (the drift part of the velocity).
-        x1_hat = x0 + pred
-        total = velocity_loss
-        components = {"loss_sb_velocity": velocity_loss.detach()}
-        term = self._manifold_term(x1_hat)
-        if term is not None:
-            weighted, raw = term
-            total = total + weighted
-            components["loss_bloch_manifold"] = raw.detach()
-        aux = self._apply_builder_image_losses(x1_hat, x1, components)
-        if aux is not None:
-            total = total + aux
-        return {"loss_total": total, **components}
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        # The regressed velocity carries sigma_dot * z; left in, the manifold and declared image
+        # losses keep a floor at the exact velocity and pull the field off its own target.
+        ctx = prepared.batch_context
+        x1_hat = ctx["x0"] + prediction.output - ctx["sigma_dot"] * ctx["z"]
+        return LossInputs(pred=x1_hat, target=ctx["target"])
 
 
 class I2SBStrategy(BridgeVelocityLossMixin, StochasticInterpolantsStrategy):

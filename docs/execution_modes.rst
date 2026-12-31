@@ -51,7 +51,7 @@ Resource flags — ``--account`` · ``--partition`` · ``--mem`` · ``--gpus`` �
 ``--time`` · ``--nodes`` — populate a single ``ResourceSpec``. ``account`` and
 ``partition`` fall back to ``$SPECTRAMR_SLURM_ACCOUNT`` / ``$SPECTRAMR_SLURM_PARTITION``,
 so a non-default user need not edit anything to submit. ``--nodes`` above 1 is refused:
-``launch`` starts one node, and ``scripts/training/train_distributed.sbatch`` starts several.
+``launch`` starts one node. For several, start ``torchrun`` on each node from your own batch script.
 
 Process-group arms
 ~~~~~~~~~~~~~~~~~~

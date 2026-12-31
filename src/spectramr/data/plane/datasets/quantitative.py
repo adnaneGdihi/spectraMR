@@ -6,17 +6,19 @@ The options come from ``quantitative_options`` (the owner's ``enabled`` and ``ta
 refusals), the derivation ``build_plane_spec`` calls too; the shell keeps the owner's
 ``input_source`` check and resolves each record's ``subject_id`` and ``file_id`` defaults once.
 A record with no ``input_paths`` or without a declared map raises the owner's ``ValueError`` or
-``KeyError`` at its item. A record's ``b_values`` are served as a ``(C,)`` tensor, one per input
-channel, and its ``quantitative.input_maps`` as ``input_map_<name>`` with 0 where a voxel holds no
-finite value. A ``chi`` record's field map is served with 0 outside its finite region, and that region as
+``KeyError`` at its item. A record's ``b_values`` and other scan values of its
+own (``scan_records.RECORD_SERIES``) are served as a ``(C,)`` tensor, one per input channel, and its ``quantitative.input_maps`` as ``input_map_<name>`` with 0 where a voxel holds no
+finite value (a water line far outside every offset). ``input_holds: complex`` joins the record's
+``phase_paths`` to its images as real and imaginary channels in turn. A ``chi`` record's field map is served with 0 outside its finite region, and that region as
 ``mask`` (:mod:`spectramr.data.index.susceptibility_records`). Rust reads a DICOM directory through ``dicom_series``' reader and a
 NIfTI file through ``universal_nifti``'s (``.npy`` and ``.pt`` ``as_float``, as ``_load_volume``),
 concatenates the contrasts as ``input``, serves each map by name (min-max scaled under
 ``units: normalized``) and ``target``, identity affines, GIL released. Refused by name:
 ``units: normalized`` on a float16 map, and a complex NIfTI. Equivalence: bitwise against the
-owner, except where those readers differ from ``_load_volume`` (a rescaled DICOM series under
+owner, except where those readers differ from ``_load_volume`` (a DICOM directory is (1, x, y, z),
+not (1, slice, row, column); a rescaled DICOM series under
 ``header`` is held float64; a scaled NIfTI is served in every mode; a 4-D NIfTI is
-``(C, X, Y, Z)``; a 5-D one is refused), none of which a live arm reads.
+``(C, X, Y, Z)``; a 5-D one is refused).
 """
 
 from __future__ import annotations
@@ -31,11 +33,13 @@ from spectramr.config.schemas.data import QuantitativeConfigSchema
 from spectramr.data.encodings import read_nifti
 from spectramr.data.index.quantitative_records import (
     INPUT_MAP_KEYS,
+    UNMEASURED,
     check_input_source,
     input_map_paths,
-    record_b_values,
+    phase_paths,
+    with_phase,
 )
-from spectramr.data.index.scan_records import check_same_grid
+from spectramr.data.index.scan_records import RECORD_SERIES, check_same_grid, record_series
 from spectramr.data.index.susceptibility_records import (
     check_susceptibility_geometry,
     field_and_region,
@@ -85,10 +89,10 @@ class QuantitativeMapDataset(torch.utils.data.Dataset):
                     record.get("file_id", Path(inputs[0]).stem if inputs else f"row-{idx}"),
                 ),
             ]
-            b_values = record_b_values(record)
-            if b_values is not None:
-                # In the stamps so that the digest covers them; served as a tensor.
-                meta.append(("b_values", " ".join(map(repr, b_values))))
+            # In the stamps so that the digest covers them; served as tensors.
+            meta += [(k, " ".join(map(repr, v))) for k, v in record_series(record).items()]
+            phases = phase_paths(record, quantitative_config.input_holds)
+            meta += [(f"phase_path_{i}", p) for i, p in enumerate(phases)]
             # Stamps too, so the digest covers the files.
             meta += input_map_paths(record, input_maps).items()
             if "chi" in maps and (magnitude := record.get("magnitude_path")):
@@ -133,17 +137,21 @@ class QuantitativeMapDataset(torch.utils.data.Dataset):
             check_same_grid(self._files(idx))
             self._on_one_grid.add(idx)
         subject = self._core.get(idx, ScalarImage, Subject, read_nifti)
-        if "b_values" in subject:
-            b_values = torch.tensor([float(b) for b in subject["b_values"].split()])
+        for name, (key, *_) in RECORD_SERIES.items():
+            if key not in subject:
+                continue
+            values = torch.tensor([float(v) for v in subject[key].split()])
             channels = subject["input"].data.shape[0]
-            if len(b_values) != channels:
+            if len(values) != channels:
                 raise ValueError(
-                    f"Record {idx} (subject={subject['subject_id']}) lists {len(b_values)} "
-                    f"b_values for {channels} input volumes."
+                    f"Record {idx} (subject={subject['subject_id']}) lists {len(values)} "
+                    f"{name} for {channels} input volumes."
                 )
-            subject["b_values"] = b_values
+            subject[key] = values
         for key in self._input_map_keys:
-            subject[key] = self._input_map(subject[key], subject["input"])
+            subject[key] = self._input_map(subject[key], subject["input"], UNMEASURED.get(key, 0.0))
+        if self.config.input_holds == "complex":
+            self._join_phase(subject, len(self.index[idx]["phase_paths"]))
         if "chi" in self.config.target_maps:
             field, region = field_and_region(
                 subject["input"].data, subject["chi"].data, subject["subject_id"]
@@ -164,18 +172,26 @@ class QuantitativeMapDataset(torch.utils.data.Dataset):
         maps = [record["map_paths"][name] for name in self.config.target_maps]
         inputs = input_map_paths(record, self.config.input_maps).values()
         own = [record["magnitude_path"]] if record.get("magnitude_path") else []
-        return [str(p) for p in (*record["input_paths"], *maps, *inputs, *own)]
+        phases = phase_paths(record, self.config.input_holds)
+        return [str(p) for p in (*record["input_paths"], *phases, *maps, *inputs, *own)]
 
     @staticmethod
-    def _input_map(path: str, images: ScalarImage) -> ScalarImage:
-        """The map at ``path``, 0 (not measured) where it is not finite."""
+    def _join_phase(subject: Subject, count: int) -> None:
+        """Turn the item's magnitudes into complex images with the ``count`` stamped phase files."""
+        phase = torch.cat([read_nifti(subject.pop(f"phase_path_{i}"))[0] for i in range(count)])
+        images = with_phase(subject["input"].data, phase, subject["subject_id"])
+        subject["input"] = ScalarImage(tensor=images, affine=subject["input"].affine)
+
+    @staticmethod
+    def _input_map(path: str, images: ScalarImage, unmeasured: float) -> ScalarImage:
+        """The map at ``path``, ``unmeasured`` where it is not finite."""
         values, _ = read_nifti(path)
         if values.shape[1:] != images.data.shape[1:]:
             raise ValueError(
                 f"{path} has shape {tuple(values.shape[1:])} and the images "
                 f"{tuple(images.data.shape[1:])}: put both on one grid."
             )
-        values = values.float().where(torch.isfinite(values), 0.0)
+        values = values.float().where(torch.isfinite(values), unmeasured)
         return ScalarImage(tensor=values, affine=images.affine)
 
     def dry_iter(self) -> list[Subject]:

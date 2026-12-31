@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-WriterFormat = Literal["nifti", "h5", "npy"]
+WriterFormat = Literal["nifti", "h5", "npy", "dicom"]
 
 OutputDtype = Literal["float32", "float16", "int16", "uint16"]
 
@@ -41,6 +41,21 @@ class OutputChannelSchema(BaseModel):
         description="On-disk dtype. ``int16``/``uint16`` clip after "
         "scale+offset — useful for DICOM-compatible 16-bit storage.",
     )
+    label_measures: bool = Field(
+        default=False,
+        description="The channel is a label map: write the volume, surface and extents of every "
+        "label beside it as ``<file>_measures.json``. Needs an integer dtype, no scale or offset.",
+    )
+
+    @model_validator(mode="after")
+    def validate_label_map(self) -> "OutputChannelSchema":
+        changed = self.scale != 1.0 or self.offset != 0.0
+        if self.label_measures and (changed or self.dtype not in ("int16", "uint16")):
+            raise ValueError(
+                f"output channel {self.name!r}: label_measures reads whole-number labels; set dtype "
+                "int16 or uint16 and leave scale and offset at their defaults."
+            )
+        return self
 
 
 class MultiChannelOutputSchema(BaseModel):
@@ -111,13 +126,23 @@ class ModeOutputSchema(BaseModel):
         default="nifti",
         description="On-disk format. ``nifti`` is the default for 3D/4D "
         "anatomical data; ``h5`` for k-space / multi-coil intermediates; "
-        "``npy`` for fastest IO when the consumer is internal.",
+        "``npy`` for fastest IO when the consumer is internal; ``dicom`` for a "
+        "folder per volume of 16-bit MR slices marked as derived and not for "
+        "clinical use, which needs the input's geometry.",
     )
     filename_template: str = Field(
         default="{subject_id}_{name}",
         description="Filename pattern (without extension). Supported "
         "placeholders: ``{subject_id}``, ``{file_id}``, ``{name}`` "
         "(per-channel name), ``{idx}`` (sample index).",
+    )
+    dicom_identity: Literal["none", "source"] = Field(
+        default="none",
+        description="``format: dicom`` only. ``none`` copies nothing that identifies the patient "
+        "of a DICOM input: patient, dates, physician and accession number are empty, and study and "
+        "frame of reference are new; geometry and timing are kept. ``source`` copies patient, "
+        "study and frame of reference from the input's files, so the output is as identifying as "
+        "they are.",
     )
     multi_channel: MultiChannelOutputSchema = Field(
         default_factory=MultiChannelOutputSchema,
@@ -127,3 +152,17 @@ class ModeOutputSchema(BaseModel):
         default_factory=TemporalOutputSchema,
         description="Frame-ordered cine output. See :class:`TemporalOutputSchema`.",
     )
+
+    @model_validator(mode="after")
+    def _dicom_holds_volumes(self) -> "ModeOutputSchema":
+        if self.format != "dicom" and self.dicom_identity != "none":
+            raise ValueError(
+                f"output.dicom_identity: {self.dicom_identity} needs output.format: dicom, not "
+                f"{self.format}."
+            )
+        if self.format == "dicom" and self.temporal.enabled:
+            raise ValueError(
+                "output.format: dicom writes one series per 3-D volume; output.temporal needs "
+                "nifti, h5 or npy."
+            )
+        return self

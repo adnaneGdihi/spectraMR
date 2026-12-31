@@ -68,3 +68,8 @@ def test_forward_still_works(model) -> None:
     assert out.shape == x.shape, (
         f"Forward must preserve spatial size; got {out.shape}, expected {x.shape}"
     )
+
+
+def test_a_timestep_is_refused_rather_than_ignored(model) -> None:
+    with pytest.raises(ValueError, match="no time embedding"):
+        model(torch.randn(2, 2, 64, 64), timesteps=torch.tensor([5, 800]))

@@ -20,11 +20,15 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from spectramr.infrastructure.reporting.legend import sparse_ticks
 from spectramr.infrastructure.reporting.metadata import (
     RunMetadata,
     stamp_figure,
     write_sidecar,
 )
+from spectramr.infrastructure.reporting.metric_names import parse_metric_name, quality_metrics
+from spectramr.infrastructure.reporting.palette import INK, MUTED, SECOND, SERIES
+from spectramr.infrastructure.reporting.plotters._stats import MIN_BOX_N
 from spectramr.infrastructure.reporting.plotters.qc._strip_series import (  # noqa: F401
     _NON_METRIC,
     _collect,
@@ -34,8 +38,6 @@ from spectramr.infrastructure.reporting.plotters.qc._strip_series import (  # no
 )
 from spectramr.infrastructure.reporting.style import (
     column_width,
-    panel_label,
-    panel_letter,
     pretty_label,
     save_figure,
     use_default_style,
@@ -43,8 +45,20 @@ from spectramr.infrastructure.reporting.style import (
 
 logger = logging.getLogger(__name__)
 
-# Fewer observations than this and there are no quartiles to speak of.
-_MIN_BOX_N = 4
+#: Rows a reader can compare on one page; an explicit ``metrics`` list is never cut.
+MAX_METRICS = 8
+
+
+def _leading(series: dict) -> list[str]:
+    """The leading quality metrics of ``series``; the metrics left out are logged."""
+    by_base = {p.base: p.raw for p in map(parse_metric_name, series) if p.is_headline}
+    names = [by_base[b] for b in quality_metrics(by_base, MAX_METRICS)]
+    names = names or sorted(series)[:MAX_METRICS]
+    if len(names) < len(series):
+        logger.info("qc_group_strip: drew %d of %d metrics; pass metrics= for the others",
+                    len(names), len(series))
+    return names
+
 
 def _tukey_outliers(vals: np.ndarray) -> tuple[np.ndarray, float, float]:
     """Return (outlier_mask, whisker_lo, whisker_hi) via the 1.5·IQR rule."""
@@ -63,7 +77,7 @@ def _tukey_outliers(vals: np.ndarray) -> tuple[np.ndarray, float, float]:
 def _draw_hbox(ax, vals: np.ndarray, *, y: float = 1.0, h: float = 0.5) -> np.ndarray:
     """Draw a horizontal box (q1-q3, median, whiskers). Return the outlier mask.
 
-    Below ``_MIN_BOX_N`` observations the box is OMITTED rather than collapsed to
+    Below ``MIN_BOX_N`` observations the box is OMITTED rather than collapsed to
     ``q1 = med = q3``. A rectangle asserts a spread, and the degenerate one was
     not even invisible: ``max(q3 - q1, 1e-9)`` clamped it to a thin sliver, which
     renders as an extremely TIGHT distribution — the most confident claim on the
@@ -71,24 +85,24 @@ def _draw_hbox(ax, vals: np.ndarray, *, y: float = 1.0, h: float = 0.5) -> np.nd
     still show, because those are things the data actually says.
     """
     mask, wlo, whi = _tukey_outliers(vals)
-    ax.plot([wlo, whi], [y, y], color="#888888", lw=0.6, zorder=1)
-    if vals.size >= _MIN_BOX_N:
+    ax.plot([wlo, whi], [y, y], color=MUTED, lw=0.6, zorder=1)
+    if vals.size >= MIN_BOX_N:
         q1, med, q3 = np.percentile(vals, [25, 50, 75])
         ax.add_patch(
             plt.Rectangle(
                 (q1, y - h / 2),
                 q3 - q1,
                 h,
-                facecolor="#56B4E9",
-                alpha=0.35,
-                edgecolor="#2c6f9c",
+                facecolor=SERIES,
+                alpha=0.18,
+                edgecolor=SERIES,
                 lw=0.6,
                 zorder=2,
             )
         )
     else:
         med = float(np.median(vals))
-    ax.plot([med, med], [y - h / 2, y + h / 2], color="#333333", lw=1.0, zorder=3)
+    ax.plot([med, med], [y - h / 2, y + h / 2], color=INK, lw=1.2, zorder=3)
     return mask
 
 
@@ -144,7 +158,7 @@ def make(
     series = _drop_degenerate(series)
     if not series:
         return None
-    names = sorted(series)
+    names = [m for m in metrics if m in series] if metrics else _leading(series)
     use_default_style()
     n = len(names)
     # Accelerations are separate distributions: one sub-row per R, never pooled.
@@ -176,13 +190,13 @@ def make(
         # seeded local RNG → reproducible jitter, never touches the global RNG
         rng = np.random.default_rng(i)
         yj = rows + rng.uniform(-0.16, 0.16, vals.size)
-        ax.scatter(vals[~out_mask], yj[~out_mask], s=6, color="#0072B2", alpha=0.6, zorder=4)
+        ax.scatter(vals[~out_mask], yj[~out_mask], s=6, color=SERIES, alpha=0.55, linewidths=0, zorder=4)
         ax.scatter(
             vals[out_mask],
             yj[out_mask],
             s=16,
-            color="#D55E00",
-            edgecolor="black",
+            color=SECOND,
+            edgecolor=INK,
             linewidth=0.3,
             zorder=5,
         )
@@ -191,11 +205,11 @@ def make(
             ax.set_yticks([])
         else:
             ax.set_yticks(range(1, len(levels[i]) + 1))
-            ax.set_yticklabels([f"{lv:g}\u00d7" for lv in levels[i]], fontsize=4.5)
-        ax.set_ylabel(pretty_label(name), rotation=0, ha="right", va="center", fontsize=6)
-        panel_label(ax, panel_letter(i)) if n > 1 else None
-    fig.suptitle("Group IQM distribution", fontsize=8)
-    fig.tight_layout(rect=(0, 0, 1, 0.97))
+            ax.set_yticklabels([f"{lv:g}\u00d7" for lv in levels[i]])
+        ax.set_ylabel(pretty_label(name), rotation=0, ha="right", va="center")
+        sparse_ticks(ax, 5, axes="x")
+    fig.suptitle("Image quality per case")
+    fig.tight_layout()
     if metadata is not None:
         stamp_figure(fig, metadata)
     out_path = Path(out_path)

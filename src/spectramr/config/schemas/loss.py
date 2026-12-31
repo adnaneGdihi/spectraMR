@@ -37,10 +37,10 @@ This is the SINGLE SOURCE OF TRUTH for all loss configuration.
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import Field, StrictBool, field_validator, model_validator
 
 from spectramr.config.schemas.enums import SignalDomain
-from spectramr.config.schemas.strictness import CompatSchema
+from spectramr.config.schemas.strictness import NamedKeySchema
 
 from .renames import (
     folded_input_keys,
@@ -84,16 +84,12 @@ __all__ = [
 ]
 
 
-class ReconstructionLossesConfig(CompatSchema):
+class ReconstructionLossesConfig(NamedKeySchema):
     """Reconstruction loss configuration (SSOT for all lambda weights).
 
     Contains both enable flags and lambda weights for all reconstruction losses.
     Lambda weights control the contribution of each loss to the total objective.
     Enable flags determine whether to compute a loss at all.
-
-    Inherits CompatSchema (extra='ignore', frozen, protected_namespaces=()) to
-    match its sibling ``*LossesConfig`` blocks. Previously declared *no*
-    ``model_config`` at all, so it was silently mutable and non-strict.
     """
 
     # ==================== SCHEDULING & WARMUP (Stabilization) ====================
@@ -619,27 +615,18 @@ class ReconstructionLossesConfig(CompatSchema):
     # matches leaf names against `LossConfigSchema`'s OWN children and would
     # never see them.
     #
-    # This class is `extra="ignore"`, so without this validator the eight
-    # retired keys would not raise: they would be swallowed and discarded, and
-    # an author who kept writing `lambda_bloch_residual` under `reconstruction`
-    # would train at the schema default with no diagnostic. That is the exact
-    # "stops working AND stops being visible" failure the renames module
-    # docstring names, and `rename_mounts.audit_mounts` reports an unmounted
-    # record set as `missing_mount` -- it caught this one before it shipped.
+    # Without it the retired keys would be refused as unknown, without their canonical path.
     _reject_renamed = model_validator(mode="before")(
         classmethod(reject_renamed_keys("losses.reconstruction"))  # type: ignore[arg-type]
     )
 
 
-class DomainGRLConfig(BaseModel):
+class DomainGRLConfig(NamedKeySchema):
     """Gradient-reversal domain head on the CycleGAN generator bottleneck (unpaired arms).
 
-    The head's weight is ``losses.gan.lambda_domain``, the knob DomainAdaptationStrategy reads
-    too; the reversal runs at unit strength. ``extra="forbid"`` makes a misspelled key raise,
-    since the parent block ignores unknown keys.
+    The head's weight is ``losses.gan.lambda_domain``, which DomainAdaptationStrategy refuses
+    when > 0; the reversal runs at unit strength.
     """
-
-    model_config = {"protected_namespaces": (), "extra": "forbid", "frozen": True}
 
     enabled: bool = Field(
         default=False,
@@ -650,13 +637,11 @@ class DomainGRLConfig(BaseModel):
     )
 
 
-class GANLossesConfig(BaseModel):
+class GANLossesConfig(NamedKeySchema):
     """GAN-specific loss configuration (both enable flags and lambda weights).
 
     Consolidates GAN objective settings from objectives.gan into a single SSOT.
     """
-
-    model_config = {"protected_namespaces": (), "extra": "ignore", "frozen": True}
 
     _reject_renamed = model_validator(mode="before")(
         classmethod(reject_renamed_keys("losses.gan"))  # type: ignore[arg-type]
@@ -703,7 +688,7 @@ class GANLossesConfig(BaseModel):
     r1_interval: int = Field(
         default=16,
         ge=0,
-        description="Interval for R1 regularization. If 0, uses r1_probability.",
+        description="Interval for R1 regularization; must be >= 1 when enable_r1 is true.",
     )
     r1_probability: float = Field(
         default=1.0, ge=0, le=1, description="R1 regularization probability"
@@ -717,6 +702,13 @@ class GANLossesConfig(BaseModel):
             "r1_interval >= 2."
         ),
     )
+
+    @model_validator(mode="after")
+    def _r1_needs_an_interval(self) -> "GANLossesConfig":
+        """The critic step only fires R1 on an interval, so 0 would silently switch it off."""
+        if self.enable_r1 and self.r1_interval == 0:
+            raise ValueError("losses.gan.enable_r1: true needs r1_interval >= 1 (got 0).")
+        return self
 
     @model_validator(mode="after")
     def _lazy_r1_needs_an_interval(self) -> "GANLossesConfig":
@@ -763,7 +755,7 @@ class GANLossesConfig(BaseModel):
         ge=0,
         description=(
             "Weight of the CycleGAN gradient-reversal domain head (domain_grl.enabled). "
-            "DomainAdaptationStrategy has no discriminator builder and raises when this is > 0."
+            "DomainAdaptationStrategy has no domain head and raises when this is > 0."
         ),
     )
     domain_grl: DomainGRLConfig = Field(
@@ -794,7 +786,7 @@ class GANLossesConfig(BaseModel):
     )
 
 
-class DiffusionLossesConfig(BaseModel):
+class DiffusionLossesConfig(NamedKeySchema):
     """Diffusion-specific loss configuration (enable flags and hyperparameters).
 
     NOTE: Diffusion training hyperparameters are now at training.diffusion (SSOT):
@@ -805,8 +797,6 @@ class DiffusionLossesConfig(BaseModel):
 
     This config handles only loss weights and flags for diffusion training.
     """
-
-    model_config = {"protected_namespaces": (), "extra": "ignore", "frozen": True}
 
     enable_diffusion: bool = Field(default=False, description="Enable diffusion loss")
     lambda_mse: float = Field(default=1.0, ge=0, description="MSE loss weight for diffusion")
@@ -838,21 +828,18 @@ class DiffusionLossesConfig(BaseModel):
         default="ddpm", description="Sampling method: ddpm, ddim, predictor_corrector"
     )
 
-    # `extra="ignore"` would drop the removed `enable_diffusion_amp` without a word.
     _reject_renamed = model_validator(mode="before")(
         classmethod(reject_renamed_keys("losses.diffusion"))  # type: ignore[arg-type]
     )
 
 
-class LatentLossesConfig(BaseModel):
+class LatentLossesConfig(NamedKeySchema):
     """Latent/VAE loss configuration (enable flags and lambda weights).
 
     NOTE: Latent dimensionality parameter is now at training.latent_dim (SSOT).
     This config handles only loss weights for latent-based training strategies.
     See training.latent_dim for VAE/VQVAE dimensionality configuration.
     """
-
-    model_config = {"protected_namespaces": (), "extra": "ignore", "frozen": True}
 
     enable_reconstruction: bool = Field(default=False, description="Enable reconstruction loss")
     lambda_recon: float = Field(default=0.0, ge=0, description="Reconstruction loss weight")
@@ -948,10 +935,8 @@ class LatentLossesConfig(BaseModel):
     )
 
 
-class PhysicsLossesConfig(BaseModel):
+class PhysicsLossesConfig(NamedKeySchema):
     """Physics-specific loss configuration for MRI reconstruction."""
-
-    model_config = {"protected_namespaces": (), "extra": "ignore", "frozen": True}
 
     # Bloch equation residual
     enable_bloch_residual: bool = Field(
@@ -1178,10 +1163,8 @@ class PhysicsLossesConfig(BaseModel):
     )
 
 
-class SSLLossesConfig(BaseModel):
+class SSLLossesConfig(NamedKeySchema):
     """Self-supervised / contrastive loss configuration."""
-
-    model_config = {"protected_namespaces": (), "extra": "ignore", "frozen": True}
 
     # Contrastive loss (InfoNCE)
     enable_contrastive: bool = Field(
@@ -1211,10 +1194,8 @@ class SSLLossesConfig(BaseModel):
     )
 
 
-class EvidentialLossesConfig(BaseModel):
+class EvidentialLossesConfig(NamedKeySchema):
     """Evidential Deep Learning loss configuration."""
-
-    model_config = {"protected_namespaces": (), "extra": "ignore", "frozen": True}
 
     enable_evidential: bool = Field(
         default=False,
@@ -1228,10 +1209,8 @@ class EvidentialLossesConfig(BaseModel):
     )
 
 
-class SpatialLossesConfig(BaseModel):
+class SpatialLossesConfig(NamedKeySchema):
     """Spatial mapping and deformation loss configuration."""
-
-    model_config = {"protected_namespaces": (), "extra": "ignore", "frozen": True}
 
     enable_hyperelastic_jacobian: bool = Field(
         default=False, description="Enable hyperelastic Jacobian regularization"
@@ -1242,10 +1221,8 @@ class SpatialLossesConfig(BaseModel):
 
 
 
-class PINNLossesConfig(BaseModel):
+class PINNLossesConfig(NamedKeySchema):
     """PINN-specific loss configuration (PDE, Norm, TV, DC)."""
-
-    model_config = {"protected_namespaces": (), "extra": "ignore", "frozen": True}
 
     enable_pde: bool = Field(default=False, description="Enable PINN PDE loss (Helmholtz); a helmholtz_pde loss-list entry enables it too")
     lambda_pde: float = Field(default=1.0, ge=0, description="PDE constraint weight; must be written when enable_pde is true and no loss-list entry names helmholtz_pde.")
@@ -1265,7 +1242,7 @@ class PINNLossesConfig(BaseModel):
     lambda_pinn_dc: float = Field(default=1.0, ge=0, description="PINN data-consistency weight; must be written when enable_pinn_dc is true and no loss-list entry names data_consistency")
 
 
-class LossComponentConfig(BaseModel):
+class LossComponentConfig(NamedKeySchema):
     """Configuration for a single loss component in a composite loss.
 
     Used when composing multiple losses together with flexible weighting.
@@ -1307,10 +1284,8 @@ class LossComponentConfig(BaseModel):
         ),
     )
 
-    model_config = {"extra": "ignore", "frozen": True}
 
-
-class ComposedLossConfig(BaseModel):
+class ComposedLossConfig(NamedKeySchema):
     """Configuration for composing multiple loss components.
 
     Allows flexible combination of different loss types with independent weighting.
@@ -1350,13 +1325,9 @@ class ComposedLossConfig(BaseModel):
             raise ValueError("Loss component names must be unique")
         return components
 
-    model_config = {"extra": "ignore", "frozen": True}
 
-
-class MetricsConfig(BaseModel):
+class MetricsConfig(NamedKeySchema):
     """Metrics computation configuration (not losses, but evaluation metrics)."""
-
-    model_config = {"protected_namespaces": (), "extra": "ignore", "frozen": True}
 
     # Image quality metrics
     compute_psnr: bool = Field(
@@ -1418,7 +1389,7 @@ class MetricsConfig(BaseModel):
     )
 
 
-class LossPolicyConfigSchema(BaseModel):
+class LossPolicyConfigSchema(NamedKeySchema):
     """How the objective is ASSEMBLED, as opposed to which terms are in it.
 
     ``losses:`` is otherwise sixteen loss-family blocks, so a loose scalar beside
@@ -1436,8 +1407,6 @@ class LossPolicyConfigSchema(BaseModel):
     Three more scalars stayed flat on the parent because nothing reads them --
     see the parent's note.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     output_domain: str = Field(
         default="",
@@ -1460,7 +1429,7 @@ class LossPolicyConfigSchema(BaseModel):
     )
 
 
-class LossConfigSchema(BaseModel):
+class LossConfigSchema(NamedKeySchema):
     """Unified loss configuration schema.
 
     Allows users to declaratively specify:
@@ -1484,31 +1453,14 @@ class LossConfigSchema(BaseModel):
         ... )
     """
 
-    model_config = {
-        "protected_namespaces": (),
-        "extra": "ignore",
-        "frozen": True,
-    }
-
     # ---- phase 10d: the policy sub-block ---------------------------------
-    # The flat spellings are refused and gone from Python. This block is `extra="ignore"`,
-    # so a forgotten record
-    # would make the key VANISH rather than raise (#550);
-    # `TestPhase10dFoldTableIsTotal` pins that.
+    # `TestPhase10dFoldTableIsTotal` pins that every flat spelling has its rename record.
     policy: LossPolicyConfigSchema = Field(default_factory=LossPolicyConfigSchema)
 
     __folded_input_keys__ = folded_input_keys("losses")
     __folded_input_paths__ = folded_input_paths("losses")
 
-    # Retired flat spellings: `reject_renamed_keys` raises on each, naming its canonical path.
-    #
-    # The reject half is not optional here even while the raise set is small.
-    # This block is `extra="ignore"`, so a raise-posture record with nothing
-    # to refuse it is not "retired" -- it is SILENTLY DROPPED, which the
-    # renames module docstring calls strictly worse than leaving the fold in
-    # place: the key stops working AND stops being visible. Promoting a
-    # drained record in a block without this validator converts a working
-    # fold into exactly that.
+    # Retired flat spellings: they would be refused as unknown too, without the canonical path.
     _reject_renamed = model_validator(mode="before")(
         classmethod(reject_renamed_keys("losses"))  # type: ignore[arg-type]
     )
@@ -1644,21 +1596,7 @@ class LossConfigSchema(BaseModel):
     def _reject_undeclared_loss_lists(cls, data: Any) -> Any:
         """A ``*_losses`` key the schema does not declare must RAISE.
 
-        This class is ``extra="ignore"``, so an invented or misspelled list key
-        was dropped in silence: the arm loaded clean, ``uses_list_based_losses``
-        stayed False, the "output_domain required" validator never fired, and
-        the run fell through to default losses. The arm advertises a method it
-        never trains (pitfall #16).
-
-        Three corpus arms did exactly this (issue #655) -- one
-        ``latent_losses`` (now a real field) and two ``custom_losses``, which is
-        not a domain at all. ``check_witness_corpus`` recorded all three drops
-        as grandfathered debt; this converts them from recorded to rejected.
-
-        Scoped to the ``*_losses`` suffix rather than flipping the whole class
-        to ``extra="forbid"``: this block still carries legacy keys that other
-        migrations own, and the loss LISTS are the ones whose silent loss costs
-        an entire objective.
+        ``extra="forbid"`` refuses it too; this message names the declared lists (issue #655).
         """
         if not isinstance(data, dict):
             return data
@@ -1682,8 +1620,8 @@ class LossConfigSchema(BaseModel):
         unknown = [k for k in unknown if k not in declared]
         if unknown:
             raise ValueError(
-                f"losses.{unknown[0]} is not a declared loss list, so every entry "
-                f"in it would be silently discarded (extra='ignore'). Declared "
+                f"losses.{unknown[0]} is not a declared loss list, so no entry "
+                f"in it would be trained. Declared "
                 f"lists: {sorted(LOSS_LIST_DOMAINS)}. Move the entries into the "
                 "list matching the domain the loss is registered for, or "
                 "register the loss and add its domain."
@@ -1769,6 +1707,7 @@ class LossConfigSchema(BaseModel):
         recon = self.reconstruction
         if recon is None:
             return set()
+        from spectramr.models.losses.build_set import MODULE_ONLY_LOSSES
         from spectramr.models.losses.weights import section_term_enabled
 
         cfg = recon.model_dump() if hasattr(recon, "model_dump") else {}
@@ -1778,4 +1717,4 @@ class LossConfigSchema(BaseModel):
                 continue
             if section_term_enabled(recon, field_name) and isinstance(value, (int, float)) and value > 0:
                 managed.add(field_name[7:])
-        return managed
+        return managed - MODULE_ONLY_LOSSES

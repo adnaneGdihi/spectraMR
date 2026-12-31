@@ -31,8 +31,9 @@ def test_the_arm_is_not_treated_as_a_kspace_reconstruction() -> None:
     assert ConfigHealthChecker().check_physics_config(settings) == []
 
 
-def test_the_empty_image_loss_list_matches_the_strategy_objective() -> None:
+def test_the_image_loss_list_declares_exactly_the_strategy_objective() -> None:
     settings = _load()
-    assert settings.losses.image_losses == []
+    declared = {entry.name for entry in settings.losses.image_losses}
+    assert declared == set(RiemannianDFCDiffusionStrategy.required_losses)
     assert RiemannianDFCDiffusionStrategy.inline_losses == frozenset()
     assert RiemannianDFCDiffusionStrategy.folds_image_losses is False

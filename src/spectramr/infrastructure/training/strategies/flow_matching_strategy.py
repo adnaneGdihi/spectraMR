@@ -30,25 +30,29 @@ with explicit Euler steps or Heun (2nd-order, trapezoidal) steps.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-from torch.nn import functional as func
 
 from spectramr.config.schemas.training.flow import FlowConfig
 from spectramr.core.module_utils import unwrap_model
 from spectramr.data.batch_types import read_batch_field
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 
 from .diffusion import DiffusionTrainingStrategy, as_validation_prediction
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin
+from .listed_loss_build import pair_term
 from .mixins.validation_context import fold_depth
+from .target_role_fold import target_role_computer
 from .validation_rng import fixed_validation_draws
 
 VelocityFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
 
-class FlowMatchingStrategy(DiffusionTrainingStrategy):
+class FlowMatchingStrategy(InlineObjectiveMixin, DiffusionTrainingStrategy):
     """Lipman/rectified-flow velocity matching with a PF-ODE sampler.
 
     Time-conditioning is dispatched via the inherited
@@ -58,11 +62,14 @@ class FlowMatchingStrategy(DiffusionTrainingStrategy):
 
     capabilities = replace(DiffusionTrainingStrategy.capabilities, paradigm="flow_matching")
 
-    #: Loss ownership (issue #1918). mse_loss(pred, u_t) regresses the VELOCITY FIELD; declared
+    #: Loss ownership (issue #1918). MSE(pred, u_t) regresses the VELOCITY FIELD; declared
     #: ``losses.image_losses`` are folded onto the endpoint estimate x_t + (1 - t) * v.
+    required_losses: ClassVar[Mapping[str, str]] = {"velocity_matching": "image_losses"}
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"velocity_matching"})
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = True
     empty_loss_stack_is_design: ClassVar[bool] = True
+    _step_computer = target_role_computer
 
     def _coupling(
         self, batch: Any, target: torch.Tensor, conditional: bool, epoch: int
@@ -73,19 +80,23 @@ class FlowMatchingStrategy(DiffusionTrainingStrategy):
             x0 = torch.randn_like(target)
         return x0, target
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            pair_term(
+                self,
+                "loss_fm_velocity",
+                "velocity_matching",
+                lambda ctx: (ctx.prediction.output, ctx.prepared.batch_context["u_t"]),
+            ),
+        )
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
         # Orchestrator-kwargs canonical signature (F6). Read the generator
         # from self.env.generator — the StrategyContext has no such field.
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
         gen = getattr(self.env, "generator", None)
         # The prepared target, not ``batch["target"]``: it carries ``pre_loss_target``.
-        target = target_batch
+        target = step.target_batch
         if gen is None or target is None:
             missing = "a generator" if gen is None else "a target batch"
             raise ValueError(f"flow_matching needs {missing}; a zero loss would train nothing.")
@@ -101,7 +112,7 @@ class FlowMatchingStrategy(DiffusionTrainingStrategy):
             target, _ = fold_depth(target)
             condition, _ = fold_depth(condition)
 
-        x0, x1 = self._coupling(batch, target, conditional, epoch)
+        x0, x1 = self._coupling(batch, target, conditional, step.epoch)
 
         b = x1.shape[0]
         # Per-sample time, broadcast across spatial/channel dims.
@@ -116,7 +127,7 @@ class FlowMatchingStrategy(DiffusionTrainingStrategy):
         self._true_velocity = u_t
 
         # The model is fed the INTERPOLANT, which is built here and never leaves
-        # this method -- so ``first_steps/input_prepared``, captured before the
+        # the step -- so ``first_steps/input_prepared``, captured before the
         # forward pass, is not it. Declare the real one; the wrapper emits it
         # under ``diffusion_step`` (non-negotiable 14).
         declared = {"model_input": x_t, "source_x0": x0, "target": x1}
@@ -141,26 +152,41 @@ class FlowMatchingStrategy(DiffusionTrainingStrategy):
                 ),
             },
         )
+        return PreparedInputs(
+            x_t,
+            batch_context={
+                "gen": gen,
+                "condition": condition,
+                "conditional": conditional,
+                "t": t,
+                "u_t": u_t,
+                "target": x1,
+            },
+        )
 
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        ctx = prepared.batch_context
+        gen, t, x_t = ctx["gen"], ctx["t"], prepared.model_input
         # Dispatch via signature introspection (never except-TypeError to
         # branch, so an in-forward TypeError propagates — pitfall #9).
-        if conditional:
-            pred = gen(x_t, t=t.flatten(), condition=condition)
-        elif self._generator_accepts_time(gen):
-            pred = gen(x_t, t.flatten())
-        else:
-            raise ValueError(
-                f"{type(gen).__name__}.forward takes no time argument, so it cannot be a velocity "
-                "field v(x, t); flow matching will not train it as a time-blind map."
-            )
+        if ctx["conditional"]:
+            return Prediction(gen(x_t, t=t.flatten(), condition=ctx["condition"]))
+        if self._generator_accepts_time(gen):
+            return Prediction(gen(x_t, t.flatten()))
+        raise ValueError(
+            f"{type(gen).__name__}.forward takes no time argument, so it cannot be a velocity "
+            "field v(x, t); flow matching will not train it as a time-blind map."
+        )
 
-        loss = func.mse_loss(pred, u_t)
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
         # Endpoint estimate on the straight path: x_t + (1 - t) * v is x1 when v = x1 - x0.
-        components = {"loss_fm_velocity": loss.detach()}
-        aux = self._apply_builder_image_losses(x_t + (1 - t) * pred, x1, components)
-        if aux is not None:
-            loss = loss + aux
-        return {"loss_total": loss, **components}
+        t = prepared.batch_context["t"]
+        return LossInputs(
+            pred=prepared.model_input + (1 - t) * prediction.output,
+            target=prepared.batch_context["target"],
+        )
 
     def _generate_validation_prediction(
         self,
@@ -180,6 +206,7 @@ class FlowMatchingStrategy(DiffusionTrainingStrategy):
             "_rung_mask",
             "_rung_measured_maps",
             "_rung_gain_proposals",
+            "_rung_guide_proposals",
             "_rung_input_fingerprint",
             "_ensemble_members",
             "_residual_rung",

@@ -85,6 +85,7 @@ def applied_record(self) -> dict[str, Any]:
         "seats": list(seats),
         "network_kspace_units": self.network_kspace_units,
         "network_log_compress": self.network_log_compress,
+        "network_log_scale": self.network_log_scale,
         "loader_log1p": self.kspace_log_scaled,
         "network_domain": self.feature_domain,
         "feature_norm": feature_norm,

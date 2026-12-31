@@ -17,7 +17,9 @@ import sys
 
 from spectramr.cli import launch as launch_cmd
 from spectramr.cli.commands import ablation as ablation_cmd
+from spectramr.cli.commands import analyse as analyse_cmd
 from spectramr.cli.commands import audit as audit_cmd
+from spectramr.cli.commands import audit_pair as audit_pair_cmd
 from spectramr.cli.commands import bench as bench_cmd
 from spectramr.cli.commands import benchmark as benchmark_cmd
 from spectramr.cli.commands import campaign as campaign_cmd
@@ -25,14 +27,20 @@ from spectramr.cli.commands import checkpoint_op as checkpoint_op_cmd
 from spectramr.cli.commands import doctor as doctor_cmd
 from spectramr.cli.commands import experiment as experiment_cmd
 from spectramr.cli.commands import export as export_cmd
+from spectramr.cli.commands import fit_scanner as fit_scanner_cmd
 from spectramr.cli.commands import hpo_parser as hpo_parser_cmd
+from spectramr.cli.commands import import_scans as import_scans_cmd
 from spectramr.cli.commands import infer as infer_cmd
 from spectramr.cli.commands import list_features as list_features_cmd
 from spectramr.cli.commands import meta_evaluate_parser as meta_evaluate_parser_cmd
 from spectramr.cli.commands import predict as predict_cmd
 from spectramr.cli.commands import report_parser as report_parser_cmd
+from spectramr.cli.commands import serve as serve_cmd
+from spectramr.cli.commands import session_export as session_export_cmd
+from spectramr.cli.commands import stress_test as stress_test_cmd
 from spectramr.cli.commands import train as train_cmd
 from spectramr.cli.commands import train_distributed as train_distributed_cmd
+from spectramr.cli.commands import view as view_cmd
 from spectramr.cli.startup_notice import emit_startup_notice
 
 logger = logging.getLogger(__name__)
@@ -94,6 +102,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     predict_cmd.attach_subparsers(subparsers)
 
+    serve_cmd.attach_subparsers(subparsers)
+
+    import_scans_cmd.attach_subparsers(subparsers)
+
+    session_export_cmd.attach_subparsers(subparsers)
+    fit_scanner_cmd.attach_subparsers(subparsers)
+
+    view_cmd.attach_subparsers(subparsers)
+
     benchmark_cmd.attach_subparsers(subparsers)
 
     bench_cmd.attach_subparsers(subparsers)
@@ -104,13 +121,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     audit_cmd.attach_subparsers(subparsers)
 
+    audit_pair_cmd.attach_subparsers(subparsers)
+
     campaign_cmd.attach_subparsers(subparsers)
 
     hpo_parser_cmd.attach_subparsers(subparsers)
 
     checkpoint_op_cmd.attach_subparsers(subparsers)
 
+    analyse_cmd.attach_subparsers(subparsers)
+
     report_parser_cmd.attach_subparsers(subparsers)
+
+    stress_test_cmd.attach_subparsers(subparsers)
 
     meta_evaluate_parser_cmd.attach_subparsers(subparsers)
 
@@ -165,6 +188,10 @@ def build_parser() -> argparse.ArgumentParser:
     from spectramr.cli.model_card_cli import attach_subparsers as _attach_model_card
 
     _attach_model_card(subparsers)
+
+    from spectramr.cli.bundle_cli import attach_subparsers as _attach_bundle
+
+    _attach_bundle(subparsers)
 
     return parser
 

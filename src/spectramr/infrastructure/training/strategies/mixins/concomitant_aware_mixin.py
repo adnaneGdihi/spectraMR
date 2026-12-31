@@ -23,7 +23,7 @@ Usage
                 readout_time_s=2e-3,
             )
 
-The host's ``_compute_losses_impl`` calls
+The host's loss step calls
 ``self.apply_concomitant_correction(image)`` before the SENSE
 forward, so the loss is evaluated against the correct multi-coil
 k-space.

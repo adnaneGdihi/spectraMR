@@ -22,9 +22,21 @@ from typing import Any, ClassVar
 
 import torch
 
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.infrastructure.training.strategies.engine import (
+    LossTerm,
+    PreparedInputs,
+    StepContext,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+    mapping_batch,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import PredictionTerm, Term
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
+from spectramr.models.losses.elementary import shared_loss
 
 _TAU_SPAN_EPS = 1.0e-3  # guard against a degenerate equal-field pair (span -> 0)
 
@@ -33,62 +45,19 @@ def _log10(b: torch.Tensor) -> torch.Tensor:
     return torch.log10(b.clamp_min(1.0e-6))
 
 
-def compute_field_flow_losses(
-    model: Any,
-    batch: dict[str, Any],
-    lambda_straightness: float = 0.0,
-    velocity_weight: float = 1.0,
-    velocity_norm: str = "l2",
-) -> dict[str, torch.Tensor]:
-    """Conditional-flow-matching velocity regression along the field axis.
+def log_field_span(batch: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(log10 B_source, log10 B_target - log10 B_source)`` as ``(B, 1, 1, 1)``, the span never 0.
 
-    Args:
-        model: velocity field ``v(x, field_strength=…) -> dx/dtau`` (same shape as x).
-        batch: dict with ``input`` (x_s), ``target`` (x_t), ``field_strength`` (b_s),
-            ``field_strength_target`` (b_t).
-        lambda_straightness: weight of the transport-cost penalty ``mean(||v||^2)``.
-        velocity_norm: ``'l2'`` (default) or ``'l1'`` — the registered
-            :class:`FieldFlowVelocityLoss` norm (so the YAML/field_flow knob is live
-            and the registered loss is the one actually invoked, not a facade).
-
-    Returns:
-        dict with ``loss_total``, ``loss_velocity``, ``loss_straightness``.
+    A near-equal pair keeps its sign: forcing ``+eps`` would flip a descending pair.
     """
-    # Lazy import avoids a models<-infrastructure import cycle at module load.
-    from spectramr.models.losses.cross_field_losses import FieldFlowVelocityLoss
-
-    velocity_loss_fn = FieldFlowVelocityLoss(norm=velocity_norm)
-    x_s = batch["input"]
-    x_t = batch["target"]
     tau_s = _log10(batch["field_strength"].float()).reshape(-1, 1, 1, 1)
     tau_t = _log10(batch["field_strength_target"].float()).reshape(-1, 1, 1, 1)
     span = tau_t - tau_s
-    # Guard a near-degenerate equal-field pair (|span| -> 0) while PRESERVING sign
-    # (a descending b_t < b_s pair has negative span; forcing +eps would flip the
-    # velocity direction). copysign keeps the original direction.
     eps_signed = torch.copysign(
-        torch.full_like(span, _TAU_SPAN_EPS), torch.where(span == 0, torch.ones_like(span), span)
+        torch.full_like(span, _TAU_SPAN_EPS),
+        torch.where(span == 0, torch.ones_like(span), span),
     )
-    span = torch.where(span.abs() < _TAU_SPAN_EPS, eps_signed, span)
-
-    s = torch.rand(x_s.shape[0], 1, 1, 1, device=x_s.device, dtype=x_s.dtype)
-    x_path = (1.0 - s) * x_s + s * x_t
-    field_now = torch.pow(10.0, tau_s + s * span).reshape(-1)  # current B0 (Tesla)
-    u = (x_t - x_s) / span  # per-unit-tau conditional velocity (secant slope)
-
-    # Thread the per-sample contrast id (mrixfields emits it); the model uses it only
-    # when use_contrast_conditioning is on, else ignores it (raises if on but absent, #15).
-    v = model(x_path, field_strength=field_now, contrast_id=batch.get("contrast_id"))
-    loss_velocity = velocity_loss_fn(prediction=v, target=u)
-    if lambda_straightness > 0.0:
-        loss_straightness = lambda_straightness * torch.mean(v**2)
-    else:
-        loss_straightness = v.new_zeros(())
-    return {
-        "loss_total": velocity_weight * loss_velocity + loss_straightness,
-        "loss_velocity": loss_velocity,
-        "loss_straightness": loss_straightness,
-    }
+    return tau_s, torch.where(span.abs() < _TAU_SPAN_EPS, eps_signed, span)
 
 
 @torch.no_grad()
@@ -137,7 +106,7 @@ def integrate_field_flow(
     return x
 
 
-class FieldFlowStrategy(ReconstructionTrainingStrategy):
+class FieldFlowStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train a field-axis velocity field by CFM velocity regression (B-3.1)."""
 
     reads_raw_batch_target = True
@@ -169,26 +138,34 @@ class FieldFlowStrategy(ReconstructionTrainingStrategy):
             str(getattr(cfg, "velocity_norm", "l2")) if cfg is not None else "l2"
         )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "FieldFlowStrategy requires a mapping batch (dict/TrainingBatch) from the mrixfields "
-                f"dataset; got {type(batch)!r}."
-            )
-        lam = getattr(self, "_lambda_straightness", 0.0)
-        return compute_field_flow_losses(
-            self.env.generator,
-            batch,
-            lambda_straightness=lam,
-            velocity_norm=getattr(self, "_ff_velocity_norm", "l2"),
-            velocity_weight=self._live_loss_weight("field_flow_velocity"),
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            Term("loss_velocity", self._velocity_loss, "field_flow_velocity"),
+            PredictionTerm("loss_straightness", self._transport_cost, self._lambda_straightness),
+        )
+
+    def _velocity_loss(self, ctx: StepContext) -> torch.Tensor:
+        loss = shared_loss("field_flow_velocity", norm=self._ff_velocity_norm)
+        return loss(prediction=ctx.graded.pred, target=ctx.target)
+
+    @staticmethod
+    def _transport_cost(velocity: torch.Tensor) -> torch.Tensor:
+        """``mean(||v||^2)``."""
+        return shared_loss("l2")(velocity, velocity.new_zeros(()).expand_as(velocity))
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """A point on the straight path between the two fields, and the secant velocity there."""
+        batch = mapping_batch(self, step)
+        x_s, x_t = batch["input"], batch["target"]
+        tau_s, span = log_field_span(batch)
+        s = torch.rand(x_s.shape[0], 1, 1, 1, device=x_s.device, dtype=x_s.dtype)
+        return PreparedInputs(
+            model_input=(1.0 - s) * x_s + s * x_t,
+            forward_kwargs={
+                "field_strength": torch.pow(10.0, tau_s + s * span).reshape(-1),  # B0 now, Tesla
+                "contrast_id": batch.get("contrast_id"),
+            },
+            batch_context={"target": (x_t - x_s) / span},
         )
 
     def validation_step(

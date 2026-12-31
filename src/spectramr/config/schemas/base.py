@@ -1,10 +1,9 @@
 """Base schemas and shared components for configuration.
 
-This module contains base classes, metadata schemas, and shared objective configurations
+This module contains base classes, and metadata schemas
 that are used across the configuration system.
 """
 
-# v6.0: No longer need warnings import - objectives section raises errors not warnings
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -87,28 +86,20 @@ __all__ = [
     "EXPERIMENT_STATUSES",
     "LAUNCH_REFUSED_STATUSES",
     "LEGACY_CONFIG_VERSIONS",
-    "BiophysicalFlowObjectiveConfig",
     "DeepSpeedConfigSchema",
-    "DiffusionObjectiveConfig",
     "DistBackend",
-    "DomainAdaptationObjectiveConfig",
     "EncoderDecoderDefinitionSchema",
     "ExperimentMetadataSchema",
     "ExperimentStatus",
     "FSDPAutoWrapPolicy",
     "FSDPConfigSchema",
     "FSDPShardingStrategy",
-    "GANObjectiveConfig",
-    "LatentObjectiveConfig",
     "ModuleDefinitionSchema",
     "MultiContrastContrastiveConfigSchema",
     "PEFTConfigSchema",
     "ParallelStrategy",
     "ParallelismConfigSchema",
-    "R1RegularizationConfig",
-    "ReconstructionObjectiveConfig",
     "SSLConfigSchema",
-    "SSLObjectiveConfig",
     "TrainingTaskConfigSchema",
     "ZeROOffload",
 ]
@@ -318,204 +309,6 @@ class ExperimentMetadataSchema(BaseModel):
         return data
 
 
-class R1RegularizationConfig(BaseModel):
-    """Compact configuration for GAN R1 regularisation."""
-
-    model_config = {"protected_namespaces": (), "extra": "forbid", "frozen": True}
-
-    enabled: bool = Field(default=True)
-    weight: float = Field(
-        default=1.0, ge=0, description="Default 1.0; an unwritten weight counts as declared."
-    )
-    probability: float = Field(default=1.0, ge=0, le=1)
-    interval: int = Field(default=16, gt=0)
-
-
-class GANObjectiveConfig(BaseModel):
-    """GAN-specific training hyperparameters (deprecated, use losses.gan instead).
-
-    Note: All lambda weights and loss-related configs have been moved to LossConfigSchema.gan
-    This class is retained for backward compatibility but should only contain paradigm-specific
-    hyperparameters that are NOT loss-related.
-    """
-
-    model_config = {"protected_namespaces": (), "extra": "forbid", "frozen": True}
-
-    # Retained for backward compatibility - these are now in losses.gan
-    # but kept here to avoid breaking existing configs
-    r1: R1RegularizationConfig = Field(default_factory=R1RegularizationConfig)
-
-    @model_validator(mode="after")
-    def _emit_deprecation_warning(self) -> "GANObjectiveConfig":
-        """v6.0: objectives.gan is NO LONGER supported."""
-        from spectramr.domain.exceptions import ConfigurationError
-
-        raise ConfigurationError(
-            "objectives.gan is no longer supported in v6.0. "
-            "Migrate loss weights to losses.gan.* in your YAML config. "
-            "Example: objectives.gan.lambda_adv → losses.gan.lambda_adv"
-        )
-
-
-class ReconstructionObjectiveConfig(BaseModel):
-    """Reconstruction objective configuration (deprecated, use losses.reconstruction instead).
-
-    All lambda weights and loss-related configurations have been moved to LossConfigSchema.reconstruction.
-    This class is retained for backward compatibility only.
-    """
-
-    model_config = {"protected_namespaces": (), "extra": "forbid", "frozen": True}
-
-    # Kept for backward compatibility - see losses.reconstruction for current SSOT
-    loss_type: str = Field(default="l1", description="Default loss type (metadata only)")
-
-    @model_validator(mode="after")
-    def _emit_deprecation_warning(self) -> "ReconstructionObjectiveConfig":
-        """v6.0: objectives.reconstruction is NO LONGER supported."""
-        from spectramr.domain.exceptions import ConfigurationError
-
-        raise ConfigurationError(
-            "objectives.reconstruction is no longer supported in v6.0. "
-            "Migrate loss weights to losses.reconstruction.* in your YAML config. "
-            "Example: objectives.reconstruction.lambda_l1 → losses.reconstruction.lambda_l1"
-        )
-
-
-class DiffusionObjectiveConfig(BaseModel):
-    """Diffusion-specific hyperparameters (DEPRECATED - use training.diffusion instead).
-
-    NOTE: This entire objectives schema is deprecated. All training configs have been moved to:
-    - training.diffusion.timesteps (was objectives.diffusion.timesteps)
-      NB: this line said `num_timesteps` until 2026-08-12. That spelling is not a
-      declared field — it was absorbed by `extra="allow"` and read by nothing, so
-      following this list sent authors to a key that did nothing (issue #980).
-    - training.diffusion.noise_schedule (was objectives.diffusion.noise_schedule)
-    - training.diffusion.guidance_scale (was objectives.diffusion.guidance_scale)
-    - training.diffusion.prediction_type, beta_start, beta_end
-
-    SSOT: Always reference training.diffusion for diffusion training configuration.
-    This class is kept only for backward compatibility.
-    """
-
-    model_config = {"protected_namespaces": (), "extra": "forbid", "frozen": True}
-
-    # DEPRECATED: Use training.diffusion instead
-    cond_drop_prob: float = Field(default=0.1, ge=0, le=1)
-    enforce_output_range: bool = Field(default=True)
-    sampler: str = Field(
-        default="ddpm", description="Sampling method: ddpm, ddim, predictor_corrector"
-    )
-
-    # Cold Diffusion / Advanced Configs
-    type: str | None = Field(default=None, description="Diffusion type (e.g. ColdDiffusion)")
-    sampling_steps: int | None = Field(default=None, description="Number of sampling steps")
-    degradation: dict[str, Any] | None = Field(
-        default=None, description="Degradation configuration"
-    )
-    dynamics: dict[str, Any] | None = Field(default=None, description="Dynamics configuration")
-
-    @model_validator(mode="after")
-    def _emit_deprecation_warning(self) -> "DiffusionObjectiveConfig":
-        """v6.0: objectives.diffusion is NO LONGER supported."""
-        # from spectramr.domain.exceptions import ConfigurationError
-        # raise ConfigurationError(
-        #     "objectives.diffusion is no longer supported in v6.0. "
-        #     "Migrate diffusion hyperparams to training.diffusion.* in your YAML config. "
-        #     "Example: objectives.diffusion.timesteps → training.diffusion.timesteps"
-        # )
-        return self
-
-
-class LatentObjectiveConfig(BaseModel):
-    """Latent variable model hyperparameters (DEPRECATED - use training.latent_dim instead).
-
-    NOTE: The latent_dim parameter has been moved to training.latent_dim for SSOT.
-    This class is kept only for backward compatibility with existing configs.
-    All VAE/VQVAE training now references training.latent_dim.
-
-    SSOT: Always use config.training.latent_dim for latent dimensionality.
-    """
-
-    model_config = {"protected_namespaces": (), "extra": "forbid", "frozen": True}
-
-    latent_dim: int = Field(
-        default=256, gt=0, description="DEPRECATED: Use training.latent_dim instead"
-    )
-    n_embeddings: int = Field(default=512, gt=0)
-    embedding_dim: int = Field(default=64, gt=0)
-    anneal_kl_beta: bool = Field(default=False)
-    kl_beta_start: float = Field(default=0.0, ge=0)
-    kl_beta_end: float = Field(default=1.0, ge=0)
-    kl_anneal_steps: int = Field(default=10000, gt=0)
-    latent_regularization_weight: float = Field(default=0.01, ge=0)
-    use_latent_regularization: bool = Field(default=True)
-    latent_loss_type: str = Field(default="kl_divergence")
-    temperature: float = Field(default=0.1, gt=0)
-
-    @model_validator(mode="after")
-    def _emit_deprecation_warning(self) -> "LatentObjectiveConfig":
-        """v6.0: objectives.latent is NO LONGER supported."""
-        from spectramr.domain.exceptions import ConfigurationError
-
-        raise ConfigurationError(
-            "objectives.latent is no longer supported in v6.0. "
-            "Migrate latent config to training.vae.* in your YAML config. "
-            "Example: objectives.latent.latent_dim → training.vae.latent_dim"
-        )
-
-
-class DomainAdaptationObjectiveConfig(BaseModel):
-    """Domain adaptation specific hyperparameters."""
-
-    model_config = {"protected_namespaces": (), "extra": "forbid", "frozen": True}
-
-    lambda_adversarial: float = Field(default=0.1, ge=0)
-    gradient_reversal_alpha: float = Field(default=1.0, ge=0)
-    num_domains: int = Field(default=2, gt=1)
-
-
-class BiophysicalFlowObjectiveConfig(BaseModel):
-    """Biophysical Flow (LaNS/HoBS) Loss Configuration."""
-
-    model_config = {"protected_namespaces": (), "extra": "forbid", "frozen": True}
-
-    lambda_dc: float = Field(default=1.0, ge=0)
-    lambda_bloch: float = Field(default=0.1, ge=0)
-    lambda_sparsity: float = Field(default=0.01, ge=0)
-    lambda_smoothness: float = Field(default=0.1, ge=0)
-    t1_range: tuple[float, float] = Field(default=(10.0, 3000.0))
-    t2_range: tuple[float, float] = Field(default=(5.0, 500.0))
-
-
-class SSLObjectiveConfig(BaseModel):
-    """SSL-specific hyperparameters."""
-
-    model_config = {"protected_namespaces": (), "extra": "forbid", "frozen": True}
-
-    type: str = Field(default="dinov2")
-    student_temp: float = Field(default=0.1, gt=0)
-    center_momentum: float = Field(default=0.9, ge=0, le=1)
-    teacher_temp: float = Field(default=0.04, gt=0)
-    warmup_teacher_temp: float = Field(default=0.04, gt=0)
-    warmup_teacher_temp_epochs: int = Field(default=30, ge=0)
-    weight_decay: float = Field(default=0.04, ge=0)
-    weight_decay_end: float = Field(default=0.4, ge=0)
-    clip_grad: float = Field(default=3.0, ge=0)
-    freeze_last_layer: int = Field(default=1, ge=0)
-    patch_size: int = Field(default=16, gt=0)
-    out_dim: int = Field(default=65536, gt=0)
-    norm_last_layer: bool = Field(default=True)
-    use_bn_in_head: bool = Field(default=False)
-    momentum_teacher: float = Field(default=0.996, ge=0, le=1)
-    use_fp16: bool = Field(default=False)
-    local_crops_number: int = Field(default=8, ge=0)
-    global_crops_scale: list[float] = Field(default=[0.4, 1.0])
-    local_crops_scale: list[float] = Field(default=[0.05, 0.4])
-    warmup_epochs: int = Field(default=10, ge=0)
-    min_lr: float = Field(default=1e-6, ge=0)
-    lambda_ssl: float = Field(default=1.0, ge=0)
-
-
 class MultiContrastContrastiveConfigSchema(BaseModel):
     """Knobs for ``MultiContrastContrastiveStrategy`` (InfoNCE / SimCLR-style).
 
@@ -585,7 +378,7 @@ ZeROOffload = Literal["none", "cpu", "nvme"]
 FSDPShardingStrategy = Literal["full_shard", "shard_grad_op", "no_shard", "hybrid_shard"]
 
 #: How FSDP decides which submodules become their own shard unit.
-FSDPAutoWrapPolicy = Literal["size_based", "transformer_block", "none"]
+FSDPAutoWrapPolicy = Literal["size_based", "transformer_block", "declared_blocks", "none"]
 
 
 class FSDPConfigSchema(BaseModel):
@@ -613,7 +406,8 @@ class FSDPConfigSchema(BaseModel):
     auto_wrap_policy: FSDPAutoWrapPolicy = Field(
         default="size_based",
         description="size_based uses min_num_params; transformer_block requires "
-        "transformer_layer_cls; none wraps only the root.",
+        "transformer_layer_cls; declared_blocks takes the submodules the network's class "
+        "names in shard_blocks; none wraps only the root.",
     )
     transformer_layer_cls: list[str] = Field(
         default_factory=list,

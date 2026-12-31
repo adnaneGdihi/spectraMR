@@ -31,7 +31,6 @@ from spectramr.data.splits.split_guard import (
     SplitHashes,
     SplitIdentityError,
     SplitLeakError,
-    SplitRecords,
     assert_disjoint_subjects,
     records_digest,
     split_records_of,
@@ -95,15 +94,6 @@ def test_the_guard_is_the_crates_and_the_python_checker_is_gone(monkeypatch) -> 
 
 def test_split_leak_error_is_a_value_error() -> None:
     assert issubclass(SplitLeakError, ValueError)
-
-
-def test_split_records_protocol_is_structural() -> None:
-    class _Named:
-        def split_records(self):
-            return [{"subject_id": "s1"}]
-
-    assert isinstance(_Named(), SplitRecords)
-    assert not isinstance(object(), SplitRecords)
 
 
 # --- (f) digest: characterization, byte-identical to the pre-move function (green) --------
@@ -291,6 +281,24 @@ _RECORDS_HELD_IN: dict[str, list[tuple[str, dict]]] = {
     "noncartesian_samples": [
         (
             "spectramr.data.plane.datasets.noncartesian.NonCartesianSamplesDataset",
+            {"records": _SUBJ},
+        )
+    ],
+    "scanner_twin": [
+        (
+            f"spectramr.data.plane.datasets.scanner_twin.ScannerTwin{kind}Dataset",
+            {
+                count: 2,
+                "split": split,
+                "plan": SeedPlan(master=0),
+                "scanner": SimpleNamespace(classes=["brain/healthy"]),
+            },
+        )
+        for kind, split, count in (("Train", "train", "train_patients"), ("Fixed", "probe", "patients"))
+    ],
+    "solver_items": [
+        (
+            "spectramr.data.plane.datasets.solver_items.SolverItemsDataset",
             {"records": _SUBJ},
         )
     ],

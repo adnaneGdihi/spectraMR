@@ -27,8 +27,10 @@ from spectramr.core.seeding import SeedPlan, generator_from_seed, require_plan
 
 __all__ = [
     "generator_states",
+    "host_seeds",
     "restore_generator_states",
     "run_plan",
+    "shared_generator",
     "stacked_sample_draws",
     "strategy_generator",
     "validation_generator",
@@ -54,6 +56,16 @@ def strategy_generator(
     return (plan if split_root is None else replace(plan, split=split_root)).generator(
         stream, component
     )
+
+
+def shared_generator(stream: str, component: str) -> torch.Generator:
+    """A CPU generator that draws the same on every rank, for a choice of which layers a step calls."""
+    return replace(require_plan(), data_rank=0).generator(stream, component)
+
+
+def host_seeds(count: int, generator: torch.Generator) -> list[int]:
+    """``count`` seeds below 2**31 - 1 drawn from a CPU ``generator``, so no device is read."""
+    return torch.randint(0, 2**31 - 1, (count,), generator=generator).tolist()
 
 
 def validation_seed(component: str, batch: int = 0, split_root: int | None = None) -> int:

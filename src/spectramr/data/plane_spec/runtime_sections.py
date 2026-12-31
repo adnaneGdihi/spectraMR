@@ -101,5 +101,8 @@ def writers_section(settings: Any) -> tuple[dict[str, Any], ...]:
     output = None if infer is None else infer.output
     if output is None:
         return ()
-    options = {n: getattr(output, n) for n in type(output).model_fields if n != "format"}
+    if output.format == "dicom":
+        return ()  # spectramr_io.write encodes it, not the plane (WriterService.write_dicom_series)
+    fields = set(type(output).model_fields) - {"format", "dicom_identity"}
+    options = {n: getattr(output, n) for n in type(output).model_fields if n in fields}
     return ({"kind": str(output.format), "options": plain(options, "writers")},)

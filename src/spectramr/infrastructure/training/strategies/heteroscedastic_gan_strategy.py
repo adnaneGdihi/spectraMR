@@ -17,6 +17,8 @@ import torch
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.models.losses.heteroscedastic_losses import heteroscedastic_ulf_loss
 
+from .engine import LossTerm, StepContext
+from .engine.terms import Term, ValueTerm, shared_parts
 from .gan import GANTrainingStrategy
 from .heteroscedastic_ulf_strategy import _as_mean_logvar, _hoult_sigma_per_sample
 
@@ -53,25 +55,33 @@ class HeteroscedasticGANStrategy(GANTrainingStrategy):
     def _split_generator_output(self, output: Any) -> tuple[torch.Tensor, torch.Tensor]:
         return _as_mean_logvar(output)
 
-    def _auxiliary_generator_loss(
-        self, image: torch.Tensor, auxiliary: Any, target: torch.Tensor
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """The parts of the NLL objective, already weighted, and the mean log-variance."""
+        part = shared_parts(self._nll_parts)
+        parts = ["het_nll", "het_var_prior"]
+        if self._het_cfg.lambda_mean > 0.0:
+            parts.append("het_mean_anchor")
+        return (
+            *(ValueTerm(name, part(name)) for name in parts),
+            Term("het_logvar_mean", part("het_logvar_mean"), None),
+        )
+
+    def _nll_parts(self, ctx: StepContext) -> dict[str, torch.Tensor]:
         cfg = self._het_cfg
+        image, logvar = ctx.graded.pred, ctx.prediction.intermediates
         sigma = self._het_sigma
         if sigma.device != image.device or sigma.dtype != image.dtype:
             # Move the constant once: a per-step pageable H2D copy syncs the stream.
             sigma = self._het_sigma = sigma.to(device=image.device, dtype=image.dtype)
         terms = heteroscedastic_ulf_loss(
             image,
-            auxiliary,
-            target,
+            logvar,
+            ctx.target,
             sigma,
             lambda_var_prior=cfg.lambda_var_prior,
             lambda_mean=cfg.lambda_mean,
             logvar_min=cfg.logvar_min,
             logvar_max=cfg.logvar_max,
         )
-        total = terms.pop("loss_total")
-        components = {f"het_{k.removeprefix('loss_')}": v for k, v in terms.items()}
-        components["het_logvar_mean"] = auxiliary.detach().mean()
-        return total, components
+        parts = {f"het_{k.removeprefix('loss_')}": v for k, v in terms.items()}
+        return {**parts, "het_logvar_mean": logvar.detach().mean()}

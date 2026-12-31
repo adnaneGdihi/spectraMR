@@ -21,6 +21,7 @@ from spectramr.infrastructure.checkpointing.restore import CheckpointPartMissing
 from spectramr.infrastructure.checkpointing.topology import topology_record
 from spectramr.infrastructure.distributed.checkpoint_adapters import resolve_checkpoint_adapter
 from spectramr.infrastructure.optimization.ema import ModelEma
+from spectramr.infrastructure.training.condition_probe import ConditionProbe
 
 #: Each model key, the pipeline attribute of its optimizer, and of its scheduler.
 MODEL_KEYS: tuple[tuple[str, str, str], ...] = (
@@ -200,6 +201,9 @@ def capture(
             state["strategy"] = owned
     if early_stopping is not None:
         state["early_stopping"] = early_stopping.state_dict()
+    # The loop hangs its probe on the strategy (the pipeline is frozen).
+    if isinstance(probe := getattr(strategy, "_condition_probe", None), ConditionProbe):
+        state["condition_controller"] = probe.controller.state_dict()
 
     # No collective: under plain DDP only rank 0 reaches a save, so it is rank 0's
     # stream that a resume replays.

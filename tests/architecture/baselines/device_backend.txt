@@ -9,7 +9,6 @@ src/spectramr/config/schemas/validator_registry.py  # 1 sites
 src/spectramr/core/compile_capability.py  # 3 sites
 src/spectramr/core/device_capabilities.py  # 7 sites
 src/spectramr/core/resources.py  # 2 sites
-src/spectramr/infrastructure/config/env_resolver.py  # 1 sites
 src/spectramr/infrastructure/distributed/distributed_training.py  # 11 sites
 src/spectramr/infrastructure/distributed/launcher.py  # 2 sites
 src/spectramr/infrastructure/distributed/strategies.py  # 2 sites

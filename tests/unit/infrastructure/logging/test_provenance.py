@@ -2457,7 +2457,7 @@ def test_collect_run_provenance_stamps_the_declared_compute_budget():
 
     cfg = SimpleNamespace(training=SimpleNamespace(strategy_class="ssdu", training_mode=None))
     assert prov._declared_compute_budget(cfg) == {
-        "peak_memory_gb": 16.0,
+        "peak_budget_gb": None,
         "activation_graphs_path": "training.ssdu.num_masks",
         "activation_expansion": 1.0,
     }

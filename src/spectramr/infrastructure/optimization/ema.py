@@ -93,6 +93,11 @@ class ModelEma(nn.Module):
         # Number of update() calls so far — drives both decay ramps below.
         self.num_updates = 0
 
+        # Layers whose parameters mean something only on a buffer the live model can move.
+        self._followers = [
+            (name, m) for name, m in self.module.named_modules() if hasattr(m, "ema_follow")
+        ]
+
         # Move to device if specified, else keep on same device as model
         if device is not None:
             self.module.to(device)
@@ -147,6 +152,8 @@ class ModelEma(nn.Module):
         """
         self.num_updates += 1
         decay = self._current_decay()
+        for name, layer in self._followers:
+            layer.ema_follow(model.get_submodule(name))
         blend_shadow(self.module, model, decay)
 
     # Key under which the warmup counter is persisted alongside the shadow
@@ -201,19 +208,10 @@ class ModelEma(nn.Module):
         counter = sd.pop(self._NUM_UPDATES_KEY, None)
         if counter is not None:
             self.num_updates = int(counter)
-        from spectramr.infrastructure.distributed.state_io import _is_fsdp_root
+        from spectramr.infrastructure.distributed.state_io import FSDPStateIO, _is_fsdp_root
 
         if _is_fsdp_root(self.module):
-            from torch.distributed.checkpoint.state_dict import (
-                StateDictOptions,
-                set_model_state_dict,
-            )
-
-            return set_model_state_dict(
-                self.module,
-                strip_wrapper_prefixes(sd),
-                options=StateDictOptions(full_state_dict=True, strict=strict),
-            )
+            return FSDPStateIO().load_model_state(self.module, sd, strict=strict)
         return self.module.load_state_dict(strip_wrapper_prefixes(sd), strict=strict)
 
     def load_state_dict(self, state_dict: Any, strict: bool = True, assign: bool = False) -> Any:

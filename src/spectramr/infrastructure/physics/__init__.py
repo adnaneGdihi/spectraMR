@@ -34,8 +34,8 @@ from .multi_acquisition import (
     invert_bloch_siegert,
     invert_double_angle,
     invert_dual_echo,
-    invert_mrf,
 )
+from .mrf_fingerprint import invert_mrf
 from .multi_physics_bloch import MultiPhysicsBlochLayer
 from .nufft_ops import GoldenAngleTrajectory, NUFFTForwardModel
 from .null_space_erasure import NullSpaceMarkerEraser

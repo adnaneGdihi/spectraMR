@@ -15,7 +15,7 @@ import pandas as pd
 from spectramr.infrastructure.reporting.legend import arm_palette, sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
-from spectramr.infrastructure.reporting.style import column_width, use_default_style
+from spectramr.infrastructure.reporting.style import column_width, pretty_label, use_default_style
 
 from . import _slices
 
@@ -60,8 +60,8 @@ def make(
             ax.fill_between(s.index, s[0.25], s[0.75], color=colours[arm], alpha=0.15, lw=0)
         ax.plot(s.index, s[0.5], color=colours[arm], lw=1.2, label=arm)
     ax.set_xlabel("slice index")
-    ax.set_ylabel(name)
-    ax.set_title(f"Median and IQR across subjects ({_slices.PHASE_NOTE})", fontsize=8)
+    ax.set_ylabel(pretty_label(name))
+    ax.set_title(f"Median and IQR across subjects ({_slices.PHASE_NOTE})")
     sparse_ticks(ax)
     if len(arms) > 1:
         _frame.swatch_legend(fig, arms, colours)

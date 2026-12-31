@@ -15,6 +15,7 @@ from spectramr.models.generators import classical_recon as cr
 from spectramr.models.generators.classical_recon_outputs import (
     delivered,
     expected_out_channels,
+    one_image,
     returns_maps,
     unscored_outputs,
 )
@@ -146,3 +147,43 @@ def test_nlinv_is_scored_on_its_own_maps_times_its_image() -> None:
     mask[..., 24:40] = 1
     error, zero_filled = _errors("nlinv", maps, mask, {})
     assert error < 0.5 * zero_filled
+
+
+@pytest.mark.parametrize("method", ["homodyne", "pocs_pf"])
+def test_planted_demodulated_coils_are_refused(method: str) -> None:
+    """The metric combines the coils with the target's maps, which carry their phase."""
+    kwargs = {"method": method, "solver_params": {"pe_axis": "w"}}
+    assert cr.ClassicalRecon.model_kwarg_refusals(kwargs, out_channels=8) == []
+    kwargs["solver_params"]["output_phase"] = "demodulated"
+    [refusal] = cr.ClassicalRecon.model_kwarg_refusals(kwargs, out_channels=8)
+    assert "drops the coil phases" in str(refusal)
+
+
+@pytest.mark.parametrize("method", ["homodyne", "pocs_pf"])
+def test_partial_fourier_returns_kspace_the_scorer_reads(method: str) -> None:
+    """A real object under two coils of smooth phase: nearer to the full k-space than the block."""
+    grid = torch.linspace(-1, 1, 64)
+    y, x = torch.meshgrid(grid, grid, indexing="ij")
+    obj = ((x**2 + y**2) < 0.5).float() + ((x - 0.2) ** 2 + y**2 < 0.05).float()
+    coils = torch.stack([obj * torch.exp(1j * (0.6 * x + 0.3)), obj * torch.exp(-0.5j * y)])[None]
+    full = fft2c(coils)
+    mask = (torch.arange(64) >= 16).float().expand(1, 1, 64, 64)
+    model = cr.ClassicalRecon(4, 4, method=method, solver_params={"pe_axis": "w"})
+    from spectramr.data.volume_types import complex_to_channel_stacked
+
+    got = channel_stacked_to_complex(model(complex_to_channel_stacked(full * mask), mask))
+    assert got.shape == full.shape
+    assert (got - full).norm() < 0.5 * (full * mask - full).norm()
+
+
+@pytest.mark.parametrize("domain", ["image", "kspace", "coil_images", "image_and_coils"])
+def test_every_domain_gives_the_same_one_image(domain) -> None:
+    g = torch.Generator().manual_seed(0)
+    image = torch.randn(2, 8, 6, dtype=torch.complex64, generator=g)
+    maps = torch.randn(2, 4, 8, 6, dtype=torch.complex64, generator=g)
+    coils = image[:, None] * maps
+    first = {"kspace": fft2c(coils), "coil_images": coils}.get(domain, image)
+    out = one_image(_meta(domain), {"a": first, "b": maps}, maps)
+    support = coil_support(maps)[:, 0]
+    assert out.shape == image.shape
+    torch.testing.assert_close(out, image * support, atol=1e-5, rtol=1e-5)

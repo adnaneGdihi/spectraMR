@@ -46,6 +46,7 @@ _ARMS = {
         "diffusion/exp_edm_baseline.yaml",
         {
             "base_channels": 128,
+            "time_dim": 256,
             "timesteps": 1000,
         },
     ),

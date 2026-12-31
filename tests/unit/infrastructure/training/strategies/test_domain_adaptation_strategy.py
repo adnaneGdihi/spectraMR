@@ -1,9 +1,7 @@
 """Unit tests for Domain Adaptation training strategy.
 
 Tests domain adaptation implementation including:
-- Multi-domain training with domain discriminator
 - Source→Target domain transfer
-- Domain-adversarial losses
 """
 
 from unittest.mock import MagicMock, patch
@@ -30,22 +28,6 @@ class SimpleDomainAdaptationGenerator(nn.Module):
         return self.conv2(x)
 
 
-class SimpleDomainDiscriminator(nn.Module):
-    """Minimal domain discriminator for testing."""
-
-    def __init__(self, in_channels=1):
-        super().__init__()
-        self.conv1 = nn.Conv2d(in_channels, 16, 3, padding=1)
-        self.pool = nn.AdaptiveAvgPool2d(1)
-        self.fc = nn.Linear(16, 1)  # Binary: source vs target
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = torch.relu(self.conv1(x))
-        x = self.pool(x)
-        x = x.view(x.size(0), -1)
-        return torch.sigmoid(self.fc(x))
-
-
 @pytest.fixture
 def mock_domain_adaptation_state() -> MagicMock:
     """Create mock training state for domain adaptation."""
@@ -53,7 +35,7 @@ def mock_domain_adaptation_state() -> MagicMock:
     state.device = torch.device("cpu")
     state.step = 0
     state.epoch = 0
-    # The director's stack; these tests assert the domain-discriminator loss only.
+    # The director's stack; no losses are built for these tests.
     state.losses = {}
 
     # Mock config
@@ -106,23 +88,10 @@ def mock_domain_adaptation_state() -> MagicMock:
 
     # Mock models
     gen = SimpleDomainAdaptationGenerator()
-    disc = SimpleDomainDiscriminator()
     state.generator = gen
-    state.domain_discriminator = disc
-    state.models = {"generator": gen, "domain_discriminator": disc}
+    state.models = {"generator": gen}
 
     return state
-
-
-@pytest.fixture
-def domain_adaptation_models():
-    """Create domain adaptation models."""
-    generator = SimpleDomainAdaptationGenerator(in_channels=1, out_channels=1)
-    domain_discriminator = SimpleDomainDiscriminator(in_channels=1)
-    return {
-        "generator": generator,
-        "domain_discriminator": domain_discriminator,
-    }
 
 
 class TestDomainAdaptationStrategyInitialization:
@@ -180,36 +149,6 @@ class TestDomainAdaptationLossComputation:
         assert isinstance(losses, dict)
         assert "g_total_loss" in losses
         assert isinstance(losses["g_total_loss"], torch.Tensor)
-
-    @patch("spectramr.infrastructure.di.di_container.resolve_service")
-    def test_domain_discriminator_loss_present(
-        self, mock_resolve, mock_domain_adaptation_state
-    ):
-        """Test that domain discriminator loss is computed."""
-        mock_logging = MagicMock()
-        mock_resolve.return_value = mock_logging
-
-        strategy = DomainAdaptationTrainingStrategy(env=mock_domain_adaptation_state)
-
-        # Create batch
-        input_batch = torch.randn(4, 1, 32, 32)
-        target_batch = torch.randn(4, 1, 32, 32)
-
-        # Compute losses
-        losses = strategy._compute_losses_impl(
-            input_batch=input_batch, target_batch=target_batch, epoch=0
-        )
-
-        # Check for domain-related loss keys (implementation-specific)
-        # Common names: domain_loss, domain_adv_loss, d_domain_loss
-        loss_keys = list(losses.keys())
-        has_domain_loss = any(
-            "domain" in key.lower() for key in loss_keys if isinstance(key, str)
-        )
-
-        # Note: This test might need adjustment based on actual implementation
-        # For now, just verify losses dict exists
-        assert isinstance(losses, dict)
 
 
 class TestDomainAdaptationMultiDomain:
@@ -376,11 +315,3 @@ def test_lambda_domain_is_read_through_the_weight_table():
     strategy = DomainAdaptationTrainingStrategy.__new__(DomainAdaptationTrainingStrategy)
     strategy.config = SimpleNamespace(losses=LossConfigSchema(gan={"lambda_domain": 0.25}))
     assert static_loss_weight(strategy._weight_table, "lambda_domain") == 0.25
-
-
-def test_the_zero_domain_loss_is_made_on_the_device(monkeypatch):
-    strategy = DomainAdaptationTrainingStrategy.__new__(DomainAdaptationTrainingStrategy)
-    strategy.device, strategy.domain_discriminator = torch.device("cpu"), None
-    monkeypatch.setattr(torch, "tensor", None)
-    loss = strategy.compute_domain_loss(torch.zeros(1), torch.zeros(1))
-    assert loss.shape == () and loss.dtype == torch.float32 and not loss

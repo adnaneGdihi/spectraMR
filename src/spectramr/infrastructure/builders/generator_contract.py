@@ -89,12 +89,11 @@ def resolve_contract(
         if model_cls is None:
             if model_type is None:
                 return _NO_CONTRACT
-            from spectramr.models.factories.model_factory import ModelRegistry
+            from spectramr.models.construction.lookup import generator_class
 
-            registry = ModelRegistry()
-            if not registry.has_generator(model_type):
+            model_cls = generator_class(model_type)
+            if model_cls is None:
                 return _NO_CONTRACT
-            model_cls = registry.get_generator_class(model_type)
         return signature_contract(model_cls)
     except Exception as exc:  # tolerance is the contract, not an oversight
         logger.debug("Contract inspection failed for %s: %s", model_type, exc)

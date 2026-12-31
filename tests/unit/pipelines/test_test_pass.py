@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from spectramr.pipelines.test_pass_rows import case_id, final_eval_from_rows
 from tests.fixtures.pipeline_source import pipeline_source
@@ -85,6 +86,9 @@ class _Loop:
 
 
 class _Strategy:
+    _test_session_writer: Any = None
+    exports_session_outputs = False
+
     def __init__(self):
         self._per_case_metric_sink = object()
         self._report_case_recorder = object()
@@ -284,6 +288,31 @@ def test_a_posterior_ensemble_arm_gets_a_variance_writer_that_is_detached_afterw
     assert strategy._test_variance_writer is None
     assert len(list((tmp_path / "test" / "variance_maps").glob("*_variance.npy"))) == 1
     assert json.loads((tmp_path / "test_metrics.json").read_text())["variance_maps"]["n"] == 1
+
+
+def test_session_outputs_are_written_only_by_a_strategy_that_has_them(tmp_path):
+    import json
+
+    import numpy as np
+
+    from spectramr.pipelines.test_pass import run_test_pass
+
+    strategy, seen = _Strategy(), {}
+    strategy.exports_session_outputs = True
+    config = _config(tmp_path)
+    config.model = SimpleNamespace(model_type="m")
+
+    class Loop(_Loop):
+        def evaluate(self, **kw):
+            field = (np.zeros((2, 2), np.float32), "ms", "T1")
+            strategy._test_session_writer.add("item", {"t1_ms": field}, {})
+            return super().evaluate(**kw)
+
+    pipeline = type("P", (), {"data_loaders": {"test": object()}})()
+    run_test_pass(Loop(strategy, seen), pipeline, strategy, config, tmp_path, iteration=1, weights="w")
+    assert strategy._test_session_writer is None
+    assert (tmp_path / "test" / "session_outputs" / "item.h5").is_file()
+    assert json.loads((tmp_path / "test_metrics.json").read_text())["session_outputs"]["n"] == 1
 
 
 def test_a_poisoned_test_input_refuses_to_report(tmp_path):
@@ -577,3 +606,15 @@ def test_a_blank_world_size_is_a_single_process_not_a_crash(monkeypatch) -> None
 
     monkeypatch.setenv("WORLD_SIZE", "")
     assert resolve_world_size() == (1, "default")
+
+
+def test_a_further_sink_named_by_the_caller_is_detached_and_restored() -> None:
+    from types import SimpleNamespace
+
+    from spectramr.pipelines.test_pass import report_sinks_detached
+
+    probe = object()
+    strategy = SimpleNamespace(_condition_probe=probe)
+    with report_sinks_detached(strategy, "_condition_probe"):
+        assert strategy._condition_probe is None
+    assert strategy._condition_probe is probe

@@ -150,7 +150,7 @@ def build_safe_metric_set(metric_names: list[str]) -> dict[str, dict]:
     """
     import logging
 
-    from spectramr.core.metrics import get_metric, list_available
+    from spectramr.core.metrics import MetricsRegistry, get_metric, list_available
 
     log = logging.getLogger(__name__)
 
@@ -163,6 +163,10 @@ def build_safe_metric_set(metric_names: list[str]) -> dict[str, dict]:
             raise ValueError(
                 f"metric '{name}' is not registered. "
                 f"Run `list_available()` to see the {len(available)} known metrics."
+            )
+        if MetricsRegistry.is_strategy_only(name):
+            raise ValueError(
+                f"metric '{name}' is strategy-only: it does not score a (prediction, target) pair."
             )
         if name in DISABLED_METRICS:
             log.info("metric %r is disabled in DISABLED_METRICS; skipping", name)

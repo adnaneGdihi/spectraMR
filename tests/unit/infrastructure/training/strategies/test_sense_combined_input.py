@@ -148,6 +148,21 @@ def test_the_training_metric_scores_the_predicted_coil_kspace() -> None:
     torch.testing.assert_close(scored["pred"], scored["target"], atol=1e-5, rtol=1e-5)
 
 
+def test_the_training_metric_folds_a_volume_to_the_slices_of_the_prediction() -> None:
+    image, maps, _, full = _physics()
+
+    def volume(x: torch.Tensor) -> torch.Tensor:  # [D, C, H, W] -> [1, C, H, W, D]
+        return x.permute(1, 2, 3, 0)[None]
+
+    scored = _Strategy()._compute_training_metrics(
+        as_interleaved(image),
+        volume(as_interleaved(full)),
+        batch_data={"sensitivity_complex": volume(maps)},
+    )
+    assert scored["target"].shape[0] == image.shape[0] > 1
+    torch.testing.assert_close(scored["pred"], scored["target"], atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.parametrize("missing", ["mask", "coil_sensitivities"])
 def test_a_missing_mask_or_map_raises(missing: str) -> None:
     _, maps, mask, full = _physics()

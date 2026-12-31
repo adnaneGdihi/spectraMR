@@ -223,6 +223,41 @@ def begin_inference_run(
     return settings, device
 
 
+def _must_join_process_group(settings: "TrainingSettings") -> bool:
+    """Whether ``torchrun`` started this rank for an arm whose strategy needs a group."""
+    if not {"RANK", "WORLD_SIZE", "MASTER_ADDR"} <= os.environ.keys():
+        return False
+    from spectramr.cli.profile_preflight import process_group_strategies
+
+    parallel = getattr(settings, "parallel", None)
+    return getattr(parallel, "strategy", "none") in process_group_strategies()
+
+
+def _train_in_process_group(args: argparse.Namespace) -> None:
+    """Hand a ``torchrun``-launched ``train`` to the path ``train-distributed`` runs."""
+    from spectramr.pipelines.distributed import run_distributed_training
+    from spectramr.pipelines.result_status import failure_reason
+
+    # That path takes no --seed/--device of its own; both travel as overrides.
+    overrides = list(args.override or [])
+    if args.seed is not None:
+        overrides.append(f"run.seed={args.seed}")
+    if args.device:
+        overrides.append(f"run.device={args.device}")
+    result = run_distributed_training(
+        config_path=str(args.config),
+        resume_path=getattr(args, "resume", None),
+        overrides=overrides,
+        validate_only=bool(getattr(args, "validate_only", False)),
+        frozen_config=bool(getattr(args, "frozen_config", False)),
+        allow_status=getattr(args, "allow_status", None),
+    )
+    reason = failure_reason(result)
+    if reason is not None:
+        logger.error(f"Training pipeline reported failure: {reason}")
+        sys.exit(1)
+
+
 def __common_train_setup(args: argparse.Namespace, is_sanity_check: bool = False) -> None:
     """Shared pipeline bootstrap logic for train and sanity check."""
     # 0. Arm the substitution ledger BEFORE the config is loaded. Most silent
@@ -285,6 +320,10 @@ def __common_train_setup(args: argparse.Namespace, is_sanity_check: bool = False
     if hasattr(args, "override") and args.override:
         settings = apply_overrides(settings, args.override)
         _apply_log_level(settings)
+
+    if not (is_sanity_check or args.dry_run) and _must_join_process_group(settings):
+        _train_in_process_group(args)
+        return
 
     # 3. Seed, device and accelerator AFTER the overrides, so ``-O`` reaches them.
     # Get seed: CLI override > run.seed (schema default 42).
@@ -387,18 +426,16 @@ def infer_command(args: argparse.Namespace) -> None:
     never accepted — every invocation crashed with ``TypeError``. See
     ``TODO/audit/00_implementation_tracker.md`` BB8.
     """
+    from spectramr.cli.inference_dispatch import inference_flag_kwargs
     from spectramr.pipelines import run_inference_pipeline
 
+    flags = inference_flag_kwargs(args)
     settings, device = begin_inference_run(
         args.config,
         args.device,
         pipeline="infer",
         checkpoint_path=args.checkpoint,
-        from_yaml=getattr(args, "from_yaml", False),
-        legacy_checkpoint_timesteps=getattr(args, "legacy_checkpoint_timesteps", None),
-        pe_gap_rule=getattr(args, "pe_gap_rule", None),
-        reverse_mode=getattr(args, "reverse_mode", None),
-        reverse_observed_input=getattr(args, "reverse_observed_input", None),
+        **flags,
     )
 
     try:
@@ -409,13 +446,10 @@ def infer_command(args: argparse.Namespace) -> None:
                 input_path=args.input,
                 output_path=args.output,
                 device=str(device),
-                from_yaml=getattr(args, "from_yaml", False),
                 settings=settings,
-                legacy_checkpoint_timesteps=getattr(args, "legacy_checkpoint_timesteps", None),
-                pe_gap_rule=getattr(args, "pe_gap_rule", None),
-                reverse_mode=getattr(args, "reverse_mode", None),
-                reverse_observed_input=getattr(args, "reverse_observed_input", None),
+                **flags,
                 adapter_bank=getattr(args, "adapter_bank_config", None),
+                adaptation=getattr(args, "adaptation_config", None),
             )
         logger.info(f"Inference completed: {result}")
     except Exception as e:
@@ -429,8 +463,8 @@ def experiment_command(args: argparse.Namespace) -> None:
 
     Translates ``--experiment`` / ``--max-epochs`` / ``--checkpoint-interval``
     into config overrides (``training.output_dir`` / ``training.epochs`` /
-    ``checkpoint.save_interval``) and runs the canonical
-    ``run_training_pipeline`` — the same path as ``train``.
+    ``checkpoint.save_interval``) and runs the
+    setup ``train`` uses.
 
     Example:
         python src/main.py experiment \\
@@ -439,81 +473,21 @@ def experiment_command(args: argparse.Namespace) -> None:
             --max-epochs 100 \\
             --checkpoint-interval 10
     """
-    # 1. Load configuration FIRST — the accelerator init below reads
-    # ``training.seed`` / ``training.deterministic`` from it. The old order
-    # (init at 42/deterministic=True, then load) made both knobs silent
-    # no-ops on this *training* path (pitfall #15).
-    # Arm the substitution ledger before the config resolves, so a knob
-    # the schema drops is recorded on this surface too rather than only on
-    # the training path.
-    from spectramr.core.execution_ledger import ExecutionLedger
-
-    ExecutionLedger.begin_run(source=str(args.config))
-
-    try:
-        settings = TrainingSettings.from_yaml(str(args.config))
-    except Exception as e:
-        logger.error(f"Configuration Error: {e}")
-        sys.exit(1)
-
-    # 2. Translate the experiment knobs into config overrides on the SSOT
-    #    settings, then run the canonical training pipeline. (The old
-    #    ExperimentDirector path was dead-on-arrival: its ``validate()`` required
-    #    generator/loss config the CLI never supplied, so it raised before any
-    #    training ran — the real work was always ``run_training_pipeline``.)
-    experiment_overrides = [
+    output_dir = f"experiments/results/{args.experiment}"
+    knobs = [
         f"training.epochs={args.max_epochs}",
         f"checkpoint.save_interval={args.checkpoint_interval}",
-        f"training.output_dir=experiments/results/{args.experiment}",
+        f"training.output_dir={output_dir}",
     ]
-    user_overrides = list(args.override) if getattr(args, "override", None) else []
-    settings = apply_overrides(settings, experiment_overrides + user_overrides)
-    _apply_log_level(settings)
-
-    # 3. Initialize accelerator with the post-override config-resolved policy,
-    # mirroring ``__common_train_setup``: CLI --seed > config.training.seed >
-    # 42; determinism from ``training.deterministic`` (absent → True). Runs
-    # after ``apply_overrides`` so ``--override training.deterministic=...``
-    # is honored too.
-    settings = _with_cli_seed(settings, args.seed)
-    plan = SeedPlan.from_settings(settings)
-    run_device = initialize_accelerator(
-        args.device,
-        plan,
-        enable_cudnn=resolved_enable_cudnn(settings),
-        **resolved_fp32_precision(settings),
-        pipeline="experiment",
-    )
-    arm_worker_affinity(settings.data.loader.worker_affinity, run_device)
-
-    output_dir = f"experiments/results/{args.experiment}"
+    # The user's -O entries come last, so they win.
+    args.override = knobs + list(getattr(args, "override", None) or [])
+    args.resume = str(args.resume) if getattr(args, "resume", None) else None
+    args.dry_run = bool(getattr(args, "dry_run", False))
     logger.info(f"✅ Experiment '{args.experiment}'")
     logger.info(f"   Output dir : {output_dir}")
     logger.info(f"   Max epochs : {args.max_epochs}")
     logger.info(f"   Ckpt every : {args.checkpoint_interval} epoch(s)")
-
-    # 4. Run training pipeline (the live path used by ``train``; lazy heavy
-    #    import — see the module-top note).
-    from spectramr.pipelines import run_training_pipeline
-
-    resume_path = str(args.resume) if getattr(args, "resume", None) else None
-    try:
-        result = run_training_pipeline(
-            settings,
-            device=args.device,
-            resume_path=resume_path,
-            allow_status=getattr(args, "allow_status", None),
-            validate_only=bool(getattr(args, "validate_only", False)),
-        )
-        logger.info(f"Experiment completed: {result}")
-        if not (isinstance(result, dict) and result.get("success") is True):
-            reason = result.get("error", "unknown") if isinstance(result, dict) else result
-            logger.error(f"Experiment pipeline reported failure: {reason}")
-            sys.exit(1)
-    except Exception as e:
-        logger.exception("Experiment failed")
-        logger.error(f"Experiment failed: {e}")
-        sys.exit(1)
+    __common_train_setup(args)
 
 
 def main() -> None:

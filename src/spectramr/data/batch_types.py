@@ -463,6 +463,11 @@ class TargetlessSampleError(ValueError):
 HOST_KEYS: frozenset[str] = frozenset({"has_target", "file_id", "slice_index"})
 
 
+#: Answers that only some training items have; a mixed run's batch names them in ``available``
+#: (answer to whether this batch carries it), and a loss that needs an absent one is left out.
+ANSWER_KEYS: tuple[str, ...] = ("lesion_mask",)
+
+
 def reject_targetless_samples(batch: Any, *, strategy: str) -> None:
     """Raise when a supervised step is handed samples that have no target.
 

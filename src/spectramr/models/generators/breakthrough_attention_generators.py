@@ -28,15 +28,20 @@ parent proposal document
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 import torch.nn as nn
 
 from spectramr.models.blocks.bloch_lrs_attention import BlochLRSAttention
+from spectramr.models.blocks.double_conv import gn_double_conv
 from spectramr.models.blocks.lanczos_attention import KrylovLanczosAttention
 from spectramr.models.blocks.mps_attention import MatrixProductStateAttention
 from spectramr.models.blocks.tjl_hash_attention import TJLHashAttention
 from spectramr.models.blocks.toeplitz_attention import ToeplitzSpectralAttention
 from spectramr.models.registry import register_model
+
+_ACT = partial(nn.SiLU, inplace=True)
 
 __all__ = [
     "BlochLRSAttentionUNet",
@@ -50,17 +55,6 @@ _BOTTLENECK_HW: int = 32
 _BOTTLENECK_DIM: int = 32
 
 
-def _conv_block(in_c: int, out_c: int) -> nn.Sequential:
-    return nn.Sequential(
-        nn.Conv2d(in_c, out_c, kernel_size=3, padding=1),
-        nn.GroupNorm(num_groups=min(8, out_c), num_channels=out_c),
-        nn.SiLU(inplace=True),
-        nn.Conv2d(out_c, out_c, kernel_size=3, padding=1),
-        nn.GroupNorm(num_groups=min(8, out_c), num_channels=out_c),
-        nn.SiLU(inplace=True),
-    )
-
-
 class _AttentionBottleneckUNet(nn.Module):
     """Shared U-Net scaffold; subclasses inject one attention block."""
 
@@ -68,10 +62,10 @@ class _AttentionBottleneckUNet(nn.Module):
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.encoder_1 = _conv_block(in_channels, 16)
-        self.encoder_2 = _conv_block(16, _BOTTLENECK_DIM)
-        self.decoder_2 = _conv_block(_BOTTLENECK_DIM, 16)
-        self.decoder_1 = _conv_block(16 + 16, 16)
+        self.encoder_1 = gn_double_conv(in_channels, 16, _ACT)
+        self.encoder_2 = gn_double_conv(16, _BOTTLENECK_DIM, _ACT)
+        self.decoder_2 = gn_double_conv(_BOTTLENECK_DIM, 16, _ACT)
+        self.decoder_1 = gn_double_conv(16 + 16, 16, _ACT)
         self.head = nn.Conv2d(16, out_channels, kernel_size=1)
         self.down = nn.AvgPool2d(2)
         self.up = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)

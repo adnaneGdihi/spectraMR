@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from spectramr.models.blocks.patch_projection import single_channel_projection
 from spectramr.models.losses.registry import register_loss
 
 from .base_loss import BaseLoss
@@ -160,25 +161,7 @@ class DINOv2PerceptualLoss(BaseLoss):
 
         # Create new projection layer for 1-channel input
         old_proj = patch_embed.proj
-        new_proj = nn.Conv2d(
-            1,  # Single channel input
-            old_proj.out_channels,
-            kernel_size=old_proj.kernel_size,
-            stride=old_proj.stride,
-            padding=old_proj.padding,
-            bias=old_proj.bias is not None,
-        )
-
-        # Initialize weights by replicating across channels
-        with torch.no_grad():
-            # Average the original 3-channel weights across input channels
-            new_weight = old_proj.weight.mean(dim=1, keepdim=True)
-            new_proj.weight.copy_(new_weight)
-            if old_proj.bias is not None and new_proj.bias is not None:
-                new_proj.bias.copy_(old_proj.bias)
-
-        # Replace the projection layer
-        patch_embed.proj = new_proj
+        patch_embed.proj = single_channel_projection(old_proj)
 
         logger.info(f"Adapted {self.model_name} for 1-channel medical input")
 

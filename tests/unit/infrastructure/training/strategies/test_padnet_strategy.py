@@ -145,9 +145,9 @@ def mock_env():
 @pytest.fixture
 def strategy(mock_env):
     """Instantiate PaDNetTrainingStrategy (NEW API - env only)."""
-    # Patch PhysicsInformedLoss to avoid complex init
+    # Patch the registry build to avoid complex init
     with patch(
-        "spectramr.infrastructure.training.strategies.padnet_strategy.PhysicsInformedLoss"
+        "spectramr.infrastructure.training.strategies.padnet_strategy.create_loss"
     ) as MockLoss:
         MockLoss.return_value.return_value = {
             "total": torch.tensor(1.0),
@@ -250,11 +250,12 @@ def test_the_physics_loss_takes_its_weights_from_the_table(mock_env):
     from spectramr.models.losses.static_weight import static_loss_weight
 
     with patch(
-        "spectramr.infrastructure.training.strategies.padnet_strategy.PhysicsInformedLoss"
+        "spectramr.infrastructure.training.strategies.padnet_strategy.create_loss"
     ) as mock_loss:
         strategy = PaDNetTrainingStrategy(env=mock_env)
     table = strategy._weight_table
     mock_loss.assert_called_once_with(
+        "physics_informed",
         lambda_l2=static_loss_weight(table, "lambda_padnet_l2"),
         lambda_dc=static_loss_weight(table, "lambda_padnet_dc"),
         lambda_reg=static_loss_weight(table, "lambda_padnet_reg"),
@@ -269,3 +270,14 @@ def test_the_logged_terms_are_the_physics_losses_own(strategy):
     assert out["g_total_loss"] is terms["total"]
     assert out["g_loss_mse"] is terms["l2_image"]
     assert out["g_loss_reg"] is terms["regularization"]
+
+
+def test_the_step_is_declared_to_the_engine() -> None:
+    from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+        compute_step_losses,
+    )
+    from spectramr.infrastructure.training.strategies.padnet_strategy import (
+        PaDNetTrainingStrategy,
+    )
+
+    assert PaDNetTrainingStrategy._compute_losses_impl is compute_step_losses

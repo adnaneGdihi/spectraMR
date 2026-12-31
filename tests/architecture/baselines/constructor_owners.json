@@ -4,8 +4,6 @@
     "training_settings": {
       "src/spectramr/cli/commands/report.py": 1,
       "src/spectramr/cli/profile_cli.py": 1,
-      "src/spectramr/config/presets/cli.py": 2,
-      "src/spectramr/config/presets/preset.py": 1,
       "src/spectramr/pipelines/ablation.py": 2,
       "src/spectramr/pipelines/distributed.py": 1
     },

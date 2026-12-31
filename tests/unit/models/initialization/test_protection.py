@@ -73,10 +73,8 @@ def test_a_type_declaration_covers_subclasses_and_needs_a_reason() -> None:
 @pytest.mark.parametrize(
     "path",
     [
-        "spectramr.models.generators.vae_generator.VAEEncoder",
         "spectramr.models.generators.mamba_unet.MambaLayer2D",
         "spectramr.models.generators.dummy_generator.DummyGenerator",
-        "spectramr.models.gans.swin_transformer_kan.KANFeedForward",
         "spectramr.models.vae.wavelet_kan_encoder.WaveletKANEncoder",
         "spectramr.models.specialized.fusion_2d_sr_bundle.ConcatFusionBlock",
     ],

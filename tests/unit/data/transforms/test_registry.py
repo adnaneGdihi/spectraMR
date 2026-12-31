@@ -13,6 +13,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from spectramr.data.chain.chain_plan import build_transform_chain
@@ -134,6 +135,14 @@ _BUILD_KWARGS: dict[str, dict] = {
         "phase_encode_axis": -2,
         "input_domain": "image",
     },
+    "target_scanner": {
+        "protocol": "hyperfine_rc8_axial",
+        "tissue_contrast": "keep",
+        "slice_mm": 5.0,
+        "source_contrasts": ["T1"],
+    },
+    "slice_timing_correction": {"times": "sidecar"},
+    "spatial_smoothing": {"fwhm_mm": 6.0},
     "mrf_spiral_trajectory_sim": {
         "schedule": "golden_angle",
         "n_timepoints": 8,
@@ -151,6 +160,17 @@ _MOUNTED_BY_A_KNOB: dict[str, str] = {
     "coil_subset": "mounted by data.coils.eval_keep",
     "coil_whitening": "mounted by data.coils.whitening",
 }
+
+
+def _template() -> str:
+    from tests.utils import nifti_fixture as nii
+
+    path = Path(tempfile.mkdtemp()) / "template.nii"
+    nii.save(nii.Nifti1Image(np.ones((8, 8, 8), np.float32), np.diag([2.0, 2, 2, 1])), str(path))
+    return str(path)
+
+
+_BUILD_KWARGS["normalise_to_template"] = {"template": _template()}
 
 
 def _is_built_class(t, name):
@@ -310,6 +330,15 @@ class TestEveryRegisteredTransformReachesBothChains:
         cfg = DataConfigStub(
             processing=DataProcessingConfigSchema(transforms=[{"name": name, "kwargs": kwargs}])
         )
+        if name == "canonical_orientation":  # served where an item carries its file's affine
+            cfg.dataset_type = "nifti"
+        if name == "diffusion_motion_correction":
+            # It turns the gradient directions, so a config must have them read.
+            from spectramr.config.schemas.data import AcquisitionMetadataConfigSchema
+
+            cfg.acquisition_metadata = AcquisitionMetadataConfigSchema(
+                enabled=True, source="yaml_inline", fields=["b_value", "bvec"], strict=False
+            )
         if blocks:
             from types import SimpleNamespace
 
@@ -319,7 +348,8 @@ class TestEveryRegisteredTransformReachesBothChains:
             # A data sub-block (``acquisition``) sits on the data config; run blocks beside it.
             run_blocks = {"mrf", "run"}
             for block in set(blocks) - run_blocks:
-                setattr(cfg, block, SimpleNamespace(**blocks[block]))
+                declared = {**vars(getattr(cfg, block, SimpleNamespace())), **blocks[block]}
+                setattr(cfg, block, SimpleNamespace(**declared))
             cfg = _DataWithRunBlocks(
                 cfg,
                 undersampling=None,

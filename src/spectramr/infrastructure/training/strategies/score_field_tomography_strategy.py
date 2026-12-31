@@ -15,6 +15,7 @@ hooks for the dual-head loss.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import torch
@@ -27,15 +28,24 @@ from spectramr.infrastructure.builders.leaf.adapter_builders import (
 )
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.hermitian import (
-    enforce_hermitian,
     hermitian_gaussian_noise,
 )
 from spectramr.infrastructure.physics.sampling import (
     MaskGenerator,
 )
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
 from spectramr.infrastructure.training.strategies.rng_streams import validation_seed
+from spectramr.infrastructure.training.strategies.score_field_tomography_step import own_terms
 from spectramr.infrastructure.training.strategies.score_field_undersampling import (
     undersampling_record,
 )
@@ -54,7 +64,7 @@ def _as_interleaved(x: torch.Tensor) -> torch.Tensor:
     return complex_to_interleaved(x) if torch.is_complex(x) else x
 
 
-class ScoreFieldTomographyStrategy(BaseTrainingStrategy):
+class ScoreFieldTomographyStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Joint (x, c) denoising score matching with k-space Hermitian noise."""
 
     validation_skips_input_preparation = (
@@ -77,8 +87,13 @@ class ScoreFieldTomographyStrategy(BaseTrainingStrategy):
     #: The one reconstruction sampler this strategy validates with.
     validation_sampler: str = "annealed_langevin_dc"
 
-    #: The objective is the sigma^2-weighted joint (x, c) score-matching loss, which no
-    #: registered loss computes; no declared loss is inline and none is folded.
+    #: The objective is the sigma^2-weighted joint (x, c) score matching;
+    #: no other declared loss is read.
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "score_matching": "image_losses",
+        "conditional_score_matching": "image_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"score_matching", "conditional_score_matching"})
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
 
@@ -116,20 +131,16 @@ class ScoreFieldTomographyStrategy(BaseTrainingStrategy):
         u = torch.rand(n, device=device)
         return (log_lo + u * (log_hi - log_lo)).exp()
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch
-        x_clean = _as_interleaved(target_batch)
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return own_terms(self)
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        x_clean = _as_interleaved(step.target_batch)
         b = x_clean.shape[0]
         device = x_clean.device
         if self._dim_x is None:
             self._dim_x = int(x_clean[0].numel())
-        c_clean = self._resolve_condition(kwargs.get("batch"), x_clean)
+        c_clean = self._resolve_condition(step.batch, x_clean)
         sigma = self._sample_sigma(b, device)
         # Image-domain noise (real); k-space Hermitian-Gaussian noise is
         # used when the model's input_domain is kspace (see TODO marker
@@ -144,24 +155,23 @@ class ScoreFieldTomographyStrategy(BaseTrainingStrategy):
             {"x_noisy": x_noisy, "c_noisy": c_noisy, "sigma": sigma},
             extra={"model_input_key": "x_noisy"},
         )
-        s_x, s_c = self.generator_model(x_noisy, sigma, c_noisy)
-        target_score_x = -eps / sigma.view(-1, 1, 1, 1)
-        target_score_c = -eps_c / sigma.view(-1, 1)
-        lam = sigma.view(-1, 1, 1, 1) ** 2
-        mu = (sigma.view(-1, 1) ** 2) * (self.cond_dim / max(self._dim_x, 1))
-        loss_x = (lam * (s_x - target_score_x) ** 2).mean()
-        loss_c = (mu * (s_c - target_score_c) ** 2).mean()
-        # Hermitian-residual check used at integration-test time (Phase 0/3 interlock).
-        with torch.no_grad():
-            k = fft2c(x_noisy)
-            herm_residual = (k - enforce_hermitian(k)).abs().mean()
-        total = loss_x + loss_c
-        return {
-            "g_total_loss": total,
-            "score_field_loss_x": loss_x.detach(),
-            "score_field_loss_c": loss_c.detach(),
-            "score_field_herm_residual": herm_residual,
-        }
+        return PreparedInputs(
+            x_noisy,
+            batch_context={
+                "sigma": sigma,
+                "c_noisy": c_noisy,
+                "target": -eps / sigma.view(-1, 1, 1, 1),
+                "score_c": -eps_c / sigma.view(-1, 1),
+            },
+        )
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        s_x, s_c = self.generator_model(
+            prepared.model_input,
+            prepared.batch_context["sigma"],
+            prepared.batch_context["c_noisy"],
+        )
+        return Prediction(s_x, intermediates=[s_c])
 
     def _resolve_condition(self, batch: Any, x: torch.Tensor) -> torch.Tensor:
         """The acquisition vector ``c`` published on the batch.

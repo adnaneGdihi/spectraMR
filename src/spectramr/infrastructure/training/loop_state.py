@@ -57,8 +57,8 @@ class LoopState:
     final_iteration: int | None = None
 
 
-def resolve_loop_iteration(strategy: object) -> int:
-    """Return the live global training iteration from a strategy's seam.
+def resolve_loop_iteration(strategy: object, given: int | None = None) -> int:
+    """Return the live global training iteration from a strategy's seam, or ``given``.
 
     The SSOT replacement for the frozen, perpetually-zero ``self.env.step``
     (pitfall #16): the training loop advances ``strategy.loop_state.iteration``
@@ -66,6 +66,8 @@ def resolve_loop_iteration(strategy: object) -> int:
     ``loop_state`` raises: an assumed 0 pins every warm-up at its start. A caller with
     no loop (audit- or declare-time) passes an explicit iteration instead.
     """
+    if given is not None:
+        return int(given)
     loop_state = getattr(strategy, "loop_state", None)
     if loop_state is None:
         raise AttributeError(

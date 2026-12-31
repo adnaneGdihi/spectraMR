@@ -29,12 +29,20 @@ import types
 
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies import ib_vf_strategy
+from spectramr.infrastructure.training.strategies.engine import Prediction, PreparedInputs
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    FoldedImageLosses,
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term, graded_loss
 from spectramr.infrastructure.training.strategies.ib_vf_strategy import (
     IBVFTrainingStrategy,
 )
 from spectramr.models.encoders.nav_encoder_1d import NavEncoder1D
 from spectramr.models.losses.infonce_critic import InfoNCECritic
+from tests.utils.weight_table_stub import weight_table
 
 
 def _env_with_opt() -> types.SimpleNamespace:
@@ -99,24 +107,27 @@ class TestIBVFObjectiveWired:
             s, "_ib_features", lambda target_complex, batch=None: (z_m, theta_hat, anatomy)
         )
 
-        base_total = torch.tensor(2.0, requires_grad=True)
-
-        def _fake_parent(self, *, input_batch, target_batch, epoch, **kwargs):
-            return {"g_total_loss": base_total, "loss_l1": torch.tensor(2.0)}
-
-        monkeypatch.setattr(
-            ib_vf_strategy.ConcreteVirtualFiducialStrategy,
-            "_compute_losses_impl",
-            _fake_parent,
-        )
+        vf = ib_vf_strategy.ConcreteVirtualFiducialStrategy
+        parts = {
+            "_step_inputs": lambda self, step: PreparedInputs(
+                step.target_batch, batch_context={"target": step.target_batch}
+            ),
+            "_step_prediction": lambda self, prepared: Prediction(prepared.model_input + 1.0),
+            "_step_pair": InlineObjectiveMixin._step_pair,
+            "_step_computer": lambda self, terms: (FoldedImageLosses(weight_table({}), {}), {}),
+            "_own_terms": lambda self: (Term("loss_l1", graded_loss("l1"), 1.0),),
+            "_step_reporters": lambda self: (),
+        }
+        for name, part in parts.items():
+            monkeypatch.setattr(vf, name, part)
+        s.loop_state = LoopState()
 
         target = torch.randn(b, 2, 8, 8)
         out = s._compute_losses_impl(input_batch=None, target_batch=target, epoch=0)
 
         # IB term entered the dict and was folded into the total.
         assert "loss_ib" in out, "IB loss component never reached the loss dict"
-        assert "g_total_loss" in out
-        assert out["g_total_loss"] is not base_total, "total was not augmented"
+        torch.testing.assert_close(out["g_total_loss"], out["loss_l1"] + out["loss_ib"])
         assert out["g_total_loss"].requires_grad
 
         # The augmented total carries a gradient back to the critic params,

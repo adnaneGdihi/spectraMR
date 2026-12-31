@@ -17,9 +17,15 @@ from pathlib import Path
 from typing import Any
 
 from spectramr.core.run_artifacts import FINAL_EVAL_JSON, SAMPLER_SWEEP_JSON, TEST_SUBDIR
+from spectramr.core.seeding import run_seed
 from spectramr.core.topology import resolve_world_size
+from spectramr.data.index.paired_partition import declares_twin_heldout
 from spectramr.data.plane.writers.kspace_export import KSPACE_EXPORT_SUBDIR, KSpaceVolumeExporter
-from spectramr.infrastructure.builders.directors.test_split import declares_test_set
+from spectramr.data.plane.writers.session_export import SESSION_OUTPUTS_SUBDIR, SessionOutputWriter
+from spectramr.infrastructure.builders.directors.test_split import (
+    declares_test_set,
+    measured_test_sessions,
+)
 from spectramr.infrastructure.reporting.test_split.degradation_guard import DegradationGuard
 from spectramr.infrastructure.reporting.test_split.slice_writer import (
     SLICES_SUBDIR,
@@ -90,15 +96,27 @@ def run_test_pass(
         exporter = KSpaceVolumeExporter(out_dir / KSPACE_EXPORT_SUBDIR, _export_provenance(config))
         strategy._test_kspace_exporter = exporter
     variance_writer = attach_variance_writer(config, strategy, out_dir) if write else None
+    session = None
+    if write and getattr(strategy, "exports_session_outputs", False):
+        shutil.rmtree(out_dir / SESSION_OUTPUTS_SUBDIR, ignore_errors=True)
+        stamp = {
+            "model_type": config.model.model_type,
+            "weights": weights,
+            "iteration": int(iteration),
+            "seed": int(run_seed()),
+        }
+        session = SessionOutputWriter(out_dir / SESSION_OUTPUTS_SUBDIR, stamp)
+        strategy._test_session_writer = session
     saliency = _line_saliency_recorder(config, strategy)
     if saliency is not None:
         saliency.bind(strategy)
     try:
-        with _report_sinks_detached(strategy):
+        with report_sinks_detached(strategy):
             metrics = loop.evaluate(iteration=iteration, epoch=0, csv_file=csv_file, split="test")
     finally:
         strategy._test_slice_writer = None
         strategy._test_variance_writer = None
+        strategy._test_session_writer = None
         if saliency is not None:
             saliency.unbind(strategy)
         if exporter is not None:
@@ -106,7 +124,7 @@ def run_test_pass(
 
     def sweep() -> None:
         # After the headline result is on disk, so a failing or cut-off grid cannot lose it.
-        with _report_sinks_detached(strategy):
+        with report_sinks_detached(strategy):
             run_sampler_sweep(
                 loop, strategy, config, Path(run_dir), out_dir, iteration=iteration,
                 weights=weights, weights_iteration=weights_iteration, write=write,
@@ -126,10 +144,7 @@ def run_test_pass(
     n_cases = max((len(v) for v in per_case.values() if isinstance(v, dict)), default=0)
     summary = {
         "split": "test",
-        "manifest": str(
-            config.data.source.test_index_path
-            or f"{config.data.source.paired_manifest_path} (config-owned test partition)"
-        ),
+        "manifest": _test_set_name(config),
         "n_cases": n_cases,
         "per_case": bool(per_case),
         "iteration": int(iteration),
@@ -145,6 +160,8 @@ def run_test_pass(
             "n": len(variance_writer.paths),
             "estimator": "population variance over ensemble_samples (Welford)",
         }
+    if session is not None and session.paths:
+        summary["session_outputs"] = {"dir": str(session.out_dir), "n": len(session.paths)}
     saliency_error = None
     if saliency is not None:
         summary["kspace_line_saliency"], saliency_error = _write_line_saliency(
@@ -183,10 +200,11 @@ def run_test_pass(
 
 
 @contextlib.contextmanager
-def _report_sinks_detached(strategy: Any) -> Iterator[None]:
+def report_sinks_detached(strategy: Any, *also: str) -> Iterator[None]:
     """The report's case sinks and the snapshot session are fed by the validation loop; a test
-    pass must not add to them (a test batch would be written as a ``val`` snapshot)."""
-    keys = ("_per_case_metric_sink", "_report_case_recorder", "snapshot_session")
+    pass must not add to them (a test batch would be written as a ``val`` snapshot). ``also``
+    names further sinks of the caller's pass."""
+    keys = ("_per_case_metric_sink", "_report_case_recorder", "snapshot_session", *also)
     sinks = {k: getattr(strategy, k, None) for k in keys}
     for key, sink in sinks.items():
         if sink is not None:
@@ -197,6 +215,18 @@ def _report_sinks_detached(strategy: Any) -> Iterator[None]:
         for key, sink in sinks.items():
             if sink is not None:
                 setattr(strategy, key, sink)
+
+
+def _test_set_name(config: Any) -> str:
+    """How ``test_metrics.json`` names what was scored."""
+    if measured := measured_test_sessions(config):
+        return f"measured sessions {measured}"
+    if declares_twin_heldout(config.data):
+        return "SIMULATED held-out patients of data.scanner_twin"
+    source = config.data.source
+    return str(
+        source.test_index_path or f"{source.paired_manifest_path} (config-owned test partition)"
+    )
 
 
 def _exports_kspace(config: Any) -> bool:
@@ -258,5 +288,6 @@ def _export_provenance(config: Any) -> dict[str, Any]:
 
 __all__ = [
     "refuse_kspace_export_at_launch",
+    "report_sinks_detached",
     "run_test_pass",
 ]

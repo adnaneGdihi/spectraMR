@@ -48,8 +48,9 @@ from spectramr.config.schemas.training.hamiltonian_acquisition import (
 )
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.builders.leaf.adapter_builders import apply_pre_loss_target
-from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.physics.fft_ops import centred_freqs, fft2c, ifft2c
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.mixins.kspace import KspaceMixin
 from spectramr.infrastructure.training.strategies.mixins.reconstruction import (
@@ -60,6 +61,7 @@ from spectramr.infrastructure.training.strategies.virtual_fiducial_strategy impo
     bind_builder_losses,
     declared_domain_losses,
 )
+from spectramr.infrastructure.training.utils.metric_data_range import registered_psnr
 
 # Importing the acquisition losses here triggers their ``@register_loss``
 # decorators so ``create_loss("hamiltonian_energy_conservation")`` /
@@ -74,12 +76,20 @@ from spectramr.models.losses.acquisition_losses import (  # noqa: F401
     GradientHardwareComplianceLoss,
     HamiltonianEnergyConservationLoss,
 )
+from spectramr.models.losses.computers.base import LossOutput
 from spectramr.models.losses.registry import create_loss
+
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin, ObjectiveComputer
+from .engine.protocols import DeclaredLossComputer
+from .engine.terms import Term
 
 logger = logging.getLogger(__name__)
 
 
-class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, ReconstructionMixin):
+class HamiltonianAcquisitionStrategy(
+    InlineObjectiveMixin, BaseTrainingStrategy, KspaceMixin, ReconstructionMixin
+):
     """Joint trajectory-potential + reconstruction-surrogate training strategy."""
 
     validation_skips_input_preparation = (
@@ -290,9 +300,8 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
         device = k_traj.device
         # Flatten all shots/steps into a single sample set.
         pts = k_traj[..., :2].reshape(-1, 2)  # [N, 2]
-        # Grid coordinates in normalised k-space [-0.5, 0.5].
-        gy = torch.linspace(-0.5, 0.5, h, device=device, dtype=k_traj.dtype)
-        gx = torch.linspace(-0.5, 0.5, w, device=device, dtype=k_traj.dtype)
+        gy = centred_freqs(h, device, k_traj.dtype)
+        gx = centred_freqs(w, device, k_traj.dtype)
         grid_y, grid_x = torch.meshgrid(gy, gx, indexing="ij")  # [H, W]
         grid = torch.stack([grid_y, grid_x], dim=-1).reshape(-1, 2)  # [H*W, 2]
 
@@ -310,24 +319,20 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
         return cov.reshape(1, 1, h, w)
 
     # ------------------------------------------------------------------
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Integrate trajectory, apply physics penalties + coverage-recon term."""
-        # 1. Integrate the trajectory from the generator (learnable V_theta).
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        return PreparedInputs(step.target_batch)  # the generator takes no image
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """Integrate the trajectory from the learnable V_theta."""
         traj = self.generator_model(return_energy=True)
-        k_traj = traj["k"]  # [S, T+1, d]
+        return Prediction(traj["k"], intermediates=[traj])
 
-        # 2. Physics penalties.
-        loss_energy = self.loss_energy(traj)
-        loss_hardware = self.loss_hardware(traj)
-
-        # 3. Reconstruction-fidelity surrogate (documented simplification).
-        target_img = self._to_image_magnitude(target_batch)  # [B,1,H,W]
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        """The reconstruction-fidelity surrogate (documented simplification)."""
+        k_traj = prediction.output  # [S, T+1, d]
+        target_img = self._to_image_magnitude(prepared.model_input)  # [B,1,H,W]
         h, w = target_img.shape[-2], target_img.shape[-1]
         weight = self._coverage_weight(k_traj, h, w)  # [1,1,H,W]
 
@@ -336,32 +341,47 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
 
         # Normalise both to a common peak for stable image losses.
         peak = target_img.amax().clamp_min(1e-8)
-        recon_n = recon / peak
-        target_n = target_img / peak
+        return LossInputs(pred=recon / peak, target=target_img / peak)
 
+    def _step_computer(
+        self, terms: tuple[LossTerm, ...]
+    ) -> tuple[DeclaredLossComputer, dict[str, Any]]:
+        return ObjectiveComputer(self, self._score_declared), {}
+
+    def _score_declared(self, pred: torch.Tensor, target: torch.Tensor, **_: Any) -> LossOutput:
+        """The declared image/complex losses on the surrogate, at their live weights."""
         if self._bound_losses is None:
             self._bound_losses = bind_builder_losses(
                 getattr(self.env, "losses", None), self._recon_entries, type(self).__name__
             )
         iteration = resolve_loop_iteration(self)
-        g_total = torch.zeros((), device=self.device)
-        loss_dict: dict[str, torch.Tensor] = {}
+        total = torch.zeros((), device=self.device)
+        components: dict[str, torch.Tensor] = {}
         for name, fn, _domain in self._bound_losses:
             wgt = self._get_loss_weight(name, iteration=iteration)
-            val = fn(recon_n, target_n)
-            g_total = g_total + wgt * val
-            loss_dict[f"loss_{name}"] = val.detach()
+            val = fn(pred, target)
+            total = total + wgt * val
+            components[f"loss_{name}"] = val.detach()
+        return LossOutput(total=total, components=components)
 
-        g_total = (
-            g_total
-            + self.ham_cfg.energy_conservation_weight * loss_energy
-            + self.ham_cfg.hardware_penalty_weight * loss_hardware
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """The two physics penalties on the integrated trajectory."""
+
+        def physics(loss: Any) -> Any:
+            return lambda ctx: loss(ctx.prediction.intermediates[0])
+
+        return (
+            Term(
+                "loss_hamiltonian_energy_conservation",
+                physics(self.loss_energy),
+                self.ham_cfg.energy_conservation_weight,
+            ),
+            Term(
+                "loss_gradient_hardware_compliance",
+                physics(self.loss_hardware),
+                self.ham_cfg.hardware_penalty_weight,
+            ),
         )
-
-        loss_dict["loss_hamiltonian_energy_conservation"] = loss_energy.detach()
-        loss_dict["loss_gradient_hardware_compliance"] = loss_hardware.detach()
-        loss_dict["g_total_loss"] = g_total
-        return loss_dict
 
     # ------------------------------------------------------------------
     def validation_step(
@@ -412,9 +432,7 @@ class HamiltonianAcquisitionStrategy(BaseTrainingStrategy, KspaceMixin, Reconstr
             peak = target_img.amax().clamp_min(1e-8)
             recon_n = recon / peak
             target_n = target_img / peak
-            mse = torch.nn.functional.mse_loss(recon_n, target_n)
-            data_range = (target_n.amax() - target_n.amin()).clamp_min(1e-8)
-            psnr = 10.0 * torch.log10(data_range**2 / (mse + 1e-10))
+            psnr = registered_psnr(self.config, recon_n, target_n, default_range=1.0)
 
             # k-space coverage fraction as a trajectory-efficiency proxy.
             coverage = (weight > 0.5).float().mean()

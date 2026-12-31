@@ -335,3 +335,27 @@ def test_the_loss_converts_a_kspace_loader_target_itself() -> None:
 
     assert ConcreteDistillationStrategy.converts_loader_target(cfg("svd"))
     assert not ConcreteDistillationStrategy.converts_loader_target(cfg("rss_image"))
+
+
+def test_the_blind_student_is_pulled_towards_a_teacher_fed_at_its_training_scale() -> None:
+    from spectramr.models.generators.cross_attention_oracle import CrossAttentionOracleUNet
+
+    s = _strategy_for_losses(iteration=101)
+    kwargs = {"features": [8, 16], "embedding_dim": 32, "num_heads": 4}
+    s.env.generator = CrossAttentionOracleUNet(**kwargs)  # ty: ignore[invalid-argument-type]
+    s._lambda_distill = s._declared_weights["distill"] = 1.0
+    s._loss_weight_table = weight_table(s._declared_weights)
+    teacher, seen = CrossAttentionOracleUNet(**kwargs), []  # ty: ignore[invalid-argument-type]
+
+    def record(x, **kw):
+        seen.append(x)
+        return teacher(x, **kw)
+
+    s._teacher = record
+    target = 1e-3 * torch.complex(torch.rand(2, 1, 16, 16), torch.rand(2, 1, 16, 16))
+    out = s._compute_losses_impl(target, target, epoch=0)
+    assert out["loss_distill"] > 0
+    out["g_total_loss"].backward()
+    assert s.generator_model.token_proj.weight.grad.abs().sum() > 0
+    real_stacked = torch.cat([target.real, target.imag], dim=1)
+    assert torch.allclose(seen[0], real_stacked / target.abs().max())

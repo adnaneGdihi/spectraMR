@@ -11,13 +11,13 @@ import yaml
 from spectramr.config.io import load_yaml_strict
 
 
-def is_operation_yaml(config_path: str) -> bool:
-    """True when the YAML's top level declares ``operation:`` (a checkpoint operation, not a training arm)."""
+def top_level_keys(config_path: str) -> frozenset[str]:
+    """The keys of the YAML's top level; none where it does not parse, which its own load reports."""
     try:
         raw = load_yaml_strict(Path(config_path).read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError):
-        return False
-    return isinstance(raw, dict) and "operation" in raw
+        return frozenset()
+    return frozenset(raw) if isinstance(raw, dict) else frozenset()
 
 
 def _phys_residual_probe(block: Any, settings: Any, device: str) -> Any:

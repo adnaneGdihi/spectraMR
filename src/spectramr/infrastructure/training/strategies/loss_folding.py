@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from spectramr.infrastructure.training.strategies.required_losses import required_losses_for
 from spectramr.models.losses.weights import (
     LossWeightTable,
     build_loss_weight_table,
@@ -64,13 +65,28 @@ def declared_inline_losses(cls: type) -> frozenset[str] | None:
     Walks the MRO and returns the first declaration found in a class's OWN
     ``__dict__`` (``None`` values are "undeclared" and skipped). The fold skips
     exactly this set and the loss-ownership witness reads exactly this set, so a
-    name the strategy neither computes nor folds cannot pass the audit.
+    name the strategy neither computes nor folds cannot pass the audit. A strategy
+    computes its ``required_losses`` itself, so they belong to the set.
     """
     for klass in cls.__mro__:
         declared = klass.__dict__.get("inline_losses")
         if declared is not None:
-            return frozenset(canonical_loss_name(n) for n in declared)
+            required = required_losses_for(cls, None)
+            return frozenset(canonical_loss_name(n) for n in (*declared, *required))
     return None
+
+
+def inline_losses_for(cls: type, settings: Any) -> frozenset[str] | None:
+    """:func:`declared_inline_losses` plus what ``cls`` computes inline under this config.
+
+    A strategy whose objective depends on a knob declares it through a
+    ``config_required_losses(settings)`` classmethod: a class-level entry would pass an arm
+    that declares the loss under a setting where nothing reads it.
+    """
+    declared = declared_inline_losses(cls)
+    if declared is None:
+        return None
+    return declared | required_losses_for(cls, settings).keys()
 
 
 def fold_skip_set(cls: type) -> frozenset[str]:
@@ -108,11 +124,13 @@ def declares_inline_objective(cls: type) -> bool:
     strategy asserting both owns its whole objective, so a builder that produced
     nothing has not failed. Either reader returning None leaves the strategy
     UNDECLARED and therefore not exempt -- silence is not a claim of ownership
-    (#1918), which is the distinction ``LossBuilder.validate()`` rests on.
+    (#1918), which is the distinction ``LossBuilder.validate()`` rests on. A strategy with
+    ``required_losses`` always has an objective, and the builder makes none of them.
     """
     return declared_inline_losses(cls) is not None and (
         declared_folds_image_losses(cls) is False
         or bool(getattr(cls, "empty_loss_stack_is_design", False))
+        or bool(required_losses_for(cls, None))
     )
 
 
@@ -120,14 +138,24 @@ def declares_inline_objective(cls: type) -> bool:
 LOSS_LISTS: tuple[str, ...] = ("image_losses", "kspace_losses", "complex_losses", "latent_losses")
 
 # The methods whose override replaces the code a folded_loss_lists declaration describes.
-_LOSS_CODE = ("_compute_losses_impl", "train_step")
+#: The methods of the shared step; a class that redefines one does not run the plain step.
+STEP_HOOKS = ("_compute_losses_impl", "_plan_step", "_step_engine")
+#: The parts a strategy with its own objective gives the step engine (``InlineObjectiveMixin``).
+STEP_PARTS = (
+    "_own_terms",
+    "_step_inputs",
+    "_step_prediction",
+    "_step_pair",
+    "_step_computer",
+)
+_LOSS_CODE = (*STEP_HOOKS, "train_step")
 
 
 def declared_folded_loss_lists(cls: type) -> frozenset[str] | None:
     """The nearest ``folded_loss_lists`` declaration along the MRO, or None.
 
     A declaration describes the loss code of the class that makes it, so a class that
-    overrides ``_compute_losses_impl`` or ``train_step`` below it without declaring
+    overrides a ``_LOSS_CODE`` method below it without declaring
     again is undeclared, not an heir to a claim about code it replaced.
 
     Raises:

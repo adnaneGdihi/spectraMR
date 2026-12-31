@@ -13,8 +13,8 @@ def test_batched_neighbour_read_matches_a_per_sample_gather() -> None:
     edge_index = knn_graph(pos, k=3)
     h_j = torch.stack([h[b][edge_index[b]] for b in range(3)])
     msg = torch.cat([h.unsqueeze(2).expand(-1, -1, 3, -1), h_j], dim=-1).reshape(-1, 8)
-    aggr = layer.kan_msg(msg).view(3, 12, 3, 4).sum(dim=2)
-    expected = layer.kan_update(torch.cat([h, aggr], dim=-1).reshape(-1, 8)).view(3, 12, 4) + h
+    aggr = layer.kan_msg(torch.tanh(msg)).view(3, 12, 3, 4).sum(dim=2)
+    expected = layer.kan_update(torch.tanh(torch.cat([h, aggr], dim=-1).reshape(-1, 8))).view(3, 12, 4) + h
     torch.testing.assert_close(layer(h, pos, edge_index), expected)
 
 
@@ -31,3 +31,15 @@ def test_the_knn_graph_is_built_once_per_forward(monkeypatch) -> None:
     out = model(torch.randn(2, 16, 2), torch.randn(2, 16, 3))
     assert out.shape == (2, 16, 2)
     assert calls == [5]
+
+
+def test_stacked_layers_do_not_multiply_the_feature_scale() -> None:
+    """Unbounded inputs doubled the scale at each layer (0.6 to 21 over five)."""
+    torch.manual_seed(0)
+    pos = torch.randn(2, 64, 3)
+    h = torch.randn(2, 64, 32)
+    edge_index = knn_graph(pos, k=5)
+    with torch.no_grad():
+        for _ in range(5):
+            h = GraphKANLayer(32, 32, k=5)(h, pos, edge_index)
+    assert float(h.std()) < 5.0

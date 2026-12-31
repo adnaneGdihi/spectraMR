@@ -17,6 +17,8 @@ driving.
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -201,3 +203,42 @@ class TestGradientClippingIsPolicyOwned:
         _policy().clip_gradients(model, 1.0)
         total = torch.cat([model.weight.grad.flatten(), model.bias.grad.flatten()])
         assert total.norm().item() == pytest.approx(1.0, rel=1e-4)
+
+
+class TestOwnOptimizer:
+    """A module with its own optimizer steps under the plain policy, beside an engine."""
+
+    class _Engine(AMPPolicy):
+        owns_gradient_accumulation = True
+        owns_zero_grad = True
+
+        def backward_and_step(self, loss, optimizer, **kw):
+            raise KeyError("the engine does not know this optimizer")
+
+    def _executor(self, accumulation: int) -> StepExecutor:
+        helper = _Helper()
+        helper.get_autocast_context = contextlib.nullcontext
+        executor = StepExecutor(helper, _policy(), gradient_accumulation_steps=accumulation)
+        executor.adopt_step_policy(self._Engine(max_grad_norm=1.0))
+        return executor
+
+    @staticmethod
+    def _config(own: bool) -> dict:
+        head = torch.nn.Linear(2, 1)
+        step = {
+            "optimizer": torch.optim.SGD(head.parameters(), lr=0.1), "model": head,
+            "closure": lambda: head(torch.ones(1, 2)).sum(), "name": "policy",
+        }  # fmt: skip
+        return step | ({"own_optimizer": True} if own else {})
+
+    def test_it_is_stepped_and_the_engine_is_not_asked(self) -> None:
+        config = self._config(own=True)
+        before = config["model"].weight.detach().clone()
+        self._executor(1).execute_step([config], epoch=0, model_type="m", global_step=0)
+        assert not torch.equal(config["model"].weight, before)
+        with pytest.raises(KeyError):
+            self._executor(1).execute_step([self._config(False)], epoch=0, model_type="m", global_step=0)
+
+    def test_an_engine_that_accumulates_is_refused_by_name(self) -> None:
+        with pytest.raises(ValueError, match=r"'policy'.*accumulation_steps: 1"):
+            self._executor(2).execute_step([self._config(True)], epoch=0, model_type="m", global_step=0)

@@ -4,8 +4,6 @@ Trains a :class:`MonotoneFieldOrderedGenerator` to render the target image at it
 via an L1 reconstruction loss, with an optional soft monotonicity penalty. The
 field-monotonicity itself is STRUCTURAL (the model's softplus cumulative-residual head),
 so the one-knob ablation lives on the model (``model_kwargs.enforce_monotone``).
-
-Pure helper :func:`compute_monotone_field_loss` holds the testable loss math.
 """
 
 from __future__ import annotations
@@ -14,46 +12,17 @@ from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.elementary import shared_loss
+
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
+from .engine.terms import Term, graded_loss
 from .reconstruction import ReconstructionTrainingStrategy
 
 
-def compute_monotone_field_loss(
-    model: Any,
-    batch: dict[str, Any],
-    *,
-    lambda_l1: float = 1.0,
-    lambda_monotone: float = 0.0,
-) -> dict[str, torch.Tensor]:
-    """L1 render loss + optional soft monotonicity penalty across the field axis."""
-    x = batch["input"]
-    y = batch["target"]
-    b_t = batch["field_strength_target"].reshape(-1).float()
-    pred = model(x, field_strength=b_t)
-    loss_l1 = F.l1_loss(pred, y)
-    total = lambda_l1 * loss_l1
-    out: dict[str, torch.Tensor] = {"loss_l1": loss_l1}
-    if lambda_monotone > 0.0:
-        # Penalise field-inversion: rendering at a HIGHER field must not be smaller.
-        # (Belt-and-suspenders; the softplus head already guarantees it structurally.)
-        # Cap b_hi at the model's trained field range (10**tau_max) — NOT a hardcoded
-        # literal — so the probe stays inside the bases' support for any field range.
-        anchors = getattr(model, "anchors", None)
-        ceiling = 10.0 ** float(anchors.max()) if anchors is not None else 7.0
-        b_hi = (b_t * 1.5).clamp_max(ceiling)
-        pred_hi = model(x, field_strength=b_hi)
-        loss_mono = torch.mean(F.relu(pred - pred_hi))
-        total = total + lambda_monotone * loss_mono
-        out["loss_monotone"] = loss_mono
-    out["loss_total"] = total
-    # Grad-carrying pair for the loss-SSOT seam (popped in _compute_losses_impl).
-    out["prediction"] = pred
-    out["target_image"] = y
-    return out
-
-
-class MonotoneFieldStrategy(ReconstructionTrainingStrategy):
+class MonotoneFieldStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train the monotone field-ordered generator (B-2.6)."""
 
     reads_raw_batch_target = True
@@ -62,7 +31,7 @@ class MonotoneFieldStrategy(ReconstructionTrainingStrategy):
         ReconstructionTrainingStrategy.capabilities, paradigm="monotone_field", workflows=None
     )
 
-    #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
+    #: The step engine folds the other declared image entries.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
@@ -71,41 +40,46 @@ class MonotoneFieldStrategy(ReconstructionTrainingStrategy):
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
         cfg = getattr(self.config.training, "monotone_field", None)
-        self._mf_lambda_l1 = self._declared_inline_l1_weight()
+        self._declared_inline_l1_weight()  # raises when losses.image_losses declares no l1
         self._mf_lambda_monotone = (
             float(getattr(cfg, "lambda_monotone", 0.0)) if cfg is not None else 0.0
         )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "MonotoneFieldStrategy requires a mapping batch (dict/TrainingBatch) from the mrixfields "
-                f"dataset; got {type(batch)!r}."
-            )
-        out = compute_monotone_field_loss(
-            self.env.generator,
-            batch,
-            lambda_l1=self._live_loss_weight("l1"),
-            lambda_monotone=getattr(self, "_mf_lambda_monotone", 0.0),
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        own: list[LossTerm] = [Term("loss_l1", graded_loss("l1"), "l1")]
+        if self._mf_lambda_monotone > 0.0:
+            own.append(Term("loss_monotone", self._monotone_loss, self._mf_lambda_monotone))
+        return tuple(own)
+
+    @staticmethod
+    def _monotone_loss(ctx: StepContext) -> torch.Tensor:
+        """Penalise field inversion: rendering at a higher field must not be smaller.
+
+        Belt-and-suspenders; the softplus head already guarantees it structurally.
+        """
+        return shared_loss("one_sided_hinge")(ctx.graded.pred, ctx.prediction.intermediates[0])
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
+        b_t = batch["field_strength_target"].reshape(-1).float()
+        return PreparedInputs(
+            model_input=batch["input"],
+            forward_kwargs={"field_strength": b_t},
+            batch_context={"target": batch["target"]},
         )
-        # Loss-SSOT seam: fold declarative image losses (hfen/ms_ssim) onto the inline
-        # objective; the inline l1 is skipped by the seam (no double-count).
-        pred = out.pop("prediction", None)
-        target_image = out.pop("target_image", None)
-        if pred is not None and target_image is not None:
-            aux = self._apply_builder_image_losses(pred, target_image, out)
-            if aux is not None:
-                out["loss_total"] = out["loss_total"] + aux
-            self._last_prediction = pred
-            self._last_target = target_image
-        return out
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        model: Any = self.env.generator
+        pred = model(prepared.model_input, **prepared.forward_kwargs)
+        if self._mf_lambda_monotone <= 0.0:
+            return Prediction(pred)
+        # b_hi is capped at the model's trained field range (10**tau_max), so the probe
+        # stays inside the bases' support for any field range.
+        anchors = getattr(model, "anchors", None)
+        ceiling = 10.0 ** float(anchors.max()) if anchors is not None else 7.0
+        b_hi = (prepared.forward_kwargs["field_strength"] * 1.5).clamp_max(ceiling)
+        pred_hi = model(prepared.model_input, field_strength=b_hi)
+        return Prediction(output=pred, intermediates=[pred_hi])
 
     def validation_step(
         self,

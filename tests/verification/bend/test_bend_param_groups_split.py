@@ -153,18 +153,21 @@ def test_split_cases_cover_every_route(bend_nested) -> None:
 
 _SPLIT_MUTANTS = {
     "zero_decay_split": (
-        'if not excluded or float(group.get("weight_decay", default_weight_decay)) == 0.0:',
-        "if not excluded:",
+        'if not leaving or float(group.get("weight_decay", default_weight_decay)) == 0.0:',
+        "if not leaving:",
     ),
     "excluded_also_decayed": (
-        "decayed = [p for p in members if id(p) not in category_of]",
-        "decayed = list(members)",
+        "if rest := [p for p in members if id(p) not in taken]:",
+        "if rest := list(members):",
     ),
-    "empty_decayed_group_kept": ("        if decayed:\n", "        if True:\n"),
-    "sibling_keeps_decay": ('"params": excluded, "weight_decay": 0.0}', '"params": excluded}'),
+    "empty_decayed_group_kept": (
+        "        if rest := [p for p in members if id(p) not in taken]:\n",
+        "        rest = [p for p in members if id(p) not in taken]\n        if True:\n",
+    ),
+    "sibling_keeps_decay": ('"params": leaving, "weight_decay": 0.0}', '"params": leaving}'),
     "sibling_drops_group_keys": (
-        '{**group, "params": excluded, "weight_decay": 0.0}',
-        '{"params": excluded, "weight_decay": 0.0}',
+        '{**group, "params": leaving, "weight_decay": 0.0}',
+        '{"params": leaving, "weight_decay": 0.0}',
     ),
 }
 

@@ -9,10 +9,9 @@ import torch
 from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.field_fno_strategy import (
     FieldFNOStrategy,
-    compute_field_fno_loss,
 )
 from spectramr.models.generators.field_conditioned_fno import FieldConditionedFNO
-from tests.utils.weight_table_stub import weight_table
+from tests.unit.infrastructure.training.strategies._inline_step import inline_step, inline_strategy
 
 
 def _net() -> FieldConditionedFNO:
@@ -28,10 +27,15 @@ def _batch() -> dict:
     }
 
 
+def _step(model, batch: dict, **attrs) -> dict:
+    """One production step at l1 weight 1.0."""
+    return inline_step(inline_strategy(FieldFNOStrategy, model, {"l1": 1.0}, **attrs), batch)
+
+
 def test_loss_keys_and_finite() -> None:
-    out = compute_field_fno_loss(_net(), _batch())
-    assert {"loss_total", "loss_l1"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _step(_net(), _batch())
+    assert {"g_total_loss", "loss_l1"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_loss_reduces() -> None:
@@ -43,13 +47,13 @@ def test_loss_reduces() -> None:
     out = None
     for _ in range(60):
         opt.zero_grad(set_to_none=True)
-        out = compute_field_fno_loss(m, batch)
-        out["loss_total"].backward()
+        out = _step(m, batch)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_validation_forward_renders_at_field() -> None:
@@ -162,20 +166,15 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     # batch=<TrainingBatch>, which is NOT a dict. The original `isinstance(batch, dict)`
     # guard rejected it and crashed every MICCAI arm at step 0; the dict-only helper tests
     # never exercised this path. The guard must accept any mapping exposing .get.
-    import types
-
     from spectramr.data.batch_types import BatchAdapter
 
     tb = BatchAdapter.from_dict(_batch())
-    strat = object.__new__(FieldFNOStrategy)
-    strat.loop_state = LoopState()
-    strat._loss_weight_table = weight_table({"l1": 1.0})
-    strat.env = types.SimpleNamespace(generator=_net())
+    strat = inline_strategy(FieldFNOStrategy, _net(), {"l1": 1.0})
 
     out = strat._compute_losses_impl(
         input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
     )
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_builder_image_losses_folded_via_seam() -> None:
@@ -185,20 +184,17 @@ def test_builder_image_losses_folded_via_seam() -> None:
     from spectramr.models.losses.charbonnier_loss import CharbonnierLoss
     from spectramr.models.losses.hfen_loss import HFENLoss
 
-    strat = object.__new__(FieldFNOStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(
-        generator=_net(),
-        losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()})
-    strat.config = types.SimpleNamespace(losses=types.SimpleNamespace(
-        image_losses=[{"name": "l1", "weight": 1.0}, {"name": "hfen", "weight": 0.2}],
-        kspace_losses=[], complex_losses=[]))
-    strat._fno_lambda_l1 = 1.0
+    strat = inline_strategy(
+        FieldFNOStrategy,
+        _net(),
+        {"l1": 1.0, "hfen": 0.2},
+        losses={"l1": CharbonnierLoss(), "hfen": HFENLoss()},
+    )
 
     tb = BatchAdapter.from_dict(_batch())
     out = strat._compute_losses_impl(
         input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb)
     assert "loss_builder_aux" in out and "loss_hfen" in out
     assert "loss_l1" in out          # the strategy's own inline l1 component
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
     assert "prediction" not in out and "target_image" not in out  # popped, not leaked

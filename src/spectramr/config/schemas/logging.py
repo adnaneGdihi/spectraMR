@@ -4,6 +4,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from spectramr.config.schemas.strictness import DeadKeySchema
+
 from .enums import ConsoleStream, LogLevel, ProgressMode, RankScope, TrackingService
 from .logging_diagnostics import LoggingDiagnosticsConfigSchema
 from .renames import (
@@ -25,16 +27,13 @@ __all__ = [
     "LoggingTrackingConfigSchema",
 ]
 
-#: New sub-blocks are born strict even though the parent is `extra="ignore"`.
-#: That asymmetry is the point: inside the parent a forgotten key VANISHES
-#: (#550), so the strictness has to start somewhere.
 _LOG_SUBBLOCK = ConfigDict(extra="forbid", frozen=True)
 
 
 _UNREAD_1218 = (
     "NOT READ — nothing in src/ consumes it (KNOWN_UNCONSUMED ledger, "
     "tests/unit/config/test_schema_key_consumption.py). 1218 arms declare it "
-    'and this block is extra="ignore", so deleting the field would silently drop the key rather than fail the arm. '
+    "and deleting the field would refuse them. "
     "Wire it or retire it with a corpus migration; do not trust it today."
 )
 
@@ -291,7 +290,7 @@ class LoggingReportCasesConfigSchema(BaseModel):
     )
 
 
-class LoggingConfigSchema(BaseModel):
+class LoggingConfigSchema(DeadKeySchema):
     """Logging and experiment tracking configuration.
 
     Defines logging verbosity, output locations, and experiment tracking metadata.
@@ -309,11 +308,24 @@ class LoggingConfigSchema(BaseModel):
         "extra": "ignore",
         "frozen": True,
     }
+    DEAD_KEYS = frozenset(
+        {
+            "compute_image_metrics",
+            "enable_wandb",
+            "image_log_interval",
+            "log_directory",
+            "log_level",
+            "project_name",
+            "random_validation_sampling",
+            "tensorboard_interval",
+            "tensorboard_log_dir",
+            "use_wandb",
+            "validation_interval",
+        }
+    )
 
     # ---- phase 10b: grouped sub-blocks -----------------------------------
-    # The flat spellings are refused and gone from Python. This block is
-    # `extra="ignore"`, so a key the rename table forgot does not raise, it
-    # VANISHES and the arm runs on the default (#550). The totality pin is
+    # The flat spellings are refused and gone from Python. The totality pin is
     # `test_renames.py::TestPhase10bFoldTableIsTotal`.
     identity: LoggingIdentityConfigSchema = Field(default_factory=LoggingIdentityConfigSchema)
     sinks: LoggingSinksConfigSchema = Field(default_factory=LoggingSinksConfigSchema)
@@ -337,13 +349,8 @@ class LoggingConfigSchema(BaseModel):
 
     # Retired flat spellings: `reject_renamed_keys` raises on each, naming its canonical path.
     #
-    # The reject half is not optional here even while the raise set is small.
-    # This block is `extra="ignore"`, so a raise-posture record with nothing
-    # to refuse it is not "retired" -- it is SILENTLY DROPPED, which the
-    # renames module docstring calls strictly worse than leaving the fold in
-    # place: the key stops working AND stops being visible. Promoting a
-    # drained record in a block without this validator converts a working
-    # fold into exactly that.
+    # Without it a retired spelling is refused as an unknown key, and the message
+    # does not say where the setting went.
     _reject_renamed = model_validator(mode="before")(
         classmethod(reject_renamed_keys("logging"))  # type: ignore[arg-type]
     )

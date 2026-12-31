@@ -11,7 +11,7 @@ config-readability work groups them into named sub-blocks:
       gradient:  {accumulation_steps, enable_checkpointing, clip: {...}}
       precision: {enabled, dtype}
       compile:   {enabled, backend, mode, ...}
-      memory:    {enable_monitoring, monitoring_interval, safety_margin}
+      memory:    {enable_monitoring, monitoring_interval, safety_margin, peak_budget_gb}
 
 Grouping is not only cosmetic: it forces one home per knob. ``use_amp`` and
 ``amp_dtype`` become two fields of one ``precision`` decision, and the two
@@ -729,7 +729,7 @@ class CompileConfigSchema(BaseModel):
 
 
 class MemoryConfigSchema(BaseModel):
-    """Memory monitoring and mitigation. Diagnostics, not a training decision."""
+    """Memory monitoring, the patch-sizing margin and the optional compute budget."""
 
     model_config = _SUBBLOCK
 
@@ -748,6 +748,16 @@ class MemoryConfigSchema(BaseModel):
             "core.memory_budget.memory_budget_bytes(device) * (1 - safety_margin). "
             "Independent of the per-process cap SPECTRAMR_GPU_MEMORY_FRACTION, which "
             "the budget already respects."
+        ),
+    )
+    peak_budget_gb: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "Compute budget in decimal GB. The audit refuses an arm whose step memory lower "
+            "bound exceeds it, and training stops after the first epoch if the measured peak "
+            "does. Unset (the default) checks nothing."
         ),
     )
 

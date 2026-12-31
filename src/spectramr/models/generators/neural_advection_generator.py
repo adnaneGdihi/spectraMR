@@ -227,10 +227,10 @@ class NeuralAdvectionGenerator(nn.Module, IGenerator):
         identity = torch.stack([grid_x, grid_y], dim=-1)  # [H, W, 2]
         identity = identity.unsqueeze(0).expand(B, -1, -1, -1)  # [B, H, W, 2]
 
-        # Convert pixel displacement to normalised coordinates
+        # Pixels to normalised coordinates; with align_corners=True [-1, 1] spans size - 1 pixels.
         velocity_norm = torch.zeros_like(identity)
-        velocity_norm[..., 0] = velocity[:, 0] * (2.0 / W)  # x
-        velocity_norm[..., 1] = velocity[:, 1] * (2.0 / H)  # y
+        velocity_norm[..., 0] = velocity[:, 0] * (2.0 / max(W - 1, 1))  # x
+        velocity_norm[..., 1] = velocity[:, 1] * (2.0 / max(H - 1, 1))  # y
 
         grid = identity + velocity_norm
 

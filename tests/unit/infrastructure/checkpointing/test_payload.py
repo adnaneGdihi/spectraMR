@@ -177,3 +177,10 @@ def test_ops_is_a_part_of_tensors_under_declared_producer_names() -> None:
         validate({**ok, "ops": {"swa": {"w": torch.ones(2)}}}, source="x")
     with pytest.raises(ValueError, match="tensors only"):
         validate({**ok, "ops": {"fisher_diagonal": {"alpha": 0.5}}}, source="x")
+
+
+def test_the_condition_controller_part_is_a_known_part() -> None:
+    from spectramr.infrastructure.checkpointing.payload import PARTS, RunState
+
+    assert "condition_controller" in PARTS
+    assert "condition_controller" in RunState.__annotations__

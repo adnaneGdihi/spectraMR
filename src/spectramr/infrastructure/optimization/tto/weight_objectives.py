@@ -122,6 +122,8 @@ class KspaceConsistencyObjective:
     """Masked k-space consistency on all of Omega: the ``spectra_tta`` loss, unchanged."""
 
     loss_key: ClassVar[str] = "kspace_consistency_tta"
+    #: The registered loss an arm declares for this objective; None trains nothing.
+    required_loss: ClassVar[str | None] = "kspace_consistency_tta"
     needs_image_input: ClassVar[bool] = False
     needs_step_budget: ClassVar[bool] = False
     holdout_validation: ClassVar[bool] = False
@@ -154,6 +156,7 @@ class SsduHoldoutObjective:
     """
 
     loss_key: ClassVar[str] = "ssdu_holdout_tta"
+    required_loss: ClassVar[str | None] = "multi_mask_ssdu"
     needs_image_input: ClassVar[bool] = True
     needs_step_budget: ClassVar[bool] = True
     holdout_validation: ClassVar[bool] = True

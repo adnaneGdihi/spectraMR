@@ -55,6 +55,8 @@ def slice_case_rows(
         .melt(id_vars="case_id", var_name="metric", value_name="value")
         .dropna(subset=["value"])
     )
+    if long.empty:  # the run graded no slice with a metric
+        return empty
     parsed = long["metric"].map(parse_metric_name)
     keep = parsed.map(lambda n: n.aggregate is None)
     long, parsed = long[keep], parsed[keep]

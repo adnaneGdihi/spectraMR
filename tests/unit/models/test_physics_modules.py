@@ -47,7 +47,6 @@ CENSUS: tuple[tuple[str, str], ...] = (
     (_P + "forward_operator", "MultiCoilDataConsistency"),
     (_P + "kan_data_consistency", "KANAdaptiveDataConsistency"),
     (_P + "nufft_data_consistency", "NonCartesianDataConsistency"),
-    (_P + "vf_operators", "MarkerKSpaceDCProjection"),
     ("spectramr.models.diffusion.diffusion_reconstruction", "DataConsistency"),
     ("spectramr.models.meta_learning.meta_varnet", "DataConsistency"),
     (_G + "vf_reconstruction_generators", "_CGDataConsistency"),

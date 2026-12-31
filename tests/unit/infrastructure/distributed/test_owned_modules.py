@@ -348,3 +348,16 @@ def test_pnp_declares_its_spectral_norm_vectors_only_when_enabled():
     assert not check_strategy_for_parallel(off, PnPStrategy).refused
     ddp = _config("ddp", None, cross_modal=True, conditioning=False)
     assert not check_strategy_for_parallel(ddp, PnPStrategy).refused
+
+
+@pytest.mark.parametrize("backend", ["ddp", "fsdp", "deepspeed"])
+def test_a_module_with_its_own_optimizer_is_replicated_beside_any_backend(backend, monkeypatch):
+    from spectramr.infrastructure.distributed import strategies
+
+    monkeypatch.setattr(strategies, "wrap_with_ddp", lambda module, parallel, device: "ddp")
+    probe = SimpleNamespace(
+        config=SimpleNamespace(parallel=_parallel(backend)), device=torch.device("cpu"),
+        _owned_modules={}, _owned_wrappers={},
+    )  # fmt: skip
+    BaseTrainingStrategy.register_owned_module(probe, "_h", nn.Linear(2, 2), own_optimizer=True)
+    assert probe._owned_wrappers["_h"] == "ddp"

@@ -376,31 +376,3 @@ class VAE3DGenerator(nn.Module, IGenerator):
             )
 
         return self.decode(noise)
-
-
-def create_vae_3d_generator(
-    in_channels: int = 1,
-    latent_dim: int = 512,
-    hidden_dims: list | None = None,
-    beta: float = 1.0,
-    **kwargs,
-) -> VAE3DGenerator:
-    """Create a 3D VAE generator instance.
-
-    Args:
-        in_channels: Number of input channels
-        latent_dim: Dimension of latent space
-        hidden_dims: Hidden dimensions for encoder/decoder
-        beta: KL divergence weight
-        **kwargs: Additional arguments passed to VAE3DGenerator
-
-    Returns:
-        Configured VAE3DGenerator instance
-
-    """
-    return VAE3DGenerator(
-        in_channels=in_channels,
-        latent_dim=latent_dim,
-        hidden_dims=hidden_dims,
-        beta=beta,
-    )

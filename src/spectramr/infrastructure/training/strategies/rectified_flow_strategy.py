@@ -15,8 +15,12 @@ from typing import Any
 import torch
 
 from spectramr.config.schemas.training.rectified_flow import RectifiedFlowConfig
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.core.module_utils import unwrap_model
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 
+from .engine import LossTerm
+from .engine.terms import Term
 from .flow_matching_strategy import FlowMatchingStrategy
 
 
@@ -89,27 +93,22 @@ class RectifiedFlowStrategy(FlowMatchingStrategy):
                 length[0] = torch.zeros_like(length[0])
                 x0 = torch.randn_like(like)
                 x1 = self.sample(velocity, x0, n_steps=steps)
-                chord = (x1 - x0).flatten(1).norm(dim=1).clamp_min(1e-12)
                 x0s.append(x0)
                 x1s.append(x1)
-                ratios.append(length[0] / chord)
+                straightness = shared_metric("path_length_chord_ratio", x1.device)
+                ratios.append(straightness(x1, x0, path_length=length[0]))
         finally:
             gen.train(was_training)
         n = self._reflow.coupling_pairs
         self._couplings = (torch.cat(x0s)[:n], torch.cat(x1s)[:n])
         self._path_ratio = torch.cat(ratios)[:n].mean()
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        out = super()._compute_losses_impl(input_batch, target_batch, epoch, **kwargs)
-        if self._path_ratio is not None:
-            out["loss_reflow_path_ratio"] = self._path_ratio
-        return out
+    def _plan_step(self, step: TrainingStepInput) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
+        terms = self._own_terms()
+        # The column appears once couplings have been drawn, which this step may be the first to do.
+        if self._path_ratio is not None or self._reflow_round(step.epoch) > 0:
+            terms += (Term("loss_reflow_path_ratio", lambda _: self._path_ratio, None),)
+        return step, terms
 
 
 __all__ = ["RectifiedFlowStrategy"]

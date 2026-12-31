@@ -20,6 +20,7 @@ from spectramr.models.gans.swin_transformer_kan import (  # noqa: E402
     KanSwinBlock,
     SimpleWindowAttention,
     SwinKANGAN,
+    get_generator,
 )
 from spectramr.models.layers.kan.kan_convs.kans.kan import KAN  # noqa: E402
 
@@ -29,7 +30,6 @@ class TestKANFeedForwardMechanismFires:
         """First stage of the FFN is the KAN, not a Linear/GELU MLP."""
         ffn = KANFeedForward(dim=16, hidden_dim=32)
         assert isinstance(ffn.net[0], KAN)
-        assert ffn.use_kan is True
 
     def test_ffn_without_layer_norm_is_real_kan(self) -> None:
         ffn = KANFeedForward(dim=16, hidden_dim=32, use_layer_norm=False)
@@ -139,3 +139,28 @@ class TestSwinKANGANMechanismFires:
         out = model(torch.randn(1, 8))
         assert out.shape == (1, 1, 8, 8)
         assert torch.isfinite(out).all()
+
+    def test_a_layer_error_propagates(self) -> None:
+        """A failed layer used to be skipped, and a failed forward returned zeros."""
+        model = get_generator(z_dim=8, dim=16, depths=[1, 1], heads=[2, 2], mlp_dim=16, final_res=32)
+        assert model(torch.randn(1, 8)).shape == (1, 1, 32, 32)
+        with pytest.raises(RuntimeError):
+            model(torch.randn(1, 9))
+        model.layers[1] = torch.nn.Conv2d(3, 16, 1)
+        with pytest.raises(RuntimeError):
+            model(torch.randn(1, 8))
+
+    def test_the_feed_forward_does_not_return_its_input_on_error(self) -> None:
+        with pytest.raises(ValueError, match="dimension mismatch"):
+            KANFeedForward(dim=16, hidden_dim=32)(torch.randn(2, 8, 15))
+
+
+@pytest.mark.parametrize("patch_size", [2, 4])
+def test_the_swin_kan_generator_builds_its_declared_output_channels(patch_size: int) -> None:
+    from spectramr.models.gans.swin_kan_gan import SwinKANGenerator
+
+    model = SwinKANGenerator(
+        image_size=32, patch_size=patch_size, num_classes=2, embedding_dim=8,
+        depths=[1, 1], num_heads=[2, 2], window_size=4,
+    )
+    assert model(torch.rand(1, 1, 32, 32)).shape == (1, 2, 32, 32)

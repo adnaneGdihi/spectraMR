@@ -166,7 +166,7 @@ class StrategyCapabilities:
     lifecycle_stage: LifecycleStage | None = None
     required_witnesses: tuple[str, ...] = ()
     writes_ops: tuple[str, ...] = ()
-    #: SPEC-LIFECYCLE-001 X8: the per-step memory this strategy declares (the 16 GB card by default).
+    #: SPEC-LIFECYCLE-001 X8: how the step's memory scales, for the audit estimate; no limit.
     compute_budget: ComputeBudget = field(default_factory=ComputeBudget)
 
 

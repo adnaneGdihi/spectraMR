@@ -47,46 +47,12 @@ import torch
 
 from spectramr.core.seed_lookup import stream_seed
 from spectramr.core.seeding import generator_from_seed
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 
-from .field_guided_diffusion_strategy import make_alphas_cumprod, q_sample
+from .engine import PreparedInputs
+from .engine.inline_objective import mapping_batch
+from .eps_matching import EpsMatchingObjectiveMixin, make_alphas_cumprod, noised
 from .reconstruction import ReconstructionTrainingStrategy
-
-
-def compute_doob_loss(
-    model: Any, batch: dict[str, Any], *, alphas_cumprod: torch.Tensor
-) -> dict[str, torch.Tensor]:
-    """Denoising score matching on the 7T target marginal (learns ``grad log h``)."""
-    x0 = batch["target"]  # 7T target; the marginal whose score we learn (no source/field)
-    bsz = x0.shape[0]
-    timesteps = alphas_cumprod.shape[0]
-    t = torch.randint(0, timesteps, (bsz,), device=x0.device)
-    noise = torch.randn_like(x0)
-    x_t = q_sample(x0, t, noise, alphas_cumprod)
-    eps = model(x_t, timesteps=t)
-    loss = torch.mean((eps - noise) ** 2)
-    return {"loss_total": loss, "loss_eps": loss}
-
-
-def compute_doob_residual_loss(
-    model: Any, batch: dict[str, Any], *, alphas_cumprod: torch.Tensor
-) -> dict[str, torch.Tensor]:
-    """DSM on the source->7T RESIDUAL, conditioned on the source (learns the residual score).
-
-    ``r0 = target - source`` is well-defined because the mrixfields source/target volumes are
-    paired, registered, and normalized on the shared grid; it is small and mostly high-frequency,
-    so the source-conditioned net concentrates capacity on the detail the unconditional bridge
-    misses. The sampler composes ``out = source + r`` (see :func:`doob_residual_sample`).
-    """
-    src = batch["input"]  # source-field image; the always-on translation condition
-    x0 = batch["target"] - src  # residual r0 = 7T target - source
-    bsz = x0.shape[0]
-    timesteps = alphas_cumprod.shape[0]
-    t = torch.randint(0, timesteps, (bsz,), device=x0.device)
-    noise = torch.randn_like(x0)
-    x_t = q_sample(x0, t, noise, alphas_cumprod)
-    eps = model(x_t, timesteps=t, cond_image=src)
-    loss = torch.mean((eps - noise) ** 2)
-    return {"loss_total": loss, "loss_eps": loss}
 
 
 def _seeded_randn(shape: tuple[int, ...], ref: torch.Tensor, seed: int | None) -> torch.Tensor:
@@ -241,7 +207,7 @@ def doob_residual_sample(
     return (source + x).clamp(0.0, 1.0)
 
 
-class DoobBridgeStrategy(ReconstructionTrainingStrategy):
+class DoobBridgeStrategy(EpsMatchingObjectiveMixin, ReconstructionTrainingStrategy):
     """Train the 7T marginal score; sample the Doob h-transform bridge (B-1.10)."""
 
     reads_raw_batch_target = True
@@ -282,23 +248,25 @@ class DoobBridgeStrategy(ReconstructionTrainingStrategy):
             self._acp_cache[key] = acp
         return acp
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "DoobBridgeStrategy requires a mapping batch (dict/TrainingBatch) from the "
-                f"mrixfields dataset; got {type(batch)!r}."
-            )
-        acp = self._alphas_cumprod(batch["target"].device, batch["target"].dtype)
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """A noised sample, graded on its noise (denoising score matching).
+
+        Unconditional mode noises the 7T target alone. Residual mode noises
+        ``r0 = target - source`` (paired, registered volumes), conditioned on the source.
+        """
+        batch = mapping_batch(self, step)
+        x0 = batch["target"]
+        acp = self._alphas_cumprod(x0.device, x0.dtype)
+        condition: dict[str, torch.Tensor] = {}
         if self._db_residual:
-            return compute_doob_residual_loss(self.env.generator, batch, alphas_cumprod=acp)
-        return compute_doob_loss(self.env.generator, batch, alphas_cumprod=acp)
+            condition["cond_image"] = batch["input"]
+            x0 = x0 - batch["input"]
+        x_t, t, noise = noised(x0, acp)
+        return PreparedInputs(
+            model_input=x_t,
+            forward_kwargs={"timesteps": t, **condition},
+            batch_context={"target": noise},
+        )
 
     def _validation_forward(
         self, input_batch: Any, batch_context: dict[str, Any], **kwargs: Any

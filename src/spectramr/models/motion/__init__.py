@@ -5,7 +5,6 @@ from spectramr.models.motion.lagrange_euler import (
     LagrangeEuler,
     LagrangianStream,
     RegionMask,
-    create_lagrange_euler,
 )
 
 __all__ = [
@@ -13,5 +12,4 @@ __all__ = [
     "LagrangeEuler",
     "LagrangianStream",
     "RegionMask",
-    "create_lagrange_euler",
 ]

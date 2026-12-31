@@ -19,6 +19,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
 from spectramr.data.builders.multi_domain_loaders import build_balancer
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.privileged_learning_strategy import (
     PrivilegedLearningStrategy,
 )
@@ -48,6 +49,7 @@ def write_teacher_checkpoint(path: Path, teacher: nn.Module) -> Path:
 def _strategy(delta: float = 0.1) -> PrivilegedLearningStrategy:
     s = object.__new__(PrivilegedLearningStrategy)
     s._owned_modules, s._owned_wrappers = {}, {}
+    s.loop_state = LoopState()
     s.device = torch.device("cpu")
     dummy = nn.Parameter(torch.zeros(1))
     s.env = types.SimpleNamespace(
@@ -186,7 +188,7 @@ def _settings(privileged: dict):
     from spectramr.config.settings import TrainingSettings
 
     return TrainingSettings(
-        data={"train_path": "/tmp/t", "val_path": "/tmp/v", "loader": {"batch_size": 2}},
+        data={"loader": {"batch_size": 2}},
         model={"model_type": "unet", "in_channels": 1, "out_channels": 1},
         optimization={"optimizer": {"learning_rate": 1e-2}},
         logging={},

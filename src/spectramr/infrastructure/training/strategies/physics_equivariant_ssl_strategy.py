@@ -13,7 +13,7 @@ rather than approximating the transform in the image domain.
 A VICReg-style variance regulariser prevents encoder collapse.
 
 This strategy reuses ``BaseTrainingStrategy``'s template-method
-machinery — only ``_compute_losses_impl`` is overridden.
+machinery and declares its step to the step engine.
 """
 
 from __future__ import annotations
@@ -28,18 +28,28 @@ import torch.nn.functional as F
 from spectramr.infrastructure.distributed.owned_modules import OWNED_PARAM_GROUP
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
+from spectramr.infrastructure.training.strategies.engine.terms import Term
 from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.owned_param_groups import add_owned_param_group
 from spectramr.infrastructure.training.strategies.physics_equivariant_ssl_parts import (
-    _SUPPORTED_LATENT_OPERATOR_TYPES,
-    _SUPPORTED_OPERATORS,
     _LinearLatentOperator,
-    _make_operator_pool,
+    _read_knobs,
     _rotation_theta,
 )
 from spectramr.infrastructure.training.strategies.rng_streams import strategy_generator
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 from spectramr.models.losses.entry_kwargs import resolve_entry_kwargs
 from spectramr.models.losses.registry import create_loss
 from spectramr.models.losses.weights import listed_entry_kwargs
@@ -95,7 +105,7 @@ def _apply_operator(
     raise ValueError(f"Unknown operator: {op}")
 
 
-class PhysicsEquivariantSSLStrategy(BaseTrainingStrategy):
+class PhysicsEquivariantSSLStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """SSL strategy where the encoder must commute with physics operators.
 
     The strategy owns one ``nn.ModuleDict`` of latent operators
@@ -151,56 +161,9 @@ class PhysicsEquivariantSSLStrategy(BaseTrainingStrategy):
                 "training.physics_eq_ssl must be a mapping of knobs "
                 f"(latent_dim/lambda_var/gamma_var/...); got {type(pe).__name__}."
             )
-        pe = pe or {}
-        # extra="forbid"-equivalent typo rejection, strategy-side: an unknown
-        # key (e.g. a typo'd "latent_dimm") would otherwise be silently dropped
-        # by ``pe.get(..., default)`` — an unread knob (pitfall #15). Validate
-        # the supplied keys against the advertised set and raise on any extra.
-        # (A typed training.physics_eq_ssl schema block is the fuller fix but
-        # would require mounting on TrainingStrategyConfigSchema; this guard
-        # gives the same protection without the schema edit.)
-        _known = {
-            "latent_dim",
-            "lambda_var",
-            "gamma_var",
-            "latent_operator_type",
-            "operator_pool",
-        }
-        unknown = set(pe) - _known
-        if unknown:
-            raise ValueError(
-                f"Unknown physics_eq_ssl knob(s) {sorted(unknown)}; supported: {sorted(_known)}."
-            )
-        self.latent_dim = int(pe.get("latent_dim", 128))
-        self.lambda_var = float(pe.get("lambda_var", 0.1))
-        self.gamma_var = float(pe.get("gamma_var", 1.0))
-        # ``latent_operator_type`` is an advertised knob: validate it against
-        # the implemented set and raise on an unknown value rather than
-        # silently ignoring the config (pitfall #9 — no silent fallbacks).
-        operator_type = str(pe.get("latent_operator_type", "linear"))
-        if operator_type not in _SUPPORTED_LATENT_OPERATOR_TYPES:
-            raise ValueError(
-                f"Unknown latent_operator_type={operator_type!r}; "
-                f"supported: {sorted(_SUPPORTED_LATENT_OPERATOR_TYPES)}."
-            )
-        self.latent_operator_type = operator_type
-        # Honor a configured operator pool when present, validating every
-        # entry against the dispatchable set so a typo'd operator raises at
-        # construction instead of degrading to the default pool.
-        configured_pool = pe.get("operator_pool")
-        if configured_pool is not None:
-            pool = [str(op) for op in configured_pool]
-            if not pool:
-                raise ValueError("physics_eq_ssl.operator_pool must be non-empty.")
-            unknown = [op for op in pool if op not in _SUPPORTED_OPERATORS]
-            if unknown:
-                raise ValueError(
-                    f"Unknown physics_eq_ssl operator(s) {unknown}; "
-                    f"supported: {sorted(_SUPPORTED_OPERATORS)}."
-                )
-            self.operator_pool = pool
-        else:
-            self.operator_pool = _make_operator_pool(self.device)
+        knobs = _read_knobs(pe or {}, self.device)  # raises on an unknown key or value
+        self.latent_dim, self.lambda_var, self.gamma_var = knobs[:3]
+        self.latent_operator_type, self.operator_pool = knobs[3:]
         self.latent_ops = nn.ModuleDict(
             {op: _LinearLatentOperator(self.latent_dim) for op in self.operator_pool}
         ).to(self.device)
@@ -264,36 +227,50 @@ class PhysicsEquivariantSSLStrategy(BaseTrainingStrategy):
             self._build_projection(int(in_features), self.device)
 
     def _vicreg_variance(self, z: torch.Tensor) -> torch.Tensor:
-        std = z.std(dim=0)
-        return torch.mean(torch.clamp(self.gamma_var - std, min=0.0) ** 2)
+        return shared_loss("vicreg_variance_hinge")(z, gamma=self.gamma_var)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Equivariance loss + VICReg variance regulariser."""
-        del target_batch  # SSL — no supervised target.
-        del epoch
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """SSL: the batch target is unused; one operator is drawn and applied to the input."""
         idx = int(torch.randint(0, len(self.operator_pool), (1,), generator=self._rng))
-        op_name = self.operator_pool[idx]
-        x = input_batch
+        x = step.input_batch
         with torch.no_grad():
-            x_aug = _apply_operator(x.detach(), op_name, generator=self._rng)
-        z = self._encode(x)
-        z_aug = self._encode(x_aug)
-        z_predicted = self.latent_ops[op_name](z)
-        equivariance = self.equivariance_loss(z_aug, z_predicted)["physics_equivariance"]
-        variance_reg = self._vicreg_variance(z) + self._vicreg_variance(z_aug)
-        total = self._live_loss_weight("physics_equivariance") * equivariance + self.lambda_var * variance_reg
-        return {
-            "g_total_loss": total,
-            "phys_eq_residual": equivariance.detach(),
-            "phys_eq_variance_reg": variance_reg.detach(),
-            "phys_eq_operator_idx": torch.tensor(float(idx), device=total.device),
-        }
+            x_aug = _apply_operator(x.detach(), self.operator_pool[idx], generator=self._rng)
+        return PreparedInputs(x, batch_context={"x_aug": x_aug, "operator_idx": idx})
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        z = self._encode(prepared.model_input)
+        z_aug = self._encode(prepared.batch_context["x_aug"])
+        op_name = self.operator_pool[prepared.batch_context["operator_idx"]]
+        return Prediction(self.latent_ops[op_name](z), intermediates=[z, z_aug])
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        return LossInputs(pred=prediction.output, target=prediction.intermediates[1])
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """The equivariance residual, the VICReg variance regulariser and the drawn operator."""
+        return (
+            Term(
+                "phys_eq_residual",
+                lambda ctx: self.equivariance_loss(ctx.target, ctx.graded.pred)[
+                    "physics_equivariance"
+                ],
+                "physics_equivariance",
+            ),
+            Term(
+                "phys_eq_variance_reg",
+                lambda ctx: sum(self._vicreg_variance(z) for z in ctx.prediction.intermediates),
+                self.lambda_var,
+            ),
+            Term(
+                "phys_eq_operator_idx",
+                lambda ctx: torch.tensor(
+                    float(ctx.prepared.batch_context["operator_idx"]), device=ctx.graded.pred.device
+                ),
+                None,
+            ),
+        )
 
 
 __all__ = ["PhysicsEquivariantSSLStrategy"]

@@ -35,7 +35,7 @@ _ARMS = {
         "model",
     ),
     "diffusion/experiment_73_laplace_diffusion.yaml": (
-        {"type": "diffusion_unet", "input_channels": 1, "output_channels": 1},
+        {"type": "diffusion_unet", "input_channels": 2, "output_channels": 1},
         "model_kwargs",
     ),
     "diffusion/experiment_96_sde_diffusion.yaml": (

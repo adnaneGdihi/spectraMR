@@ -42,7 +42,7 @@ ALLOWED_FILES: tuple[str, ...] = (
 
 # Maximum permitted stray-print count: a ceiling. Decrement it when a site
 # moves to ``logger.*`` so a regression fails loudly.
-BUDGET: int = 11
+BUDGET: int = 3
 
 
 _PRINT_RE = re.compile(r"^[ \t]+print\(")

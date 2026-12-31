@@ -310,20 +310,6 @@ class TestPhysicsSchema:
         assert config.data_consistency.weight == 0.5
 
 
-# === Manifest Schema Tests ===
-class TestManifestSchema:
-    """Test manifest schema."""
-
-    # @# pytest.mark.timeout(30)
-    def test_manifest_schema_import(self):
-        try:
-            from spectramr.config.schemas.manifest_schema import ManifestSchema
-
-            assert ManifestSchema is not None
-        except ImportError:
-            pytest.skip("ManifestSchema not available")
-
-
 # === Quick Config Tests ===
 class TestQuickConfig:
     """Test quick config utilities."""

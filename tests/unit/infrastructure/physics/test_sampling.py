@@ -1018,7 +1018,6 @@ class TestPartialFourierReportsDeclaredAcceleration:
             "base_acceleration": 1.0,
             "center_fraction": 0.08,
             "acceleration_range": [1.0, 1.5, 2.0],
-            "seed": 42,
             "acceleration_type": "partial_fourier",
             "schedule_type": "step",
         }

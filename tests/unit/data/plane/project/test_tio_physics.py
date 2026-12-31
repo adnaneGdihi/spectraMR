@@ -11,7 +11,7 @@ import torch
 import spectramr.data.plane.project as P
 from spectramr.data.plane._native import native
 from tests.unit.data.plane._frozen_twin import twin
-from tests.unit.data.plane.project._parity import assert_same, build, owner_tio
+from tests.unit.data.plane.project._parity import assert_same, build, owner_tio, recorded
 from tests.unit.data.plane.project._parity import plane as T
 
 owner = twin(__name__, "spectramr.data.transforms.tio_physics")
@@ -100,7 +100,7 @@ def test_a_budget_above_the_pool_takes_every_line_or_raises_as_the_owner():
 def test_no_kspace_passes_through_and_history_is_the_owners():
     entries = {"input": ("scalar", torch.rand(1, *SHAPE)), "name": "s0"}
     want = owner.PhysicsInformedMasking(mask_direction="y")(build(owner_tio, entries))
-    got = P.PhysicsInformedMasking(mask_direction="y")(build(T, entries))
+    got = P.PhysicsInformedMasking(mask_direction="y")(build(T, recorded(want, entries, "input")))
     assert_same(want, got)
     full = P.PhysicsInformedMasking(mask_direction="y")(build(T, _entries()))
     ref = owner.PhysicsInformedMasking(mask_direction="y")(build(owner_tio, _entries()))

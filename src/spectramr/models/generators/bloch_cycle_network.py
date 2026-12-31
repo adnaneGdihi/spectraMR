@@ -166,12 +166,12 @@ class BlochCycleNetwork(nn.Module, IGenerator):
         signal, _, needs_permute = self._run(x)
         return signal.permute(0, 2, 3, 1) if needs_permute else signal
 
-    def forward_with_intermediates(self, x: torch.Tensor, **kwargs):
-        """The signal, plus ``[maps, signal]`` of the final Bloch module."""
+    def forward_with_intermediates(self, x: torch.Tensor, **kwargs) -> list[torch.Tensor]:
+        """``[maps, signal]`` of the final Bloch module; the strategy grades the last entry."""
         signal, maps, needs_permute = self._run(x)
         if needs_permute:
             signal = signal.permute(0, 2, 3, 1)
-        return signal, [maps, signal]
+        return [maps, signal]
 
     def generate(self, x: torch.Tensor) -> torch.Tensor:
         return self.forward(x)

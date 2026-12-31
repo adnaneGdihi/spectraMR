@@ -20,7 +20,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from spectramr.models.initialization import builds_layers_lazily
 from spectramr.models.interfaces.latent_access import SupportsLatentAccess
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
@@ -50,7 +49,6 @@ class VAEGeneratorConfig:
             )
 
 
-@builds_layers_lazily("fc_mu/fc_logvar are built on the first forward")
 class VAEEncoder(nn.Module):
     """VAE Encoder that maps inputs to latent distribution parameters."""
 
@@ -89,43 +87,20 @@ class VAEEncoder(nn.Module):
         self.encoder = nn.Sequential(*layers)
         self.hidden_dims = hidden_dims
 
-        # Defer linear layer creation until we know the actual flattened size
-        self.fc_mu = None
-        self.fc_logvar = None
-        self._flattened_size = None
-
-    def _calculate_flatten_size(
-        self,
-        in_channels: int,
-        hidden_dims: tuple[int, ...],
-    ) -> int:
-        """Calculate the flattened size after encoder."""
-        # Calculate actual output size after conv layers
-        current_size = self.input_size
-        for _ in hidden_dims:
-            # Conv2d with kernel_size=3, stride=2, padding=1
-            current_size = (current_size + 2 * 1 - 3) // 2 + 1
-
-        return hidden_dims[-1] * (current_size**2)
+        # Built here, not in forward: the optimizer is made before the first forward.
+        self._flattened_size = hidden_dims[-1] * (input_size // 2 ** len(hidden_dims)) ** 2
+        self.fc_mu = nn.Linear(self._flattened_size, latent_dim)
+        self.fc_logvar = nn.Linear(self._flattened_size, latent_dim)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode input to latent distribution parameters."""
-        h = self.encoder(x)
-        h = torch.flatten(h, start_dim=1)
-
-        # Create linear layers on first forward pass if not already created
-        if self.fc_mu is None:
-            self._flattened_size = h.shape[1]
-            self.fc_mu = nn.Linear(self._flattened_size, self.latent_dim)
-            self.fc_logvar = nn.Linear(self._flattened_size, self.latent_dim)
-            # Move to same device as input
-            self.fc_mu = self.fc_mu.to(x.device)
-            self.fc_logvar = self.fc_logvar.to(x.device)
-
-        mu = self.fc_mu(h)
-        logvar = self.fc_logvar(h)
-
-        return mu, logvar
+        h = torch.flatten(self.encoder(x), start_dim=1)
+        if h.shape[1] != self._flattened_size:
+            raise ValueError(
+                f"vae encoder is built for input_size={self.input_size} but got an image of "
+                f"{tuple(x.shape[-2:])}; set model_kwargs.input_size to the patch size."
+            )
+        return self.fc_mu(h), self.fc_logvar(h)
 
     def reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
         """Reparameterization trick for gradient flow."""
@@ -463,41 +438,3 @@ class VAEGenerator(nn.Module, IGenerator, SupportsLatentAccess):
             "recon_loss": recon_loss,
             "kl_loss": kl_loss,
         }
-
-
-def create_vae_generator(
-    in_channels: int = 1,
-    out_channels: int = 1,
-    latent_dim: int = 256,
-    input_size: int | None = None,
-    beta: float = 1.0,
-    hidden_dims: tuple[int, ...] = (32, 64, 128, 256),
-    use_batch_norm: bool = True,
-    dropout_rate: float = 0.0,
-) -> VAEGenerator:
-    """Factory function for creating VAE generators.
-
-    Args:
-        in_channels: Number of input/output channels
-        out_channels: Number of output classes (unused for VAE)
-        latent_dim: Dimension of latent space
-        input_size: Input image size (assumed square)
-        beta: KL divergence weight
-        hidden_dims: Hidden dimensions for encoder/decoder
-        use_batch_norm: Whether to use batch normalization
-        dropout_rate: Dropout rate
-
-    Returns:
-        Configured VAE generator
-
-    """
-    return VAEGenerator(
-        in_channels=in_channels,
-        out_channels=in_channels,
-        latent_dim=latent_dim,
-        input_size=input_size,
-        beta=beta,
-        hidden_dims=hidden_dims,
-        use_batch_norm=use_batch_norm,
-        dropout=dropout_rate,
-    )

@@ -115,6 +115,24 @@ Top-Level Structure
 
    Default ``false``, so every existing run is byte-identical until it opts in.
 
+   **``certification``.** Optional estimates measured offline with
+   ``core/metrics/manifold_diagnostics.py``, one entry per ladder level:
+
+   .. code-block:: yaml
+
+      undersampling:
+        certification:
+          per_level:
+            - {t: 1, delta_hat: 0.9, tau_hat: 2.4, theta_hat: 0.31}
+
+   ``spectramr audit`` reports a level whose step-to-reach ratio
+   ``kappa = delta_hat / tau_hat`` exceeds 1/2 (``schedule.step_to_reach_cap``), and one
+   whose tangential defect ``theta_hat`` is not below ``1 - kappa``
+   (``schedule.tangential_defect_margin``; an entry without ``theta_hat`` is not judged on
+   it). ``delta_hat`` and ``tau_hat`` must come from the same estimation law. The block
+   never changes the forward process. ``t`` and ``delta_hat`` are at least 0, ``tau_hat`` is
+   above 0, and every value is finite.
+
    **ACS floor and per-sample masks on the fixed-ranking point families.**
    ``random_cartesian`` and ``variable_density`` (with
    ``fractional_variable_density``) rank k-space once and take the top-K at each
@@ -236,6 +254,7 @@ what representation comes out.*
        queue_length: 200
        enable_slab_mode: false
        enable_slice_2d: false
+       val_whole_volume: false   # with enable_slice_2d: validation/test serve whole volumes
        num_synthetic_samples: 10
 
      loader:                     # how they reach the GPU
@@ -473,7 +492,7 @@ field validator:
      - Discriminator registry key (GAN mode)
    * - ``model_kwargs``
      - ``{}``
-     - Extra kwargs to ``ModelFactory.create_generator()``
+     - Extra kwargs to the generator's constructor
    * - ``pretrained_encoder``
      - ``null``
      - Path to encoder checkpoint
@@ -762,7 +781,7 @@ Diagnostics only.
    * - Sub-key
      - Schema file
    * - ``training.diffusion``
-     - ``training/diffusion.py``
+     - ``training/base.py``
    * - ``training.gan``
      - ``training/gan.py``
    * - ``training.vae``
@@ -1056,7 +1075,10 @@ diffusion-only ``sampling``. Every value below is the live schema default.
        primary: psnr                     # early stopping / model selection
        domain: null                      # 'image' | 'kspace' | null to auto-detect
        output_transform: null            # 'ifft_magnitude' | 'ifft_mag_combine' | 'fft'
+       change_probe: null                # injected change for the change_* metrics: {relative_change, blob_sigma_px, spacing_px, foreground, earlier_visit, pair_difference: {method, params, debias}}
+       downstream_segmentation: null     # frozen segmenter scoring validation: {checkpoint, config}; see segmentation.rst
        coil_manifold_projection: false   # project a k-space output onto s s^H before scoring; needs coil maps
+       coil_support_metrics: false       # mse, nmse, psnr, ssim also inside the coil-map support: val_support_<m>, val_zf_support_<m>
        measurement_maps: off             # 'off' | 'metrics': kspace_cold_diffusion only; adds val_<m>_measmaps scored with maps from the masked measurement
        recorrupted_inference: null       # R2R arms only: {samples: J, alpha | angle_deg}; score the mean over J recorruptions
        test_time_optimization: null      # bloch_parameter_bottleneck + data.coils.keep_measurement: {objective: bloch_signal, weight, steps, learning_rate}; SGD on the log-space maps before scoring (T1w slices skipped); refused by infer
@@ -1281,11 +1303,10 @@ and ``report_cases``. Every value below is the live schema default.
    non-null value **raises** — leave them unset or explicitly ``null``.
    Runs log to TensorBoard.
 
-   ``logging:`` is ``extra="ignore"``, so a key it does not declare is
-   **silently discarded** rather than rejected. Check a logging key against
-   the block above before relying on it: ``sinks.level``, ``sinks.to_console``,
-   ``sinks.to_file`` and ``intervals.log`` are the real spellings of the four
-   most commonly guessed wrong.
+   ``logging:`` refuses a key it does not declare, except a few that old configs still
+   set (``enable_wandb``, ``project_name``, ``log_level`` and others in ``DEAD_KEYS``):
+   those load and **have no effect**. The names that work are ``sinks.level``,
+   ``sinks.to_console``, ``sinks.to_file`` and ``intervals.log``.
 
 
 ---

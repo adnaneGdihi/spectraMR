@@ -30,22 +30,11 @@ from typing import Any
 import torch
 from torch import nn
 
+from spectramr.models.blocks.double_conv import gn_double_conv
 from spectramr.models.blocks.embeddings import SinusoidalPositionEmbedding
 from spectramr.models.blocks.field_film_modulation import FieldFiLMBlock
 from spectramr.models.blocks.physics_field_embedding import PhysicsFieldEmbedding
 from spectramr.models.registry import register_model
-
-
-def _conv_block(cin: int, cout: int) -> nn.Sequential:
-    g = min(8, cout)
-    return nn.Sequential(
-        nn.Conv2d(cin, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-        nn.Conv2d(cout, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-    )
 
 
 @register_model(
@@ -80,14 +69,14 @@ class FieldPhysicsEmbeddedScoreUNet(nn.Module):
             nn.Linear(time_embedding_dim, time_embedding_dim),
             nn.SiLU(),
         )
-        self.body_in = _conv_block(in_channels, width)
+        self.body_in = gn_double_conv(in_channels, width)
         # FiLM conditions on (log10 b0 scalar, [timestep emb ; physics T1-dispersion features]).
         self._seq_dim = time_embedding_dim + (PhysicsFieldEmbedding.embed_dim - 1)
         self.film = FieldFiLMBlock(num_channels=width, sequence_dim=self._seq_dim)
         # Learned NULL-field FiLM for classifier-free guidance (identity init).
         self.null_gamma = nn.Parameter(torch.ones(width))
         self.null_beta = nn.Parameter(torch.zeros(width))
-        self.body_out = nn.Sequential(_conv_block(width, width), nn.Conv2d(width, out_channels, 1))
+        self.body_out = nn.Sequential(gn_double_conv(width, width), nn.Conv2d(width, out_channels, 1))
 
     def forward(
         self,
@@ -115,8 +104,11 @@ class FieldPhysicsEmbeddedScoreUNet(nn.Module):
         gamma, beta = self.film(log_field, seq)
         if field_cond is not None:
             m = field_cond.reshape(-1, 1).to(gamma.dtype)
-            gamma = m * gamma + (1.0 - m) * self.null_gamma.unsqueeze(0)
-            beta = m * beta + (1.0 - m) * self.null_beta.unsqueeze(0)
+            # The null drops the field ONLY: eps must stay conditioned on the timestep.
+            null_seq = torch.cat([t_emb, torch.zeros_like(phys[:, 1:])], dim=-1)
+            gamma_0, beta_0 = self.film(torch.zeros_like(log_field), null_seq)
+            gamma = m * gamma + (1.0 - m) * (gamma_0 + self.null_gamma - 1.0)
+            beta = m * beta + (1.0 - m) * (beta_0 + self.null_beta)
         h = self.body_in(x)
         view = (h.shape[0], h.shape[1], 1, 1)
         h = h * gamma.view(*view) + beta.view(*view)

@@ -548,16 +548,62 @@ step).
      - lower = better
      - Mean real inner product of the residuals against two repetitions the
        model did not read: the error per pixel with no noise level and no coil
-       maps, unaffected by differences specific to one repetition. Valid when
-       the reference is the mean of exactly two repetitions, one of them
-       ``input_alt``. ``rep_bias_variance``.
+       maps, unaffected by differences specific to one repetition. The two are
+       ``input_alt`` and ``heldout_a`` (``data.emit_heldout_repetitions``), so
+       the group needs at least three repetitions. ``rep_bias_variance``.
    * - ``rep_heldout_error``
      - lower = better
-     - Squared distance to the third repetition alone: the error per pixel plus
-       one repetition's noise, a constant across arms. The column to read for a
-       model that takes ``input_alt`` as an input (``n2n_pairing:
-       kernel_source``). Same validity limit as ``rep_cross_error``.
-       ``rep_bias_variance``.
+     - Squared distance to the held-out repetition ``heldout_a`` alone: the
+       error per pixel plus one repetition's noise, a constant across arms. The
+       column to read for a model that takes ``input_alt`` as an input
+       (``n2n_pairing: kernel_source``). Needs
+       ``data.emit_heldout_repetitions`` and at least three repetitions per
+       group. ``rep_bias_variance``.
+   * - ``change_gain``, ``change_gain_spread``
+     - 1 is ideal; spread: lower = better
+     - The share of a known change, injected into the second repetition's raw
+       k-space, that the output shows, and its standard deviation over spots.
+       Needs ``validation.scoring.change_probe`` and
+       ``data.emit_alternate_input`` and ``data.emit_heldout_repetitions``
+       (three repetitions per group). On undersampled input it includes what
+       the unmeasured lines lose. ``change_sensitivity``.
+   * - ``bold_amplitude_error``, ``bold_activation_dice``
+     - lower, higher = better
+     - Activation in a simulated BOLD run ``[B, T, H, W]``, against the truth its batch
+       carries (``design``, ``amplitude_per_s``, ``activation``, ``te_s``). A linear model of
+       the true regressors, a constant and a linear drift is fitted to every voxel of the
+       output. The first is :math:`\sum|\hat a - a| / \sum a` of the fall of
+       :math:`R_2^*` over the truly active voxels (1: the activation is gone); the
+       second the overlap of the voxels with :math:`t > 3.1` with the active ones. Declare them in
+       ``validation.scoring.compute``: training steps carry no truth. ``bold_activation``.
+   * - ``saturation_asymmetry_error``, ``saturation_mt_ratio_error``
+     - lower = better
+     - The saturation effect in a simulated CEST or magnetisation transfer series ``[B, I, H, W]``, in
+       percentage points. From the mean signals :math:`\bar S` of a region, relative to
+       :math:`\bar S_0`, the image without a train or else the one farthest from water: the
+       asymmetry :math:`\bar S(-d) - \bar S(+d)`, averaged over the pairs of offsets within 20 ppm,
+       and the ratio :math:`1 - \bar S / \bar S_0`, averaged over the other images. The score is the
+       mean absolute difference from the target's over two regions, the exchanging tissue without
+       lesion and the lesion; a region that is absent does not count. Both read a whole scan: the
+       row that ``validation.per_batch_rows`` writes for one image of it has no value here.
+       ``saturation_regions``.
+   * - ``change_mdc``, ``change_mdc_input``, ``change_mdc_floor``
+     - lower = better
+     - The smallest detectable relative change,
+       :math:`1.96\,\mathrm{sd}(d)/|\bar g|` with :math:`d` the difference
+       between the two repetitions without a change: for the output, for the raw
+       data, and the thermal-noise bound. ``change_null_sd`` is
+       :math:`\mathrm{sd}(d)` alone, which a constant output drives to 0.
+   * - ``change_efficiency``, ``change_efficiency_input``
+     - higher = better
+     - The bound over the achieved detectable change, at most 1 up to sampling
+       error for a locally unbiased response. A low ``_input`` value means the
+       repetitions differ by more than coil noise (motion, drift).
+   * - ``pair_change_gain``, ``pair_change_mdc``, ``pair_change_efficiency``
+     - as above
+     - The same for the difference-first pair of
+       ``change_probe.pair_difference``. ``pair_error`` and ``single_error`` are
+       its noise-corrected error and that of the separate reconstructions.
    * - ``nex_equivalent``
      - higher = better
      - The number of averaged repetitions whose noise energy equals the
@@ -601,6 +647,18 @@ When ``validation.scoring.coil_manifold_projection: true`` the scored output is
 first projected onto the coil manifold, :math:`\hat{s}\hat{s}^{H}\hat{x}`; the
 null-space and repetition metrics are computed on the raw, unprojected output
 in a separate pass so the projection's effect stays visible.
+
+When ``validation.scoring.coil_support_metrics: true`` the arm's ``mse``, ``nmse``,
+``psnr`` and ``ssim`` are also reported inside the support of the coil maps, as
+``val_support_<m>``, and those of the zero-filled input as ``val_zf_support_<m>``.
+The support of a slice is ``coil_support`` of the batch's coil maps, the floor of the SENSE combine.
+It is read from
+the maps alone and never from a model output, so every model is scored on the same
+pixels. The errors are normalised over the support. SSIM is the mean over the support
+eroded by 5 pixels, so that no 11 x 11 window reads the outside. A slice without a
+support has no value and no weight. The whole-image columns do not change and remain
+the primary ones: a target that is exactly 0 outside its maps makes whole-image SSIM
+depend on the background a network leaves there.
 
 When ``validation.scoring.recorrupted_inference: {samples: J}`` is declared (R2R
 arms only, #2329) every scored output -- the prediction and ``pred_alt`` -- is
@@ -726,6 +784,44 @@ with its ``_num``/``_den`` sums. ``spectramr report --exp-dir <cohort> --compare
 campaign evaluator pair two arms on slice identity and pool each subject's sums before
 the paired tests and the subject-resampling bootstrap CI (``per_subject_stats``), so a
 judge column is compared per subject as a ratio of sums, not as a mean of slice ratios.
+
+Guide gain on the unmeasured bins
+---------------------------------
+
+``ring_guide_gain_<ring>_unmeasured`` (``mid1``, ``mid2``, ``high``, ``outer``;
+``spectramr.core.metrics.guide_gain``) asks whether a source-contrast guide adds what the
+target's unmeasured k-space confirms. With :math:`f_1` the pre-DC proposal under the guide,
+:math:`f_0` under a placebo guide (the reference rolled by half the validation
+batch), :math:`u=f_1-f_0` and :math:`t` the target,
+
+.. math::
+
+   \rho_j=\frac{\operatorname{Re}\langle u,\,t-f_0\rangle_j}{\langle u,u\rangle_j}
+
+over coils and the acquirable bins of ring :math:`j` the rung mask did not measure. The
+guided proposal has lower expected error than the placebo one exactly when
+:math:`\rho>1/2`; a guide unrelated to the target reads about 1/2 when it is injected as
+strongly as the placebo, and moves between 0 and 1 when it is not.
+``ring_guide_error_gap_<ring>_unmeasured`` has a fixed zero, so read it first:
+
+.. math::
+
+   \gamma_j=\frac{\lVert t-f_0\rVert_j^2-\lVert t-f_1\rVert_j^2}{\lVert t-f_0\rVert_j^2},
+
+the relative squared error this slice's guide saves over the placebo. Target noise shrinks it
+and keeps its sign. Report both; do not select a checkpoint on them.
+
+Declare the names in ``validation.scoring.compute`` of a ``kspace_cold_diffusion`` arm with
+``data.pairing.source_layout: separate`` and ``model.model_kwargs.reference_channels``. Each
+validation batch needs at least two slices; with one volume per batch the placebo is a slice of
+the same subject, half a volume away. The held-out test pass and
+``validation.per_batch_rows`` cut a volume into single slices, where every guide column reads NaN.
+Every rung costs two extra single-step forwards. The columns
+pool as ratios of sums from ``<name>_num`` and ``<name>_den``; a generator that ignores the
+reference reads a NaN gain and a gap of 0. A declared name is refused at build on another model type, on a
+strategy that overrides the cold validation path, and on a generator without a pre-DC
+proposal. Example arm:
+``experiment_cross_contrast_kspace_diffusion_t2_to_flair_guide_gain``.
 
 ---
 
@@ -2477,6 +2573,48 @@ measured deviation; only the GIRF path is differentiable (the NUFFT does not
 backprop to the trajectory), so ``gradient_entropy`` is a no-grad sharpness
 diagnostic, never a θ-objective.
 
+
+Phase substitution: agreement supplied by the prior
+===================================================
+
+``phase_subst_frc_*`` (:mod:`spectramr.core.metrics.phase_substitution_frc`) asks how much
+of the agreement between a model's outputs on two repetitions of a slice survives when
+the inputs share no phase at high frequencies. Every k-space bin at
+:math:`\rho \ge 1/4` of both inputs gets a random phase (independent between bins and
+repetitions, shared by the coils); magnitudes and the sampling pattern stay. Per ring
+``mid2`` :math:`[1/4, 1/2)`, ``high`` :math:`[1/2, 3/4)` and ``outer`` :math:`\ge 3/4`:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Column
+     - Meaning
+   * - ``phase_subst_frc_prior_<ring>``
+     - :math:`F_n`, ring correlation of the two outputs from substituted inputs
+   * - ``phase_subst_frc_repeat_<ring>``
+     - :math:`F_t`, ring correlation of the two ordinary outputs
+   * - ``phase_subst_frc_true_<ring>``
+     - :math:`(F_t - F_n)/(1 - F_n)`, NaN when :math:`F_n \ge 1`
+   * - ``phase_subst_low_band_shift``
+     - relative output change below :math:`\rho = 1/8`; above 0.05 do not read the others
+
+Each ``frc`` column also exists with the suffix ``_unmeasured``, over the bins the sampling
+mask did not measure (needs a k-space target, which only locates the never-acquired lines).
+
+To read them, note that ``F_true`` measures support by the data, not accuracy (coherent
+aliasing shared by the repeats counts), that correct extrapolation from the low band counts
+as prior-supplied, and that the value is compared with a linear baseline arm's. The shared
+magnitudes also count: a nonlinear model that keeps them and guesses the phase reads near 1.
+Every direction is nominal. In simulation :math:`F_n` rose with accuracy across ordinary
+reconstructors, so **no column may select a checkpoint or rank models**. On an arm
+with image output and masked input the unsplit columns cover measured bins only. Values are
+per-batch correlations averaged over batches.
+
+Declare the names under ``validation.scoring.compute`` on an arm with k-space input and
+``data.emit_alternate_input: true``; diffusion strategies refuse them at audit. They cost
+two extra validation forwards per batch (three when no other column already asked for the
+second repetition). The phases come from the SeedPlan ``validation_draw`` stream keyed by
+the measurement, so arms with the same ``run.seeds`` see the same ones on the same slice.
 
 References
 ==========

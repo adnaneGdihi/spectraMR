@@ -1,20 +1,19 @@
-"""Tests for ``safe_torch_load`` and ``atomic_save_json``.
+"""Tests for ``safe_torch_load`` and ``atomic_publish``.
 
 Targets ``spectramr.shared.utils.safe_io``. The safe-load wrapper enforces
 CPU map_location + ``weights_only=True`` (when supported), preventing
-arbitrary code execution from a malicious checkpoint. The atomic JSON
-saver guarantees crash safety via temp-file + rename.
+arbitrary code execution from a malicious checkpoint. ``atomic_publish``
+guarantees crash safety via temp-file + rename.
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 import torch
 
-from spectramr.shared.utils.safe_io import atomic_save_json, safe_torch_load
+from spectramr.shared.utils.safe_io import safe_torch_load
 
 # ---------------------------------------------------------------------------
 # safe_torch_load
@@ -70,47 +69,8 @@ def test_safe_torch_load_absolute_path_works(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# atomic_save_json
+# atomic_publish
 # ---------------------------------------------------------------------------
-
-
-def test_atomic_save_json_writes_data(tmp_path: Path) -> None:
-    """Saved JSON file contains the expected payload."""
-    data = {"a": 1, "b": [2, 3], "c": "hello"}
-    f = tmp_path / "out.json"
-    atomic_save_json(data, f)
-    assert f.is_file()
-    assert json.loads(f.read_text()) == data
-
-
-def test_atomic_save_json_creates_parent_directory(tmp_path: Path) -> None:
-    """Missing parent directory is created automatically."""
-    f = tmp_path / "deep" / "nested" / "out.json"
-    assert not f.parent.exists()
-    atomic_save_json({"k": 1}, f)
-    assert f.is_file()
-
-
-def test_atomic_save_json_overwrites_existing(tmp_path: Path) -> None:
-    """An existing file is overwritten atomically."""
-    f = tmp_path / "out.json"
-    f.write_text('{"old": 1}')
-    atomic_save_json({"new": 2}, f)
-    assert json.loads(f.read_text()) == {"new": 2}
-
-
-def test_atomic_save_json_no_temp_files_left_on_success(tmp_path: Path) -> None:
-    """Successful save leaves no `.tmp` siblings in the parent directory."""
-    f = tmp_path / "out.json"
-    atomic_save_json({"k": 1}, f)
-    leftovers = list(tmp_path.glob("*.tmp"))
-    assert leftovers == []
-
-
-def test_atomic_save_json_rejects_non_serializable() -> None:
-    """Non-JSON-serialisable input raises (TypeError from json.dump)."""
-    with pytest.raises((TypeError, ValueError)):
-        atomic_save_json({"bad": object()}, "/tmp/test_should_not_exist.json")
 
 
 class TestAtomicPublish:

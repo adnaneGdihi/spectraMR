@@ -307,31 +307,8 @@ class KSpaceHashINR(nn.Module):
         return values.reshape(1, H, W, -1).permute(0, 3, 1, 2)
 
 
-def create_kspace_hash(
-    num_levels: int = 16,
-    level_dim: int = 2,
-    hidden_dims: tuple[int, ...] = (64, 64),
-) -> KSpaceHashINR:
-    """Factory function for k-Hash INR.
-
-    Args:
-        num_levels: Hash encoding levels
-        level_dim: Features per level
-        hidden_dims: MLP dimensions
-
-    Returns:
-        Configured k-Hash INR model
-    """
-    return KSpaceHashINR(
-        num_levels=num_levels,
-        level_dim=level_dim,
-        hidden_dims=hidden_dims,
-    )
-
-
 __all__ = [
     "KSpaceHashINR",
     "LogPolarTransform",
     "MultiResolutionHashEncoder",
-    "create_kspace_hash",
 ]

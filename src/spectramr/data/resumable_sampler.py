@@ -36,16 +36,21 @@ class SkipOnceMixin:
     """Drop the first ``n`` indices of the next epoch only; the epoch after is whole."""
 
     _skip_next: int = 0
+    _take_next: int | None = None
 
-    def skip_next_epoch(self, samples: int) -> None:
-        """Make the next ``__iter__`` start ``samples`` indices into its epoch order."""
+    def skip_next_epoch(self, samples: int, take: int | None = None) -> None:
+        """Make the next ``__iter__`` start ``samples`` indices into its epoch order, and serve
+        ``take`` of them (``None``: the rest)."""
         samples, size = int(samples), len(self)  # type: ignore[arg-type]
         if not 0 <= samples <= size:
             raise ValueError(f"cannot skip {samples} of an epoch of {size} samples")
-        self._skip_next = samples
+        self._skip_next, self._take_next = samples, take
 
     def _skipped(self, order: Iterator[int]) -> Iterator[int]:
-        skip, self._skip_next = self._skip_next, 0
+        skip, take = self._skip_next, self._take_next
+        self._skip_next, self._take_next = 0, None
+        if take is not None:
+            return islice(order, skip, skip + take)
         return islice(order, skip, None) if skip else order
 
 
@@ -79,6 +84,11 @@ def skip_consumed_batches(loader: Any, batches: int, *, served_batches: int | No
     whether the resume continues the interrupted order. A loader that cannot skip (a
     custom batch sampler) replays the prefix; that is logged, never silent.
     """
+    own = getattr(loader, "skip_next_batches", None)
+    if callable(own):
+        own(max(0, batches))
+        logger.info("[Resume] skipping the %d batch(es) the resumed epoch already served", batches)
+        return True
     sampler = getattr(loader, "sampler", None)
     batch_size = getattr(loader, "batch_size", None)
     advance = getattr(getattr(loader, "dataset", None), "advance_patches", None)

@@ -23,19 +23,7 @@ The fix:
 
 from __future__ import annotations
 
-import warnings
-
-import pytest
-
-
-@pytest.fixture(scope="module")
-def factory_registry():
-    warnings.filterwarnings("ignore", category=DeprecationWarning)
-    warnings.filterwarnings("ignore", category=FutureWarning)
-    from spectramr.models.factories.model_factory import ModelFactory
-
-    return ModelFactory()._registry
-
+from spectramr.models.construction.lookup import generator_class
 
 DOMAIN_SPECIFIC_GENERATORS = (
     "disentangled_mri",
@@ -57,23 +45,23 @@ DOMAIN_SPECIFIC_GENERATORS = (
 )
 
 
-def test_all_domain_specific_models_register(factory_registry) -> None:
-    missing = [n for n in DOMAIN_SPECIFIC_GENERATORS if not factory_registry.has_generator(n)]
+def test_all_domain_specific_models_register() -> None:
+    missing = [n for n in DOMAIN_SPECIFIC_GENERATORS if generator_class(n) is None]
     assert not missing, (
         f"Domain-specific models failed to register: {missing}. "
-        "Each must be registered in MODEL_REGISTRY, which the factory copies "
+        "Each must be registered in MODEL_REGISTRY "
         "(audit-02-F2: one swallowed import once dropped all 16)."
     )
 
 
-def test_agents_resolve_to_their_canonical_home(factory_registry) -> None:
+def test_agents_resolve_to_their_canonical_home() -> None:
     """``rl_acquisition_agent`` and ``surgery_loop_agent`` must point at
     the classes in ``src/models/generators/`` (their canonical home
     after the 2026-05-15 D14 move), NOT at the unrelated
     ``ActiveScanner`` they used to alias to via stubs.py.
     """
-    rl_cls = factory_registry.get_generator_class("rl_acquisition_agent")
-    surgery_cls = factory_registry.get_generator_class("surgery_loop_agent")
+    rl_cls = generator_class("rl_acquisition_agent")
+    surgery_cls = generator_class("surgery_loop_agent")
     assert rl_cls.__module__ == "spectramr.models.generators.rl_acquisition_agent", (
         f"rl_acquisition_agent should resolve to the canonical agent in "
         f"src/spectramr/models/generators/; got {rl_cls.__module__}.{rl_cls.__name__}."
@@ -84,9 +72,9 @@ def test_agents_resolve_to_their_canonical_home(factory_registry) -> None:
     )
 
 
-def test_the_learned_twin_generator_is_not_named_after_the_physics_twin(factory_registry) -> None:
+def test_the_learned_twin_generator_is_not_named_after_the_physics_twin() -> None:
     """One class name per class: the physics ``DigitalTwinSimulator`` owns that name."""
-    cls = factory_registry.get_generator_class("digital_twin_simulator")
+    cls = generator_class("digital_twin_simulator")
     assert cls.__name__ == "PatientDigitalTwinGenerator"
     assert cls.__module__ == "spectramr.models.generators.digital_twin_simulator"
 
@@ -112,6 +100,6 @@ def test_stubs_no_longer_aliases_agents_to_rl_mri() -> None:
     )
     assert not banned.search(stubs), (
         "stubs.py reintroduced the agent → rl_mri silent alias. "
-        "These names must resolve to their canonical classes via "
-        "ModelFactory, not silently fall back to ActiveScanner."
+        "These names must resolve to their canonical classes, "
+        "not silently fall back to ActiveScanner."
     )

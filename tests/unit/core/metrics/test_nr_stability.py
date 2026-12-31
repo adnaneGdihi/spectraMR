@@ -127,6 +127,25 @@ def test_lrjs_converges_to_known_top_singular_value() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("identity", [0.0, 1.0])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_lrjs_sees_a_sensitive_direction_orthogonal_to_ones(identity, dtype) -> None:
+    """From a start of ones it gave 1 (or NaN without the identity part) instead of 11 (10)."""
+    e = torch.zeros(16, dtype=dtype)
+    e[0], e[1] = 0.5**0.5, -(0.5**0.5)
+
+    def recon(y: torch.Tensor) -> torch.Tensor:
+        v = y.reshape(-1)
+        return (identity * v + 10 * e * (e * v).sum()).reshape(y.shape)
+
+    y = torch.randn(1, 1, 4, 4, dtype=dtype)
+    val = LocalReconstructionJacobianSpectralNorm()(
+        None, context=MetricContext(reconstructor=recon, y_kspace=y)
+    )
+    assert val == pytest.approx(10 + identity, rel=1e-3)
+
+
+@pytest.mark.unit
 def test_lrjs_grows_with_conditioning() -> None:
     """LRJS increases monotonically with the reconstructor's top singular value."""
     side = 4

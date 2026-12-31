@@ -27,6 +27,9 @@ class RefinedKANUNet(nn.Module):
     and KANs for low-resolution, high-semantic density bottleneck features.
     """
 
+    #: A denoiser with no sampler of its own: the diffusion strategy samples it.
+    needs_pixel_chain = True
+
     def __init__(
         self,
         in_channels,

@@ -1898,7 +1898,14 @@ def test_the_plain_loader_types_come_from_the_registry() -> None:
 
     DatasetInstantiator._ensure_registered()
     served = {name for name, entry in DATASET_REGISTRY.items() if entry.plain_loader}
-    assert served == {"npy_slice", "mrixfields", "flow_synthetic", "noncartesian_samples"}
+    assert served == {
+        "npy_slice",
+        "mrixfields",
+        "flow_synthetic",
+        "noncartesian_samples",
+        "solver_items",
+        "scanner_twin",
+    }
 
 
 def test_a_registered_dataset_can_declare_the_plain_loader(monkeypatch) -> None:
@@ -1927,7 +1934,10 @@ def test_create_nifti_universal_pairs_only_the_canonical_nifti_paired_name(monke
     DatasetInstantiator._create_nifti_universal(
         _Cfg(dataset_type="nifti_paired"), idx, idx, None, None
     )
-    DatasetInstantiator._create_nifti_universal(_Cfg(dataset_type="nifti"), idx, idx, None, None)
+    alone = [{"primary_path": "/d/ulf.nii", "file_id": "s"}]
+    DatasetInstantiator._create_nifti_universal(
+        _Cfg(dataset_type="nifti"), alone, alone, None, None
+    )
     strategies = [kw.get("paired_io_strategy") for kw in captured["kwargs"]]
     assert strategies[0] == "nifti"
     assert strategies[-1] is None

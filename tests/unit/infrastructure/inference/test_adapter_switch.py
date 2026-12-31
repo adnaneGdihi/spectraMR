@@ -8,6 +8,7 @@ import torch
 from spectramr.config.schemas.adapter_bank import AdapterBankConfig, AdapterKey
 from spectramr.infrastructure.inference.adapter_bank import AdapterBank, AdapterMismatchError
 from spectramr.infrastructure.inference.adapter_switch import AdapterSwitcher, scan_meta_from_batch
+from spectramr.infrastructure.inference.predict_rung import RungServer
 from spectramr.models.lora import LoRALayer
 from tests.fixtures.adapter_bank_files import tiny_model, write_bank_adapter
 
@@ -82,6 +83,7 @@ def test_the_batch_predictor_selects_and_applies_per_volume(tmp_path, monkeypatc
         torch.device("cpu"),
         multi_stage=False,
         contrast_idx=None,
+        rungs=RungServer(strategy, None),
         switcher=sw,
     )
     x = torch.randn(1, 6)

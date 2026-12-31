@@ -94,6 +94,11 @@ class TestBlurringSchedule:
             BlurringSchedule(num_timesteps=T, image_size=IMG, sigma_min=0.5, sigma_max=0.1)
 
 
+def _loss(model, x0: torch.Tensor) -> torch.Tensor:
+    pair = model.objective_pair(model, x0)
+    return torch.nn.functional.mse_loss(pair.prediction, pair.target)
+
+
 class TestBlurringDiffusionModel:
     def test_forward_shape(self) -> None:
         model = _model()
@@ -113,14 +118,14 @@ class TestBlurringDiffusionModel:
     def test_training_loss_finite(self) -> None:
         model = _model()
         x0 = torch.randn(2, 1, IMG, IMG)
-        loss = model.training_loss(x0)
+        loss = _loss(model, x0)
         assert loss.dim() == 0
         assert torch.isfinite(loss)
 
     def test_training_loss_backprop(self) -> None:
         model = _model()
         x0 = torch.randn(2, 1, IMG, IMG)
-        loss = model.training_loss(x0)
+        loss = _loss(model, x0)
         loss.backward()
         grads = [p.grad for p in model.unet.parameters() if p.grad is not None]
         assert len(grads) > 0
@@ -128,4 +133,22 @@ class TestBlurringDiffusionModel:
     def test_amp_survives(self) -> None:
         model = _model()
         x0 = torch.randn(2, 1, IMG, IMG)
-        assert_amp_survives(model.training_loss, x0)
+        assert_amp_survives(lambda x: _loss(model, x), x0)
+
+    def test_the_reverse_step_inverts_the_true_velocity(self) -> None:
+        schedule = _model().schedule
+        x0, noise = torch.rand(2, 1, IMG, IMG), torch.randn(2, 1, IMG, IMG)
+        t, s = torch.tensor([T - 1, T // 2]), torch.tensor([T // 2, 0])
+        x_t, v = schedule.q_sample(x0, t, noise), schedule.v_target(x0, noise, t)
+        assert torch.allclose(schedule.denoise_step(x_t, v, t, None), x0, atol=1e-4)
+        expected = schedule.q_sample(x0, s, noise)
+        assert torch.allclose(schedule.denoise_step(x_t, v, t, s), expected, atol=1e-3)
+
+    def test_the_sample_depends_on_the_measured_image(self) -> None:
+        model = _model()
+        with torch.no_grad():
+            torch.manual_seed(0)
+            a = model.generate(torch.zeros(1, 1, IMG, IMG), steps=3)
+            torch.manual_seed(0)
+            b = model.generate(torch.ones(1, 1, IMG, IMG), steps=3)
+        assert (a - b).abs().max() > 1e-2

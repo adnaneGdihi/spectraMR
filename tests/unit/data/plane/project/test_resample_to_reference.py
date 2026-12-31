@@ -1,7 +1,6 @@
-"""``_ResampleToReferenceTransform`` against ``data/transforms/resample_to_reference.py``: every
-branch bitwise (relabel, affine-aware resample, crop/pad), the key order ``add_image`` leaves,
-LabelMaps rebuilt as ScalarImages, the reference priority, and the history the inner ``Resample``
-writes."""
+"""``_ResampleToReferenceTransform`` against ``data/transforms/resample_to_reference.py`` where the
+two agree (one grid, one origin, an image without a position), and by its own rule where the scans
+lie apart: the owner matched those by voxel."""
 
 from __future__ import annotations
 
@@ -18,7 +17,8 @@ owner = twin(__name__, "spectramr.data.transforms.resample_to_reference")
 
 NEAR = np.diag([1.0, 1.2, 2.0, 1.0])
 FAR = NEAR.copy()
-FAR[:3, 3] = [12.0, -3.0, 1.0]
+FAR[:3, 3] = [12.0, -3.0, 1.0]  # beside the 6 mm wide reference
+NONE = np.eye(4)
 
 
 def _x(shape, dtype=torch.float32, seed=0):
@@ -54,25 +54,54 @@ def _run(items):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int16, torch.complex64])
-def test_same_shape_far_affine_takes_the_reference_affine_and_moves_last(dtype):
-    got = _run({
+def test_same_shape_without_a_position_is_left_to_the_chain(dtype):
+    items = {
         "input": ("scalar", _x((1, 6, 5, 4)), NEAR),
-        "seg": ("label", _x((1, 6, 5, 4), dtype).real.gt(25).to(dtype), FAR),
-        "target": ("scalar", _x((2, 6, 5, 4), dtype, 1), NEAR),
-    })  # fmt: skip
-    assert list(got.keys())[-1] == "seg" and type(got["seg"]).__name__ == "ScalarImage"
+        "maps": ("scalar", _x((2, 6, 5, 4), dtype), NONE),
+        "target": ("scalar", _x((1, 6, 5, 4), dtype, 1), NEAR),
+    }
+    got = P._ResampleToReferenceTransform()(_subject(T, items))
+    for name, (_, x, affine) in items.items():
+        assert torch.equal(got[name].data, x) and np.array_equal(got[name].affine, affine)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int16, torch.complex64])
-@pytest.mark.parametrize(
-    "shape", [(1, 9, 3, 4), (1, 4, 8, 7), (2, 8, 5, 4), (1, 3, 2, 1), (1, 5, 6, 3)]
-)
-def test_far_affine_crops_and_pads_as_the_owner(shape, dtype):
-    _run({
-        "seg": ("label", _x(shape, dtype, 2), FAR),
-        "input": ("scalar", _x((1, 6, 5, 4)), NEAR),
-        "target": ("scalar", _x(shape, dtype, 3), FAR),
-    })  # fmt: skip
+@pytest.mark.parametrize("shape", [(1, 6, 5, 4), (1, 9, 3, 4)])
+def test_scans_that_do_not_overlap_are_refused_with_the_step_that_aligns_them(shape):
+    items = {"input": ("scalar", _x((1, 6, 5, 4)), NEAR), "target": ("scalar", _x(shape), FAR)}
+    with pytest.raises(ValueError, match=r"'target' covers 0% of 'input'.*register_to_reference"):
+        P._ResampleToReferenceTransform()(_subject(T, items))
+
+
+@pytest.mark.parametrize("bare", ["input", "target"])
+def test_two_shapes_of_which_one_has_no_position_are_refused(bare):
+    at = {"input": NEAR, "target": NEAR, bare: NONE}
+    shapes = {"input": (1, 6, 5, 4), "target": (1, 9, 3, 4)}
+    items = {k: ("scalar", _x(shapes[k]), at[k]) for k in shapes}
+    with pytest.raises(ValueError, match=f"{bare!r} has no position in space"):
+        P._ResampleToReferenceTransform()(_subject(T, items))
+
+
+@pytest.mark.parametrize("shape", [(1, 20, 20, 20), (1, 10, 24, 16)])
+def test_a_structure_stays_at_its_place_in_space(shape):
+    """A blob at one point of space, in a scan of another voxel size, corner and shape."""
+    spacing = np.array([40.0, 48.0, 48.0]) / np.array(shape[1:])
+    own = np.diag([*spacing, 1.0])
+    own[:3, 3] = [-1.0, -3.0, 2.0]
+    ref = np.diag([1.0, 1.5, 2.0, 1.0])
+    point = np.array([17.0, 21.0, 22.0])
+
+    def blob(shape, affine):
+        at = np.stack(np.meshgrid(*map(np.arange, shape), indexing="ij"), -1) @ affine[:3, :3]  # ty: ignore[invalid-argument-type]
+        return torch.from_numpy(np.exp(-((at + affine[:3, 3] - point) ** 2).sum(-1) / 50))[None]
+
+    items = {
+        "input": ("scalar", torch.zeros(1, 32, 24, 20), ref),
+        "target": ("scalar", blob(shape[1:], own).float(), own),
+    }
+    out = P._ResampleToReferenceTransform()(_subject(T, items))["target"]
+    x = out.data[0].double()
+    at = [(x.sum([d for d in range(3) if d != k]) * torch.arange(x.shape[k])).sum() / x.sum() for k in range(3)]
+    assert np.allclose(ref[:3, :3] @ np.array(at) + ref[:3, 3], point, atol=0.6)
 
 
 @pytest.mark.parametrize("shape", [(1, 9, 3, 4), (1, 4, 8, 7)])
@@ -89,11 +118,13 @@ def test_close_affine_resamples_as_the_owner_and_records_it(shape):
     ]  # fmt: skip
 
 
-@pytest.mark.parametrize("ref", ["image", "input", "kspace", "zz"])
-def test_reference_priority_is_the_owners(ref):
-    items = {k: ("scalar", _x((1, 4, 4, 2), seed=i), FAR) for i, k in enumerate(("aa", ref))}
-    items["other"] = ("scalar", _x((1, 6, 3, 2), seed=9), NEAR)
-    _run(items)
+@pytest.mark.parametrize(
+    ("names", "ref"),
+    [("kspace input image", "image"), ("kspace input", "input"), ("a kspace", "kspace"), ("b a", "b")],
+)
+def test_the_reference_is_the_first_known_name_or_the_first_image(names, ref):
+    grids = {n: ((4, 4 + i, 2), NEAR) for i, n in enumerate(names.split())}
+    assert P._ResampleToReferenceTransform()._steps(grids)[0] == ref
 
 
 def test_one_image_is_unchanged():
@@ -102,8 +133,8 @@ def test_one_image_is_unchanged():
 
 @pytest.mark.parametrize(
     ("shape", "affine"),
-    [((1, 6, 5, 4), FAR), ((1, 9, 3, 4), FAR), ((1, 9, 3, 4), NEAR), ((1, 6, 5, 4), NEAR)],
-    ids=["relabel", "crop_pad", "resample", "same_grid"],
+    [((1, 6, 5, 4), NONE), ((1, 9, 3, 4), NEAR), ((1, 6, 5, 4), NEAR)],
+    ids=["no_position", "resample", "same_grid"],
 )
 def test_the_input_subject_is_untouched(shape, affine):
     items = {"seg": ("label", _x(shape), affine), "input": ("scalar", _x((1, 6, 5, 4)), NEAR)}
@@ -121,19 +152,8 @@ def test_a_chain_step_on_one_grid_copies_no_image(monkeypatch):
     assert not copies
 
 
-def test_the_stage_refuses_an_unknown_option():
-    s = _subject(T, {"input": ("scalar", _x((1, 4, 4, 2)), FAR)})
-    from spectramr.data.plane._native import native
-    from spectramr.data.plane.project.resample_to_reference import _REPLACE
-
-    with pytest.raises(ValueError, match='has no option "mode"'):
-        native.plane_stage_apply(
-            _REPLACE, s, {"name": "input", "reference": "input", "crop_pad": True, "mode": 1}
-        )
-
-
 @pytest.mark.parametrize(
-    ("shape", "affine", "kept"), [((1, 6, 5, 4), NEAR, True), ((1, 6, 5, 3), NEAR, False), ((1, 6, 5, 4), FAR, False)]
+    ("shape", "affine", "kept"), [((1, 6, 5, 4), NEAR, True), ((1, 6, 5, 3), NEAR, False), ((1, 6, 5, 4), NONE, True)]
 )
 def test_the_device_hook_says_no_exactly_when_the_walk_replaces_an_image(shape, affine, kept) -> None:
     items = {

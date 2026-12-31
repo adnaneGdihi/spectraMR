@@ -20,8 +20,6 @@ def _settings(tmp_path: Path, dataset_type: str, mode: str) -> TrainingSettings:
     doc = {
         "config_version": CANONICAL_CONFIG_VERSION,
         "data": {
-            "train_path": "/tmp/t",
-            "val_path": "/tmp/v",
             "dataset_type": dataset_type,
             "staging": {"mode": mode, "root": str(tmp_path / "stage")},
         },

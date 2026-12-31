@@ -51,14 +51,15 @@ COHORT = (
     / "attention_shootout"
 )
 CONTROL = "experiment_11_attention_none"
-#: Arms whose micro-batch is lifted for memory (OOM at batch 4: job 8818221, and the two
-#: loss-v2 KAN arms). The samples and effective-batch tests still bind them, so they train the
+#: Arms whose micro-batch is lifted for memory (OOM at batch 4: job 8818221, the two loss-v2
+#: KAN arms, and self attention on a 16 GB V100, the owner's ruling of 2026-12-19). The samples and effective-batch tests still bind them, so they train the
 #: same 420000 samples in 105000 steps.
 MEMORY_FALLBACK = frozenset(
     {
         "experiment_11_attention_kan_dual_domain",
         "experiment_11_attention_kan_dual_domain_smap",
         "experiment_11_attention_kan_dual_domain_sparse",
+        "experiment_11_attention_self",
     }
 )
 

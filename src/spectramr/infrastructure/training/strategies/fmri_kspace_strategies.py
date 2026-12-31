@@ -1,10 +1,9 @@
 """fMRI k-space strategies — §§1 and 2 of the fMRI plan.
 
 * :class:`SpatiotemporalAdaptiveSFCReconStrategy`
-  (``spatiotemporal_adaptive_sfc_recon``) — 4D Beltrami SFC over the
-  ``(x, y, z, t)`` BOLD volume. The strategy combines a weighted L1
-  reconstruction loss with a Beltrami regulariser and a temporal-smoothness
-  term on the :class:`SeparableBeltrami4DSolver` time warp.
+  (``spatiotemporal_adaptive_sfc_recon``) — L1 reconstruction of the
+  ``(x, y, z, t)`` BOLD volume. No quasi-conformal map is produced on this
+  route, so a declared Beltrami weight raises.
 
 * :class:`BeltramiEPIDistortionStrategy`
   (``beltrami_epi_distortion``) — estimates the susceptibility-driven
@@ -25,32 +24,33 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
+from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.physics.epi_forward import (
     apply_epi_distortion,
     beltrami_from_b0,
 )
-from spectramr.infrastructure.physics.manifolds.beltrami_4d import (
-    SeparableBeltrami4DSolver,
-)
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
 )
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
+
+from .engine import LossTerm, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term, graded_loss
 
 
-class SpatiotemporalAdaptiveSFCReconStrategy(BaseTrainingStrategy):
-    """4D-SFC fMRI reconstruction strategy.
+class SpatiotemporalAdaptiveSFCReconStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
+    """fMRI reconstruction under an L1 fidelity term.
 
-    Treats ``input_batch`` as ``[B, C, T, H, W]`` BOLD-volume features
-    and runs the generator over the spatial slices with a Beltrami
-    regularisation term computed from the output gradient and the separable
-    4D Beltrami time warp. No scan order is built (#2363).
+    No scan order is built (#2363) and nothing predicts a Beltrami coefficient,
+    so ``lambda_mu`` and ``lambda_t`` must be zero; the control arm runs so.
     """
 
     capabilities = StrategyCapabilities(
@@ -61,73 +61,33 @@ class SpatiotemporalAdaptiveSFCReconStrategy(BaseTrainingStrategy):
     #: Validation is one ``generator(x)`` forward graded as an image, which this family runs.
     inference_family: ClassVar[str | None] = "reconstruction"
 
-    #: The whole objective is inline: an L1 fidelity term plus the two Beltrami
-    #: regularisers; no builder module is folded (#1768).
+    #: The whole objective is the inline L1 fidelity term; no builder module is folded (#1768).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = False
 
     def __init__(self, env: TrainingEnvironment, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
         cfg = getattr(self.config.training, "spatiotemporal_adaptive_sfc_recon", None)
-        self.lambda_mu = float(getattr(cfg, "lambda_mu", 0.01)) if cfg else 0.01
-        self.lambda_T = float(getattr(cfg, "lambda_t", 0.01)) if cfg else 0.01
+        lambda_mu = float(getattr(cfg, "lambda_mu", 0.01)) if cfg else 0.01
+        lambda_t = float(getattr(cfg, "lambda_t", 0.01)) if cfg else 0.01
+        if lambda_mu > 0.0 or lambda_t > 0.0:
+            raise ValueError(
+                f"{type(self).__name__}: lambda_mu={lambda_mu:g}, lambda_t={lambda_t:g} "
+                "declare a Beltrami regulariser, but nothing on this route predicts a Beltrami "
+                "coefficient or a scan order to regularise. Set "
+                "training.spatiotemporal_adaptive_sfc_recon.lambda_mu and lambda_t to 0.0."
+            )
         if declared_loss_weights(self.config).get("l1") is None:
             raise ValueError(
                 "SpatiotemporalAdaptiveSFCReconStrategy computes an inline L1 term whose "
                 "weight lives on losses.image_losses: declare `- {name: l1, weight: <w>}`."
             )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch
-        # Predict reconstruction at the input rank.
-        recon = self.generator_model(input_batch)
-        recon_loss = F.l1_loss(recon, target_batch)
-        # Beltrami regulariser: spatial on [B,C,H,W] and [B,C,T,H,W]; temporal needs 5-D.
-        if recon.dim() not in (4, 5):
-            raise ValueError(
-                f"{type(self).__name__} expects a [B,C,H,W] or [B,C,T,H,W] reconstruction; "
-                f"got {tuple(recon.shape)}."
-            )
-        x = recon[:, 0]  # grad-carrying first channel: [B,H,W] or [B,T,H,W]
-        mu = 0.1 * x.diff(dim=-1, prepend=x[..., :1])
-        beltrami_reg = mu.pow(2).mean()
-        if recon.dim() == 5:
-            T = x.shape[1]
-            nu = 0.05 * torch.tanh(x.mean(dim=(-2, -1)))  # [B, T]
-            # Smoothness is the warp's second difference; its normalised first
-            # difference reduced to a first-frame intensity bias (#2363).
-            phi_temporal = SeparableBeltrami4DSolver.time_warp(nu, T)
-            temporal_reg = (
-                phi_temporal.diff(n=2, dim=-1).abs().mean() if T >= 3 else recon.new_zeros(())
-            )
-        elif self.lambda_T > 0:
-            raise ValueError(
-                f"{type(self).__name__}: lambda_t={self.lambda_T} needs a 5-D [B,C,T,H,W] "
-                f"batch but the loader delivered {tuple(recon.shape)}; set lambda_t: 0 or "
-                "supply a temporal loader."
-            )
-        else:
-            temporal_reg = recon.new_zeros(())
-        total = (
-            self._live_loss_weight("l1") * recon_loss
-            + self.lambda_mu * beltrami_reg
-            + self.lambda_T * temporal_reg
-        )
-        return {
-            "g_total_loss": total,
-            "spatiotemporal_sfc_recon": recon_loss.detach(),
-            "spatiotemporal_sfc_beltrami_reg": beltrami_reg.detach(),
-            "spatiotemporal_sfc_temporal_reg": temporal_reg.detach(),
-        }
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (Term("spatiotemporal_sfc_recon", graded_loss("l1"), "l1"),)
 
 
-class BeltramiEPIDistortionStrategy(BaseTrainingStrategy):
+class BeltramiEPIDistortionStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """EPI distortion correction with a Beltrami-quasiconformal warp.
 
     The generator predicts a B0 field map (Hz). The strategy converts
@@ -161,12 +121,15 @@ class BeltramiEPIDistortionStrategy(BaseTrainingStrategy):
     #: The objective is the simulated-EPI residual plus the mu penalty, both
     #: inline; no builder module is folded (#1768).
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"beltrami_epi_residual"})
+    #: One field explains every channel of the target, the volumes of a run among them.
+    renders_target_series: ClassVar[bool] = True
     folds_image_losses: ClassVar[bool | None] = False
 
     def __init__(self, env: TrainingEnvironment, **kwargs: Any) -> None:
         super().__init__(env=env, **kwargs)
         cfg = getattr(self.config.training, "beltrami_epi_distortion", None)
-        self.t_esp = float(getattr(cfg, "t_esp", 0.5e-3)) if cfg else 0.5e-3
+        t_esp = getattr(cfg, "t_esp", 0.5e-3) if cfg else 0.5e-3
+        self.t_esp = t_esp if t_esp == "batch" else float(t_esp)
         self.lambda_mu = float(getattr(cfg, "lambda_mu", 0.01)) if cfg else 0.01
         if declared_loss_weights(self.config).get("beltrami_epi_residual") is None:
             raise ValueError(
@@ -182,35 +145,61 @@ class BeltramiEPIDistortionStrategy(BaseTrainingStrategy):
             )
         self.phase_encode_axis = int(pe_axis)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        del epoch
-        delta_b0 = self.generator_model(input_batch)
+    def _echo_spacing(self, batch: Any) -> float | torch.Tensor:
+        """Seconds per phase-encode line: the declared ones, or ``[B, 1, 1, 1]`` off the batch,
+        negative for a train read the other way."""
+        if self.t_esp != "batch":
+            return self.t_esp
+        keys = ("echo_spacing_s", "phase_encode_polarity")
+        spacing, polarity = (read_batch_field(batch, key) for key in keys)
+        if spacing is None or polarity is None:
+            raise ValueError(
+                "training.beltrami_epi_distortion.t_esp: batch needs a batch with "
+                f"{keys}, which data.scanner_twin item: series serves."
+            )
+        signed = spacing.to(self.device, non_blocking=True) * polarity.to(
+            self.device, non_blocking=True
+        )
+        return signed.reshape(-1, 1, 1, 1)
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """The re-distorted target against the input, and a soft penalty on large warps."""
+        return (
+            Term("beltrami_epi_residual", self._residual, "beltrami_epi_residual"),
+            Term("beltrami_epi_mu_reg", self._mu_penalty, self.lambda_mu),
+        )
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        return PreparedInputs(
+            step.input_batch,
+            batch_context={"target": step.target_batch, "t_esp": self._echo_spacing(step.batch)},
+        )
+
+    def _residual(self, ctx: StepContext) -> torch.Tensor:
         simulated = apply_epi_distortion(
-            target_batch, delta_b0, t_esp=self.t_esp, phase_encode_axis=self.phase_encode_axis
+            ctx.step.target_batch,
+            ctx.graded.pred,
+            t_esp=ctx.prepared.batch_context["t_esp"],
+            phase_encode_axis=self.phase_encode_axis,
         )
-        residual = F.l1_loss(simulated, input_batch)
-        # The Beltrami coefficient is real and bounded by construction;
-        # a soft penalty on its magnitude discourages large warps.
+        return shared_loss("l1")(simulated, ctx.step.input_batch)
+
+    def _mu_penalty(self, ctx: StepContext) -> torch.Tensor:
         mu = beltrami_from_b0(
-            delta_b0, t_esp=self.t_esp, phase_encode_axis=self.phase_encode_axis
+            ctx.graded.pred,
+            t_esp=ctx.prepared.batch_context["t_esp"],
+            phase_encode_axis=self.phase_encode_axis,
         )
-        mu_reg = mu.abs().pow(2).mean()
-        total = self._live_loss_weight("beltrami_epi_residual") * residual + self.lambda_mu * mu_reg
-        return {
-            "g_total_loss": total,
-            "beltrami_epi_residual": residual.detach(),
-            "beltrami_epi_mu_reg": mu_reg.detach(),
-        }
+        return mu.abs().pow(2).mean()
 
     @torch.no_grad()
     def validation_step(
-        self, input_batch: torch.Tensor, target_batch: torch.Tensor, **kwargs: Any
+        self,
+        input_batch: torch.Tensor,
+        target_batch: torch.Tensor,
+        *,
+        batch_data: Any = None,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """Grade the predicted field by the EPI image it predicts.
 
@@ -220,20 +209,24 @@ class BeltramiEPIDistortionStrategy(BaseTrainingStrategy):
         through the registry metrics computer; there is no exact inverse warp to
         grade a corrected image with.
         """
-        del kwargs
+        t_esp = self._echo_spacing(batch_data)
         input_batch = validation_prepared_input(self, input_batch.to(self.device, non_blocking=True))
         target_batch = target_batch.to(self.device, non_blocking=True)
         self.generator_model.eval()
         delta_b0 = self.generator_model(input_batch)
         simulated = apply_epi_distortion(
-            target_batch, delta_b0, t_esp=self.t_esp, phase_encode_axis=self.phase_encode_axis
+            target_batch, delta_b0, t_esp=t_esp, phase_encode_axis=self.phase_encode_axis
+        )
+        # Of the observed run, how much the predicted field explains that no field does not.
+        self._observe_condition(
+            simulated, target_batch, input_batch, batch_data, kwargs.get("batch_idx")
         )
         computer = self._get_validation_metrics_computer(self.config)
         metrics = {
             f"val_{name}": value
             for name, value in computer.compute(simulated, input_batch).items()
         }
-        metrics["val_beltrami_epi_residual"] = F.l1_loss(simulated, input_batch)
+        metrics["val_beltrami_epi_residual"] = shared_loss("l1")(simulated, input_batch)
         return metrics
 
 

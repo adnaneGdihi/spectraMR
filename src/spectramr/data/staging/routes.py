@@ -7,7 +7,7 @@ files this table does not copy yet; ``data.staging.mode: node_local`` refuses it
 with no entry at all is refused under ``node_local`` too, so a new registry name cannot
 read the shared filesystem silently.
 
-The copies go through :func:`spectramr.data.staging.stage_files`, one call per build, so
+The copies go through :func:`spectramr.data.staging.folders.stage_sources`, one call per build, so
 the train, validation and test halves are staged together and a worker only ever opens
 a finished node-local file.
 """
@@ -19,9 +19,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from spectramr.data.staging import stage_files
 from spectramr.data.staging.background import enqueue
 from spectramr.data.staging.copier import unavailable
+from spectramr.data.staging.folders import files_of, stage_sources
 
 __all__ = [
     "ROUTE_STAGING",
@@ -82,7 +82,7 @@ ROUTE_STAGING: dict[str, RouteEntry] = {
     "image_folder": Staged(),
     "npy_slice": Staged(),
     "m4raw_triplet": Staged(),
-    "quantitative": Staged(("input_paths", "map_paths")),
+    "quantitative": Staged(("input_paths", "phase_paths", "map_paths")),
     "cine": Staged(("path", "target_path")),
     "bart_kspace": Staged(),
     "bids_paired": Staged(("input", "target")),
@@ -93,9 +93,12 @@ ROUTE_STAGING: dict[str, RouteEntry] = {
     "synthetic": NoFiles("generates its subjects in memory"),
     "pde_synthetic": NoFiles("generates its problems in memory"),
     "flow_synthetic": NoFiles("generates its phantom in memory"),
+    "scanner_twin": NoFiles("simulates its patients and scans in memory"),
     "noncartesian_samples": Staged(
         ("primary_path", "target_path", "sensitivity_path", "trajectory_path", "density_path")
     ),
+    # item_paths names the arrays and references of the item's record.
+    "solver_items": Staged(("primary_path", "item_paths")),
     # The whole *_image/ tree: its artifact subdirectories are discovered by globbing.
     "preprocessed": Staged(),
     # Staged with its nominal sibling, resolved in place first (see stage_paths).
@@ -215,7 +218,8 @@ def stage_records(
 ) -> list[list[dict]]:
     """``lists`` of records with the route's file fields pointing at the staged copies.
 
-    One ``stage_files`` call covers every list, so train and validation are copied together.
+    One staging call covers every list, so train and validation are copied together. A folder of
+    DICOM slices is copied file by file into one directory.
     Records are copied, never edited in place. ``cfg.mode == "off"`` returns them unchanged, as
     is a list whose ``built`` flag is false: no dataset will read its files. ``cfg.when ==
     "during"`` queues the copies and keeps the source paths, which the readers redirect.
@@ -234,9 +238,9 @@ def stage_records(
         for p in _leaves(rec[k])
     ]
     if cfg.when == "during":
-        enqueue(cfg, sources)
+        enqueue(cfg, [f for files in files_of(sources).values() for f in files])
         return [list(records) for records in lists]
-    mapping, _ = stage_files(sources, cfg)
+    mapping = stage_sources(cfg, sources)
 
     def staged(path: str) -> str:
         return str(mapping[Path(path)])

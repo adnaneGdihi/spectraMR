@@ -20,6 +20,7 @@ from . import (  # noqa: F401  (imported for @register_loss side effects)
     bloch_consistency_loss,  # Multi-contrast: parameter-map physics anchor
     bloch_signal_synthesis_consistency_loss,
     bloch_synth_losses,  # MRIxFields2026 2.1: dispersion_prior + bloch_source_consistency
+    block_objectives,  # scan world model: the likelihood of each block
     calibrated_gain_bloch_loss,  # exp 32: gain-calibrated q-maps from noise-unit M4Raw
     cartoon_texture_loss,  # B-2.5 MRIxFields2026 — BV/G decomposition, hallucination confinement
     charbonnier_loss,  # Losses guide §3
@@ -56,6 +57,7 @@ from . import (  # noqa: F401  (imported for @register_loss side effects)
     frequency_loss,
     frontdoor_criterion_loss,  # frontdoor_federated / frontdoor_scanner
     gan_loss_library,
+    geometry_strategy_losses,
     gradient_domain_consistency_loss,  # Multi-contrast: edge preservation under translation
     gradient_entropy_loss,  # vf_35: image-sharpness autofocus diagnostic
     group_dro,  # SPEC-LIFECYCLE-001 F7: worst-group-weighted loss over the D12 groups
@@ -105,7 +107,9 @@ from . import (  # noqa: F401  (imported for @register_loss side effects)
     physics_losses,
     pisco_self_consistency_loss,
     pmps_losses,
+    policy_losses,
     primary_ideal_membership_loss,  # primary_ideal (vanishing-ideal of tissue varieties)
+    quantitative_strategy_losses,
     red_diff_loss,  # Losses guide §74 — RED-diff re-noising regularisation
     registration,
     registration_extras,  # Losses guide §48/§50/§52 — MI + bending energy + inverse consistency
@@ -113,6 +117,7 @@ from . import (  # noqa: F401  (imported for @register_loss side effects)
     rician_consistency_loss,  # Rician noise-aware consistency loss for MRI
     ring_rung_normalized_loss,  # loss v4 (P1.3): per-ring x rung EMA-normalised complex L1
     scattering_besov_loss,  # B-1.3 MRIxFields2026 — wavelet-scattering + Besov detail prior
+    score_weighted_losses,
     se3_equivariance_defect,
     segmentation_equivariance_loss,  # Multi-contrast: frozen-segmenter cycle anchor (§2)
     sensor_vf_anchor_loss,
@@ -128,17 +133,21 @@ from . import (  # noqa: F401  (imported for @register_loss side effects)
     ssdu_loss,  # Losses guide §30/§31 — SSDU + multi-mask SSDU
     ssdu_normalized_loss,  # SSDU's normalised L1-L2 (Yaman et al. 2020)
     ssim_loss,
+    ssl_strategy_losses,
     standard_losses,
     stein_discrepancy_loss,  # stein_federated (KSD)
     storm_loss,  # manifold smoothness
+    strategy_regularizers,
     style_loss,  # Losses guide §16 — Gram/style loss
     sure_n2self_losses,  # Losses guide §29/§28 — SURE + Noise2Self
     temporal_consistency_loss,  # cine/dynamic inter-frame difference matching
     topological_loss,
+    training_objectives,
     translation_losses,  # Losses guide §23/§24 — cycle + identity
     tropical_semiring_loss,  # tropical_mrf / tropical_quantitative_maps
     tta_consistency_loss,  # Losses guide §72 — test-time consistency
     uncertainty_loss,
+    unit_gain_loss,  # change sensitivity: (g - 1)^2 along an injected change
     vf_correction_losses,  # Dual-marker correction losses
     vf_losses,  # Virtual Fiducial marker-anchored losses
     vq_losses,

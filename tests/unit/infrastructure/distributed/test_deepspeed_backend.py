@@ -87,8 +87,18 @@ class TestTheDsConfigCannotDisagreeWithTheYaml:
     def test_clipping_comes_from_optimization(self) -> None:
         assert build_deepspeed_config(_settings(clip=0.5))["gradient_clipping"] == 0.5
 
+    def test_a_null_value_clips_at_one_as_the_framework_does(self) -> None:
+        settings = _settings(clip=0.5)
+        clip = SimpleNamespace(enabled=True, value=None)
+        settings.optimization = SimpleNamespace(
+            precision=settings.optimization.precision,
+            gradient=SimpleNamespace(clip=clip, accumulation_steps=1),
+        )
+        assert build_deepspeed_config(settings)["gradient_clipping"] == 1.0
+
     def test_clipping_is_omitted_when_disabled(self) -> None:
-        assert "gradient_clipping" not in build_deepspeed_config(_settings(clip=None))
+        # An absent key is DeepSpeed's own default, a clip at 1.0.
+        assert build_deepspeed_config(_settings(clip=None))["gradient_clipping"] == 0.0
 
     def test_optimizer_and_scheduler_are_absent(self) -> None:
         """The engine ADOPTS the objects OptimizationBuilder built. Declaring

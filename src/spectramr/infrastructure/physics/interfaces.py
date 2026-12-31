@@ -106,33 +106,6 @@ class IPhysicsOperatorABC(ABC):
         """Get string identifier for operator type."""
 
 
-class IDataConsistency(ABC):
-    """Abstract interface for data consistency operations.
-
-    Defines the contract for enforcing data consistency
-    in iterative reconstruction algorithms.
-    """
-
-    @abstractmethod
-    def enforce_consistency(
-        self,
-        _current_img: torch.Tensor,
-        _measured_data: torch.Tensor,
-        mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Enforce data consistency between current estimate and measurements.
-
-        Args:
-            current_img: Current image estimate
-            measured_data: Measured data (e.g., k-space)
-            mask: Optional sampling mask
-
-        Returns:
-            Consistency-enforced image
-
-        """
-
-
 # Backward compatibility aliases
 PhysicsOperator = IPhysicsOperator
 BasePhysicsOperator = IPhysicsOperatorABC
@@ -140,7 +113,6 @@ BasePhysicsOperator = IPhysicsOperatorABC
 
 __all__ = [
     "BasePhysicsOperator",  # Backward compatibility
-    "IDataConsistency",
     "IPhysicsOperator",
     "IPhysicsOperatorABC",
     "PhysicsOperator",  # Backward compatibility

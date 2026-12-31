@@ -3,6 +3,7 @@
 import torch
 
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.strategies.diffusion.input_guidance import forward_noise_law
 
 
 def timesteps_and_forward_process(self, ctx):
@@ -113,20 +114,24 @@ def timesteps_and_forward_process(self, ctx):
 
         model_input = noisy_images
     else:
-        # Check if this is an image-space ColdDiffusion model with custom degradation
+        # A cold process with its own degradation trains on what its reverse loop re-applies.
         gen = (
             self.generator_model.module
             if hasattr(self.generator_model, "module")
             else self.generator_model
         )
         from spectramr.models.diffusion.cold_diffusion import ColdDiffusion
+        from spectramr.models.generators.image_cold_diffusion_generator import (
+            ImageColdDiffusionGenerator,
+        )
 
-        if isinstance(gen, ColdDiffusion) and gen.degradation_type != "noise":
-            # Delegate entirely to the model's native progressive degradation (e.g., physical, blur)
+        owns_degradation = isinstance(gen, (ColdDiffusion, ImageColdDiffusionGenerator))
+        if owns_degradation and gen.degradation_type != "noise":
             noisy_images = gen._degrade(target_batch, timesteps)
             model_input = noisy_images
         else:
-            noise = torch.randn_like(target_batch)
+            law = forward_noise_law(gen)
+            noise = torch.randn_like(target_batch) if law is None else law(target_batch, timesteps)
             noisy_images = self.q_sample(target_batch, timesteps, noise)
             model_input = noisy_images
     ctx.is_cold_diffusion = is_cold_diffusion

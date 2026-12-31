@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import types
+from typing import ClassVar
 from pathlib import Path
 from typing import Any
 
@@ -253,6 +254,25 @@ def test_the_ei_anchor_bridges_only_its_own_kspace_loss(
     )
     results = ConfigHealthChecker().check_loss_domain_consistency(cfg)
     assert all(r.passed for r in results) is bridged
+
+
+@pytest.mark.parametrize(
+    ("extra", "passes"), [([], True), (["kspace_l2"], False)], ids=["own", "own-and-a-foreign-one"]
+)
+def test_a_loss_the_strategy_computes_needs_no_bridge(monkeypatch, extra, passes) -> None:
+    class Owner:
+        required_losses: ClassVar[dict[str, str]] = {"measurement_consistency": "kspace_losses"}
+
+    monkeypatch.setattr(
+        ConfigHealthChecker, "_resolve_strategy_class", staticmethod(lambda config: Owner)
+    )
+    names = ["measurement_consistency", *extra]
+    cfg = _losses_cfg(
+        "image", kspace=[types.SimpleNamespace(name=n, weight=1.0, enabled=True) for n in names]
+    )
+    results = ConfigHealthChecker().check_loss_domain_consistency(cfg)
+    assert all(r.passed for r in results) is passes
+    assert "measurement_consistency" not in " ".join(r.message for r in results)
 
 
 # ── VF-smoke-2026-05-25: complex_image output domain bridging ───────────
@@ -602,7 +622,7 @@ def test_adversarial_check_handles_losses_missing_entirely() -> None:
 # ─────────────────────────────────────────────────────────────────────── #
 
 
-def _cycle_bloch_cfg(training_mode: str, disc_block: Any) -> Any:
+def _cycle_bloch_cfg(training_mode: str | None, disc_block: Any) -> Any:
     """Minimal config for the cycle_bloch_requires_discriminator check."""
     return types.SimpleNamespace(
         training=types.SimpleNamespace(strategy_class=None, training_mode=training_mode),
@@ -627,6 +647,18 @@ def test_cycle_bloch_check_fires_when_discriminator_missing() -> None:
     assert res.category == "strategy_requires_schema"
     assert "discriminator_component" in res.message
     assert "model.discriminator_component" in res.yaml_keys
+
+
+def test_cycle_bloch_check_fires_on_a_twin_arm_without_discriminator() -> None:
+    """PLANT: the twin is a cycle_bloch strategy under its own paradigm name."""
+    cfg = _cycle_bloch_cfg(training_mode=None, disc_block=None)
+    cfg.training.strategy_class = (
+        "spectramr.infrastructure.training.strategies."
+        "cycle_bloch_digital_twin_strategy.CycleBlochDigitalTwinStrategy"
+    )
+    res = ConfigHealthChecker().check_cycle_bloch_requires_discriminator(cfg)
+    assert not res.passed and res.severity == "error"
+    assert "cycle_bloch_digital_twin" in res.message
 
 
 def test_cycle_bloch_check_passes_when_discriminator_populated() -> None:
@@ -1850,7 +1882,7 @@ def test_the_check_is_registered_in_run_all_checks(tmp_path: Any) -> None:
 
     doc = {
         "config_version": CANONICAL_CONFIG_VERSION,
-        "data": {"train_path": "/tmp/t", "val_path": "/tmp/v"},
+        "data": {},
         "optimization": {"optimizer": {"learning_rate": 1e-4}},
         "logging": {},
         "model": {"model_type": "unet"},

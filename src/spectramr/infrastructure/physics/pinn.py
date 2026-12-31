@@ -6,10 +6,25 @@ provides implementations for common physical models used in MRI.
 """
 
 import abc
+from collections.abc import Mapping
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+#: Batch-context keys of the maps :class:`BlochEquation` reads, in channel order.
+BLOCH_MAP_KEYS = ("pd", "t1", "t2")
+
+
+def _laplacian(u: torch.Tensor) -> torch.Tensor:
+    """Five-point Laplacian of ``[B, C, H, W]``, real or complex, one channel at a time."""
+    if u.is_complex():
+        return torch.complex(_laplacian(u.real), _laplacian(u.imag))
+    c = u.shape[1]
+    kernel = u.new_zeros(3, 3)  # filled in place: a tensor from a list is a blocking host copy
+    kernel[1, :] = kernel[:, 1] = 1.0
+    kernel[1, 1] = -4.0
+    return F.conv2d(u, kernel.expand(c, 1, 3, 3), padding=1, groups=c)
 
 
 class PDE(nn.Module):
@@ -44,11 +59,6 @@ class WaveEquation(PDE):
         super().__init__()
         self.c = c
         self.k = k
-        # Register as buffer: Persistent on GPU, saved with model, no gradient
-        laplacian = torch.tensor(
-            [[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]], dtype=torch.float32
-        ).view(1, 1, 3, 3)
-        self.register_buffer("kernel", laplacian)
 
     def compute_residual(self, u: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
         """Compute the wave equation residual.
@@ -62,7 +72,7 @@ class WaveEquation(PDE):
         using finite differences (kernels). Temporal derivatives would require a time dimension.
         """
         # Compute Laplacian
-        lap = self._laplacian_2d(u)
+        lap = _laplacian(u)
 
         # If k is non-zero, apply Helmholtz equation: lap(u) + k^2 * u = 0
         if self.k != 0:
@@ -70,16 +80,6 @@ class WaveEquation(PDE):
 
         # Otherwise assume static Laplace equation: lap(u) = 0
         return lap
-
-    def _laplacian_2d(self, u: torch.Tensor) -> torch.Tensor:
-        """Compute 2D Laplacian using finite differences."""
-        # Handle multiple channels
-        b, c, h, w = u.shape
-        # Expand kernel for channels - Zero Copy (View)
-        # No new allocation, just metadata manipulation
-        kernel_expanded = self.kernel.expand(c, -1, -1, -1)
-
-        return F.conv2d(u, kernel_expanded, padding=1, groups=c)
 
 
 class BlochEquation(PDE):
@@ -118,12 +118,24 @@ class BlochEquation(PDE):
 
         Args:
             u: Predicted signal intensity [B, 1, H, W] (real or complex magnitude)
-            coords: Quantitative maps tensor [B, 3, H, W] containing (PD, T1, T2*)
-                    If absent or malformed, falls back to spatial smoothness.
+            coords: Quantitative maps ``[B, 3, H, W]`` in the order (PD, T1, T2*), or the
+                strategy's batch context, which must carry them under ``BLOCH_MAP_KEYS``.
+                Without any maps tensor the residual is spatial smoothness.
+
+        Raises:
+            ValueError: when a batch context lacks one of the maps.
         """
+        if isinstance(coords, Mapping):
+            absent = [k for k in BLOCH_MAP_KEYS if coords.get(k) is None]
+            if absent:
+                raise ValueError(
+                    f"pde_type 'bloch_equation' needs the quantitative maps {absent} in the "
+                    "batch; use 'wave_equation' for a smoothness prior."
+                )
+            coords = torch.cat([coords[k].to(u.device) for k in BLOCH_MAP_KEYS], dim=1)
         # If no T1/T2 maps provided, fall back to smoothness regularization
         if coords is None or coords.numel() == 0 or coords.shape[1] < 3:
-            return self._laplacian_2d(u)
+            return _laplacian(u)
 
         # Extract quantitative physical maps
         pd = coords[:, 0:1, ...]
@@ -155,22 +167,6 @@ class BlochEquation(PDE):
         # Loss residual enforces the image physics mathematically
         return u_mag - signal_bloch
 
-    def _laplacian_2d(self, u: torch.Tensor) -> torch.Tensor:
-        """Compute 2D Laplacian for smoothness regularization as a baseline PINN."""
-        u_real = u.real if u.is_complex() else u
-        kernel = torch.tensor(
-            [[0, 1, 0], [1, -4, 1], [0, 1, 0]], dtype=u_real.dtype, device=u_real.device
-        ).view(1, 1, 3, 3)
-        b, c, h, w = u_real.shape
-        kernel_expanded = kernel.expand(c, -1, -1, -1)
-        lap = F.conv2d(u_real, kernel_expanded, padding=1, groups=c)
-        if u.is_complex():
-            u_imag = u.imag
-            kernel_expanded_imag = kernel.expand(c, -1, -1, -1)
-            lap_imag = F.conv2d(u_imag, kernel_expanded_imag, padding=1, groups=c)
-            return torch.complex(lap, lap_imag)
-        return lap
-
 
 class MaxwellRegularizer(PDE):
     """Enforce electromagnetic constraints on coil sensitivity maps.
@@ -194,11 +190,6 @@ class MaxwellRegularizer(PDE):
         """
         super().__init__()
         self.weight = weight
-        # Laplacian kernel for harmonic constraint
-        laplacian = torch.tensor(
-            [[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]], dtype=torch.float32
-        ).view(1, 1, 3, 3)
-        self.register_buffer("kernel", laplacian)
 
     def compute_residual(
         self, sensitivity_map: torch.Tensor, coords: torch.Tensor = None
@@ -214,10 +205,7 @@ class MaxwellRegularizer(PDE):
             Laplacian residual - should be near zero for valid sensitivities
         """
         # Enforce Harmonic constraint: ∇²S ≈ 0
-        b, c, h, w = sensitivity_map.shape
-        kernel_expanded = self.kernel.to(sensitivity_map.device).expand(c, -1, -1, -1)
-        laplacian = F.conv2d(sensitivity_map, kernel_expanded, padding=1, groups=c)
-        return self.weight * laplacian
+        return self.weight * _laplacian(sensitivity_map)
 
 
 class PINNModule(nn.Module):
@@ -238,7 +226,7 @@ class PINNModule(nn.Module):
         Returns:
             Scalar loss value."""
         residual = self.pde.compute_residual(u, coords if coords is not None else torch.empty(0))
-        return self.weight * torch.mean(residual**2)
+        return self.weight * residual.abs().square().mean()
 
 
 def get_pde(name: str, **kwargs) -> PDE:

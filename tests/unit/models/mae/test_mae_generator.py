@@ -108,3 +108,15 @@ def test_a_seed_per_sample_masks_each_row_independently_of_the_batch() -> None:
         assert torch.equal(mask[i], alone[0])
     with pytest.raises(ValueError, match="one seed per sample"):
         g.random_masking(tokens, 0.75, [5, 6])
+
+
+def test_return_mask_marks_the_dropped_patches() -> None:
+    g = _tiny(mask_ratio=0.5)
+    x = torch.randn(2, 1, 32, 32)
+    with torch.no_grad():
+        pred, mask = g(x, mask_seed=3, return_mask=True)
+        assert torch.equal(pred, g(x, mask_seed=3))
+        # Dropped pixels carry no information: changing them leaves the output alone.
+        assert torch.allclose(g(torch.where(mask.bool(), 9.0, x), mask_seed=3), pred)
+        assert not torch.allclose(g(torch.where(mask.bool(), x, 9.0), mask_seed=3), pred)
+    assert mask.shape == x.shape and mask.mean() == 0.5

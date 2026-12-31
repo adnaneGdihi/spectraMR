@@ -46,7 +46,6 @@ model:
 training:
   input_domain: kspace
   output_domain: image
-  batch_size: 4
   max_iterations: 100000
   epochs: 80
   output_dir: experiments/results/ssdu_selfsup_m4raw

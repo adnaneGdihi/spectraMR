@@ -69,15 +69,11 @@ class TestModelConfigSchema:
         assert schema.model_domain == "kspace"
         assert schema.output_type == "complex"
 
-    def test_extra_keys_are_ignored_not_forbidden(self):
-        # H4: the model block is deliberately extra="ignore" (NOT forbid) — it
-        # is polymorphic and arch-specific knobs belong in model_kwargs. The
-        # forbid migration is tracked in
-        # TODO/backlog_model_block_strictness_2026_05_28.md. Until it lands,
-        # unknown top-level keys must be silently dropped (status quo), not
-        # rejected. See ModelConfigSchema docstring.
+    def test_old_architecture_knobs_are_dropped_and_other_keys_refused(self):
         schema = ModelConfigSchema(channel_multipliers=[1, 2, 4])
         assert not hasattr(schema, "channel_multipliers")
+        with pytest.raises(ValidationError, match="no setting 'chanel_multipliers'"):
+            ModelConfigSchema(chanel_multipliers=[1, 2, 4])
 
 
 class TestModelComponentSchema:

@@ -79,8 +79,8 @@ class TestStrategiesAndStepExecutor:
         losses = trainer.execute_step([config], epoch=1, global_step=0)
 
         # Asserts
-        assert "generator_loss" in losses
-        assert losses["generator_loss"].item() == 42.0
+        assert "g_total_loss" in losses
+        assert losses["g_total_loss"].item() == 42.0
 
         # Verify optimizer zero_grad
         dummy_optimizer.zero_grad.assert_called_once_with(set_to_none=True)
@@ -168,8 +168,8 @@ class TestStrategiesAndStepExecutor:
         losses = trainer.execute_step(configs, epoch=1, global_step=5)
 
         assert len(losses) == 2
-        assert losses["discriminator_loss"].item() == 1.0
-        assert losses["generator_loss"].item() == 2.0
+        assert losses["d_total_loss"].item() == 1.0
+        assert losses["g_total_loss"].item() == 2.0
 
         # Expected two separate backward/step executions
         assert mock_amp_policy.backward_and_step.call_count == 2

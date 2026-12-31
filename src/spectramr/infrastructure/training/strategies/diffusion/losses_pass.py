@@ -6,6 +6,10 @@ from typing import Any
 import torch
 
 from spectramr.infrastructure.training.strategies.diffusion.losses_forward import forward_pass
+from spectramr.infrastructure.training.strategies.diffusion.losses_own_objective import (
+    own_objective_pass,
+    owns_objective,
+)
 from spectramr.infrastructure.training.strategies.diffusion.losses_report import report_and_metrics
 from spectramr.infrastructure.training.strategies.diffusion.losses_terms import loss_terms
 from spectramr.infrastructure.training.strategies.score_sde_engine import ScoreSDEEngine
@@ -34,6 +38,7 @@ class LossContext:
     target_batch: Any = None
     target_for_loss: Any = None
     timesteps: Any = None
+    train_pair_is_image: bool = True
 
 
 class DiffusionLossAssembler:
@@ -57,7 +62,10 @@ def _run(
     ctx.input_batch = input_batch
     ctx.kwargs = kwargs
     ctx.target_batch = target_batch
-    forward_pass(self, ctx)
+    if owns_objective(self.generator_model):
+        own_objective_pass(self, ctx)
+    else:
+        forward_pass(self, ctx)
 
     ctx.epoch = epoch
     ctx.target_batch = target_batch

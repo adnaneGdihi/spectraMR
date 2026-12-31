@@ -12,15 +12,17 @@ import pytest
 import torch
 
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.schedulers.diffusion_scheduler import DiffusionScheduler
-from spectramr.infrastructure.training.strategies.complex_kspace_diffusion_strategy import (
-    ComplexKspaceDiffusionStrategy,
-)
 from spectramr.infrastructure.training.strategies.complex_kspace_diffusion_steps import (
     flat_rows,
     measurement_scale,
 )
+from spectramr.infrastructure.training.strategies.complex_kspace_diffusion_strategy import (
+    ComplexKspaceDiffusionStrategy,
+)
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+from tests.utils.weight_table_stub import weight_table
 
 T = 20
 
@@ -73,7 +75,9 @@ def _bare(config: SimpleNamespace | None = None) -> ComplexKspaceDiffusionStrate
     s._resolve_validation_sampling_steps = lambda: 5  # type: ignore[method-assign]
     s._resolved_kspace_diffusion = s._resolve_settings()
     gen = _EpsGen()
-    s.env = SimpleNamespace(generator=gen)
+    s.env = SimpleNamespace(generator=gen, losses=None)
+    s.loop_state = LoopState()
+    s._loss_weight_table = weight_table({"eps_matching": 1.0})
     return s
 
 
@@ -98,7 +102,7 @@ def test_training_feeds_the_noised_kspace_and_regresses_epsilon(declared) -> Non
     assert torch.equal(tensors["model_input"], seen)
     assert extra["provenance"]["dc_method"] == "hard"
     assert keys == {"model_input", "target"}
-    assert torch.isfinite(out["loss_total"]) and "loss_eps_kspace" in out
+    assert torch.isfinite(out["g_total_loss"]) and "loss_eps_kspace" in out
 
 
 def test_epsilon_round_trip_recovers_x0() -> None:

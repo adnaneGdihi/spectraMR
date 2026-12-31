@@ -78,7 +78,6 @@ class TestTrainingSettings:
             "training": {
                 "training_mode": "reconstruction",
                 "strategy_class": "reconstruction",
-                "batch_size": 4,
                 "epochs": 10,
                 "output_dir": "/tmp/test",
             },
@@ -274,7 +273,6 @@ class TestNestedConfigs:
             "training": {
                 "training_mode": "reconstruction",
                 "strategy_class": "reconstruction",
-                "batch_size": 4,
                 "epochs": 10,
                 "output_dir": "/tmp/test",
             },
@@ -323,7 +321,6 @@ class TestYAMLLoading:
             "training": {
                 "training_mode": "reconstruction",
                 "strategy_class": "reconstruction",
-                "batch_size": 4,
                 "epochs": 10,
                 "output_dir": str(tmp_path),
             },

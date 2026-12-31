@@ -7,9 +7,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.data.batch_types import BatchAdapter
 from spectramr.infrastructure.physics.fft_ops import fft2c
+from spectramr.infrastructure.training.loop_state import LoopState
+from spectramr.infrastructure.training.strategies.engine.step import compute_step_losses
 from spectramr.infrastructure.training.strategies.hssc_strategy import HSSCStrategy
 
 
@@ -116,3 +117,7 @@ def test_dc_clamps_to_the_batch_measured_kspace_on_the_mask() -> None:
     raw = {"input": input_img, "target": input_img, "mask": batch.mask, "measured_kspace": measured}
     out = s._reconstruct(input_img, BatchAdapter.from_dict(raw))
     assert torch.allclose(out, 2.0 * input_img, atol=1e-4)
+
+
+def test_the_step_runs_through_the_engine() -> None:
+    assert HSSCStrategy._compute_losses_impl is compute_step_losses

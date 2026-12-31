@@ -2,31 +2,19 @@
 
 from __future__ import annotations
 
-import warnings
-
 import pytest
 import torch
 
+from spectramr.models.construction.construct import construct_generator
 from spectramr.models.generators.vendor_aware_translation import VendorAwareTranslation
 
 _TINY = {"base_channels": 4, "depth": 2, "acquisition_embedding_dim": 8, "num_vendors": 2}
 
 
-def _factory():
-    from spectramr.models.init_registry import populate_model_registry
-
-    populate_model_registry()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        from spectramr.models.factories.model_factory import ModelFactory
-
-        return ModelFactory()
-
-
 def test_registry_builds_the_real_model_and_declares_vendor_conditioning() -> None:
     from spectramr.models.registry import MODEL_REGISTRY
 
-    model = _factory().create_generator(
+    model = construct_generator(
         model_type="vendor_aware_translation",
         in_channels=1,
         out_channels=1,

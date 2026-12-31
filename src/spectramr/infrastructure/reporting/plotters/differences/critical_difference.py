@@ -21,7 +21,7 @@ from spectramr.core.metrics.meta_evaluation.critical_difference import (
 )
 from spectramr.infrastructure.reporting.metadata import RunMetadata
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
-from spectramr.infrastructure.reporting.style import column_width, use_default_style
+from spectramr.infrastructure.reporting.style import column_width, pretty_label, use_default_style
 
 from . import _slices
 
@@ -66,7 +66,7 @@ def make(
     ax.axhline(0, color=ink["ink"], lw=0.8)
     for r in range(1, k + 1):
         ax.plot([r, r], [0, 0.18], color=ink["ink"], lw=0.6)
-        ax.text(r, 0.35, str(r), ha="center", fontsize=7)
+        ax.text(r, 0.35, str(r), ha="center")
     for i, (arm, r) in enumerate(zip(arms, mean, strict=True)):
         left = i < half
         row = -(i + 1) if left else -(k - i)
@@ -78,7 +78,6 @@ def make(
             f"{arm}  {r:.2f}" if left else f"{r:.2f}  {arm}",
             ha="right" if left else "left",
             va="center",
-            fontsize=7,
         )
     for depth, (lo, hi) in enumerate(cliques(mean, cd)):
         y = -0.35 - 0.22 * depth
@@ -90,11 +89,10 @@ def make(
             solid_capstyle="round",
         )
     ax.plot([1, 1 + cd], [1.35, 1.35], color=ink["ink"], lw=1.2)
-    ax.text(1 + cd / 2, 1.5, f"CD = {cd:.2f}", ha="center", fontsize=7)
+    ax.text(1 + cd / 2, 1.5, f"CD = {cd:.2f}", ha="center")
     p = friedman_p(ranks)
     ax.set_title(
-        f"{name}: mean rank over {n} subjects, Friedman p = {p:.2g} ({_slices.PHASE_NOTE})",
-        fontsize=8,
+        f"{pretty_label(name)}: mean rank over {n} subjects, Friedman p = {p:.2g} ({_slices.PHASE_NOTE})",
     )
     ax.axis("off")
     return _frame.finish(fig, out_path, formats, dpi, metadata)

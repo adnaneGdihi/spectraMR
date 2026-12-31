@@ -85,6 +85,11 @@ OptimizationStepConfig = dict[str, Any]
 #   "closure": Callable[[], torch.Tensor]  (must return loss tensor)
 #   "model": nn.Module
 #   "name": str (optional, defaults to "model")
+#   "own_optimizer": bool (optional) -- the optimizer steps a module the strategy owns
+#                    (``register_owned_module(own_optimizer=True)``), never an engine's
+
+#: A step's loss is recorded under the name strategies give that total (#1687).
+_TOTAL_KEY = {"generator": "g_total_loss", "discriminator": "d_total_loss"}
 
 
 class StepExecutor:
@@ -121,6 +126,8 @@ class StepExecutor:
             )
         self.amp_helper = amp_helper
         self.amp_policy = amp_policy
+        #: Steps an ``own_optimizer`` config: an engine's policy knows only its own optimizers.
+        self._own_policy = amp_policy
         self.enable_memory_monitoring = enable_memory_monitoring
         self.activation_offload = activation_offload
         # Attached by the training loop for its run; None keeps the guard's
@@ -187,7 +194,7 @@ class StepExecutor:
         self.amp_policy = policy
         self._negotiate_capabilities()
 
-    def _guard_loss(self, loss: Any, *, name: str, global_step: int) -> None:
+    def _guard_loss(self, loss: Any, *, name: str, global_step: int, policy: Any = None) -> None:
         """Run the policy's pre-backward loss guard, or the default one.
 
         The rule lives on ``IStepPolicy.guard_loss`` so a backend with its own
@@ -198,7 +205,7 @@ class StepExecutor:
         syncing to raise.
         """
         scaler = self.amp_helper.scaler
-        guard = getattr(self.amp_policy, "guard_loss", None)
+        guard = getattr(policy or self.amp_policy, "guard_loss", None)
         if not callable(guard):
             guard = guard_nonfinite_loss
         guard(
@@ -251,7 +258,8 @@ class StepExecutor:
             clip_and_log_fn: Optional gradient clip+log fn.
 
         Returns:
-            Dict mapping step names to their loss tensors.
+            Loss tensors by step: the total's own key for the generator and
+            discriminator steps, ``{name}_loss`` otherwise.
         """
         if isinstance(step_configs, dict):
             step_configs = [step_configs]
@@ -273,8 +281,16 @@ class StepExecutor:
                 "losses.gan.disc_updates: 1 or gradient_accumulation_steps: 1."
             )
 
+        own = [c.get("name") for c in step_configs if c.get("own_optimizer")]
+        if own and self._policy_owns_accumulation and self.requested_gradient_accumulation_steps > 1:
+            raise ValueError(
+                f"{own} step an optimizer of their own beside an engine that accumulates "
+                "gradients itself: use optimization.gradient.accumulation_steps: 1."
+            )
+
         for idx, config in enumerate(step_configs):
             optimizer = config["optimizer"]
+            policy = self._own_policy if config.get("own_optimizer") else self.amp_policy
             closure = config["closure"]
             model = config.get("model")
             name = config.get("name", f"step_{idx}")
@@ -355,9 +371,9 @@ class StepExecutor:
             if loss is not None:
                 # Pre-backward finite guard; the rule lives on the policy so a
                 # backend with its own overflow handling can no-op it.
-                self._guard_loss(loss, name=name, global_step=global_step)
+                self._guard_loss(loss, name=name, global_step=global_step, policy=policy)
 
-                losses_record[f"{name}_loss"] = loss.detach()
+                losses_record[_TOTAL_KEY.get(name, f"{name}_loss")] = loss.detach()
 
                 # Handle Gradient Accumulation scaling
                 if self._divides_loss:
@@ -375,7 +391,7 @@ class StepExecutor:
                 # forward above for DDP; this one covers FSDP, which reads the flag
                 # at backward time.
                 with _suppress_ddp_sync(model, perform_step):
-                    self.amp_policy.backward_and_step(
+                    policy.backward_and_step(
                         loss=loss,
                         optimizer=optimizer,
                         model=model,

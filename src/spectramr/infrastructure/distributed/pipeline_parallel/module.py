@@ -30,6 +30,7 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from spectramr.infrastructure.distributed.pipeline_parallel import transport
+from spectramr.infrastructure.distributed.tensor_broadcast import broadcast_tensors
 
 __all__ = ["PP_GROUP_ATTR", "PipelinedGenerator", "pipelined_of"]
 
@@ -261,8 +262,8 @@ class PipelinedGenerator(nn.Module):
     def _sync_replica_buffers(self) -> None:
         if self.replica_group is None:
             return
-        for buf in self.stage.buffers():  # as DDP's broadcast_buffers does each forward
-            dist.broadcast(buf, src=self.replica_src, group=self.replica_group)
+        # As DDP's broadcast_buffers does each forward.
+        broadcast_tensors(self.stage.buffers(), src=self.replica_src, group=self.replica_group)
 
 
 def _carries_grad(entry: Any) -> bool:

@@ -20,6 +20,7 @@ from spectramr.config.settings import TrainingSettings
 from spectramr.core.metrics.coil_manifold import as_interleaved
 from spectramr.data.batch_types import BatchAdapter
 from spectramr.infrastructure.physics.fft_ops import fft2c
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.ambient_diffusion_strategy import (
     AmbientDiffusionStrategy,
     ambient_diffusion_step,
@@ -99,7 +100,8 @@ def test_strategy_wires_ambient_mechanism():
 
     src = inspect.getsource(AmbientDiffusionStrategy)
     assert "split_acquired_mask" in src  # SSDU Λ/Θ split lifted onto diffusion
-    assert "ambient_consistency" in src.lower()
+    terms = AmbientDiffusionStrategy._own_terms.__globals__["own_terms"]
+    assert "ambient_consistency" in inspect.getsource(terms).lower()
     assert "theta" in src.lower()
 
 
@@ -187,7 +189,9 @@ def _coil_measurement(coils: int = 4, n: int = 16, *, rows: int = 2):
 
 def _bare_strategy(gen) -> AmbientDiffusionStrategy:
     strategy = object.__new__(AmbientDiffusionStrategy)
-    strategy.env = SimpleNamespace(generator=gen)
+    strategy.env = SimpleNamespace(generator=gen, losses=None)
+    strategy.config = SimpleNamespace(losses=None)
+    strategy.loop_state = LoopState()
     strategy.theta_fraction, strategy.ambient_weight, strategy.denoise_weight = 0.4, 1.0, 1.0
     strategy._split_root, strategy._ambient_rng = 0, torch.Generator().manual_seed(0)
     strategy._declare_model_input = lambda *a, **k: None
@@ -241,7 +245,7 @@ def test_the_training_loss_reaches_the_network(coils):
     out = _bare_strategy(gen)._compute_losses_impl(
         fields["input"], fields["target"], 0, batch=BatchAdapter.from_dict(fields)
     )
-    out["loss"].backward()
+    out["g_total_loss"].backward()
     assert out["loss_ambient_consistency"] > 0
     assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in gen.parameters())
 

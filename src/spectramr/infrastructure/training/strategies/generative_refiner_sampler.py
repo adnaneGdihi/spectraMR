@@ -1,4 +1,4 @@
-"""Sampling loop of the generative refiner, moved out of the class file."""
+"""Sampling loop of the generative refiner."""
 
 from __future__ import annotations
 

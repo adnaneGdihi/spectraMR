@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.physics.fft_ops import fft2c
 
 
@@ -56,6 +57,7 @@ class TestTheEquivariantImagingObjectiveReachesTheUNet:
         )
         s = EquivariantImagingStrategy.__new__(EquivariantImagingStrategy)
         s.config = cfg
+        s.loop_state = LoopState()
         s.env = SimpleNamespace(generator=generator, config=cfg, losses={})
         s.logging_service = None
         s.state = SimpleNamespace(config=cfg)

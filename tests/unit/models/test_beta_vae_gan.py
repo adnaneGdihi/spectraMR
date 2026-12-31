@@ -74,3 +74,14 @@ def test_total_loss_finite_and_gradient_flow():
     out = model.forward_full(x)
     assert torch.isfinite(out["total_loss"]).all()
     assert_gradient_flows(model, out["total_loss"])
+
+
+def test_the_generator_forward_skips_the_internal_critic():
+    """The trained critic is the strategy's; the internal one must not run or wait for a gradient."""
+    model = _model()
+    calls = []
+    model.discriminator.register_forward_hook(lambda *_: calls.append(1))
+    model(torch.randn(2, 1, 32, 32)).mean().backward()
+    assert not calls
+    trainable = {n for n, p in model.named_parameters() if p.requires_grad}
+    assert not any(n.startswith("discriminator.") for n in trainable)

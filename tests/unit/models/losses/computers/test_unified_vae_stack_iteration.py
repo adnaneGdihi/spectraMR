@@ -50,7 +50,7 @@ def _settings(losses: dict, training: dict | None = None) -> TrainingSettings:
         "data": {"dataset_type": "synthetic"},
         "optimization": {},
         "logging": {},
-        "losses": {"output_domain": "image", **losses},
+        "losses": {"policy": {"output_domain": "image"}, **losses},
     }
     if training is not None:
         data["training"] = training

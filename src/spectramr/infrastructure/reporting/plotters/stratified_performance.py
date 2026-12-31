@@ -8,9 +8,22 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from spectramr.infrastructure.reporting.legend import (
+    arm_palette,
+    collect_handles,
+    reserve_legend_space,
+    shared_legend,
+    sparse_ticks,
+)
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.palette import RULE
 from spectramr.infrastructure.reporting.plotters._stats import t_ci_half_width
-from spectramr.infrastructure.reporting.style import colour_for, save_figure, use_default_style
+from spectramr.infrastructure.reporting.style import (
+    column_width,
+    pretty_label,
+    save_figure,
+    use_default_style,
+)
 
 
 def make(
@@ -24,7 +37,7 @@ def make(
     dpi: int = 600,
     metadata: RunMetadata | None = None,
 ) -> Path | None:
-    """Bar plot of metric per subgroup with 95 % CI.
+    """Mean per subgroup with its 95 % CI, one marker per method.
 
     Args:
         stratified_df: Long table with at minimum
@@ -44,8 +57,10 @@ def make(
     methods = list(sub["method"].unique()) if "method" in sub.columns else ["overall"]
     groups = list(sub[group_col].unique())
 
-    fig, ax = plt.subplots(figsize=(0.4 * len(groups) + 1.5, 2.6))
-    bar_width = 0.8 / max(len(methods), 1)
+    width = min(column_width("double"), max(column_width("single"), 0.5 * len(groups) + 1.2))
+    fig, ax = plt.subplots(figsize=(width, 2.3))
+    step = 0.7 / max(len(methods), 1)
+    palette = arm_palette([str(m) for m in methods])
     x = np.arange(len(groups))
 
     for i, m in enumerate(methods):
@@ -62,25 +77,31 @@ def make(
                 # Student-t CI half-width — z=1.96 is too narrow for small n
                 # (see _stats.t_ci_half_width).
                 ci_half.append(t_ci_half_width(v))
-        offset = (i - (len(methods) - 1) / 2) * bar_width
-        ax.bar(
-            x + offset,
+        # markers, not bars: these scores have no meaningful zero to grow a bar from
+        ax.errorbar(
+            x + (i - (len(methods) - 1) / 2) * step,
             means,
-            width=bar_width,
             yerr=ci_half,
-            color=colour_for(str(m), fallback_index=i),
+            fmt="o",
+            ms=4,
+            capsize=2,
+            elinewidth=0.9,
+            color=palette[str(m)],
             label=str(m),
-            alpha=0.85,
-            error_kw={"elinewidth": 0.8, "capsize": 2},
         )
 
     ax.set_xticks(x)
-    ax.set_xticklabels(groups, rotation=20, ha="right", fontsize=7)
-    ax.set_ylabel(metric)
-    ax.set_xlabel(group_col)
-    ax.legend(frameon=False, fontsize=6, loc="best")
+    ax.set_xticklabels(groups)
+    ax.set_xlim(-0.6, len(groups) - 0.4)
+    for edge in x[:-1] + 0.5:
+        ax.axvline(edge, color=RULE, lw=0.5, zorder=0)
+    ax.set_ylabel(pretty_label(metric))
+    ax.set_xlabel(pretty_label(group_col))
+    sparse_ticks(ax, axes="y")
+    if len(methods) > 1:
+        shared_legend(fig, *collect_handles([ax]))
 
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, reserve_legend_space(fig), 1, 1))
     if metadata is not None:
         stamp_figure(fig, metadata)
     out_path = Path(out_path)

@@ -7,11 +7,11 @@ each wrapper through the generic route.
 
 from __future__ import annotations
 
-import warnings
-
 import pytest
 from torch import nn
 
+from spectramr.models.construction.construct import construct_generator
+from spectramr.models.construction.lookup import generator_class
 from spectramr.models.generators.chi_square_diffusion_generator import ChiSquareDiffusionGenerator
 from spectramr.models.generators.cold_diffusion_generator import ColdDiffusionGenerator
 from spectramr.models.generators.laplace_diffusion_generator import LaplaceDiffusionGenerator
@@ -41,16 +41,8 @@ def _tiny(monkeypatch: pytest.MonkeyPatch) -> None:
     register_tiny(monkeypatch)
 
 
-def _factory():
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        from spectramr.models.factories.model_factory import ModelFactory
-
-        return ModelFactory()
-
-
 def _build(name: str, node: object, **kwargs: object):
-    return _factory().create_generator(
+    return construct_generator(
         name,
         in_channels=3,
         out_channels=2,
@@ -88,9 +80,8 @@ def test_a_module_instance_is_not_a_denoiser(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", _ROUTED)
-def test_the_factory_routes_every_wrapper_name_generically(name: str) -> None:
-    route, cls = _factory().model_creator.generator_kwargs_route(name)
-    assert route == "direct" and cls is not None
+def test_every_wrapper_name_is_a_generator(name: str) -> None:
+    assert generator_class(name) is not None
 
 
 def test_the_wrapper_slots_are_unswept_and_default_the_channels() -> None:

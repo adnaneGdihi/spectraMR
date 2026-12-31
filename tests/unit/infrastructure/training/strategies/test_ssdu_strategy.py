@@ -192,7 +192,7 @@ def test_val_loss_is_the_ssdu_objective_on_a_fixed_split(_ssdu_run) -> None:
     """val_loss was an L1 of |image| against k-space channel 0, 30x the training loss."""
     _, strategy, train, val = _ssdu_run
     with torch.no_grad():
-        train_loss = float(strategy._compute_losses_impl(train.input, train.target, 0, batch=train)["loss"])
+        train_loss = float(strategy._compute_losses_impl(train.input, train.target, 0, batch=train)["g_total_loss"])
         first = strategy.validation_step(val.input, val.target, batch_data=val)["val_loss"]
         second = strategy.validation_step(val.input, val.target, batch_data=val)["val_loss"]
     assert 0.1 < float(first) / train_loss < 10.0

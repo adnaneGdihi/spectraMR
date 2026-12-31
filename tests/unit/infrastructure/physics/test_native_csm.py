@@ -39,31 +39,29 @@ def _kspace(dtype: torch.dtype = torch.complex64, device: str = "cpu") -> torch.
     return fft2c((sens * obj)[None]).to(dtype).to(device)
 
 
-def _reference_power_iter(k: torch.Tensor, kernel: int, num_iter: int) -> torch.Tensor:
-    """The owner's algorithm in complex128: seeded start, box-smoothed inner product, normalise."""
-    start = torch.randn(1, 1, _N, _N, _C, dtype=k.dtype, generator=torch.Generator().manual_seed(0))
-    img = ifft2c(k).permute(0, 2, 3, 1).unsqueeze(1).to(torch.complex128)
-    v = start.to(torch.complex128)
-    v = v / (v.norm(dim=-1, keepdim=True) + 1e-8)
+def _agreement(k: torch.Tensor, kernel: int, got: torch.Tensor) -> torch.Tensor:
+    """``|<e, got>|`` per pixel with signal, ``e`` the largest eigenvector of the coil covariance
+    averaged over ``kernel`` x ``kernel`` pixels: 1 where ``got`` is that vector in any phase."""
+    img = ifft2c(k.to(torch.complex128))[0]
+    cov = (img[:, None] * img[None].conj()).reshape(_C * _C, 1, _N, _N)
     box = torch.ones(1, 1, kernel, kernel, dtype=torch.float64) / kernel**2
-    for _ in range(num_iter):
-        inner = (img.conj() * v).sum(-1)
-        h, w = inner.shape[-2:]
-        smooth = torch.complex(
-            F.conv2d(inner.real, box, padding=kernel // 2)[..., :h, :w],
-            F.conv2d(inner.imag, box, padding=kernel // 2)[..., :h, :w],
-        ).unsqueeze(-1)
-        v = img * smooth
-        v = v / (v.norm(dim=-1, keepdim=True) + 1e-8)
-    return v.squeeze(1).permute(0, 3, 1, 2)
+    mean = torch.complex(
+        F.conv2d(cov.real, box, padding=kernel // 2)[..., :_N, :_N],
+        F.conv2d(cov.imag, box, padding=kernel // 2)[..., :_N, :_N],
+    )
+    vectors = torch.linalg.eigh(mean.reshape(_C, _C, _N, _N).permute(2, 3, 0, 1)).eigenvectors
+    dot = (vectors[..., -1].permute(2, 0, 1).conj() * got[0]).sum(0).abs()
+    rss = img.abs().pow(2).sum(0).sqrt()
+    return dot[rss > 0.2 * rss.max()]
 
 
-def test_power_iteration_matches_the_complex128_reference_where_there_is_signal() -> None:
+def test_power_iteration_gives_the_largest_eigenvector_of_the_local_covariance() -> None:
     k = _kspace()
     got = estimate_csm_power_iter(k, _C, kernel_size=7, num_iter=10).to(torch.complex128)
-    ref = _reference_power_iter(k, 7, 10)
-    signal = ifft2c(k).abs().pow(2).sum(1).sqrt() > 0.2 * ifft2c(k).abs().pow(2).sum(1).sqrt().max()
-    assert (got - ref).abs().amax(1)[signal].max() < 1e-4
+    assert (_agreement(k, 7, got) - 1).abs().max() < 1e-4
+    coil_images = ifft2c(k.to(torch.complex128))  # what the maps were before: no window at all
+    plain = coil_images / coil_images.abs().pow(2).sum(1, keepdim=True).sqrt()
+    assert (_agreement(k, 7, plain) - 1).abs().max() > 1e-3
 
 
 def test_calibrated_power_iteration_confines_then_normalises() -> None:
@@ -71,13 +69,7 @@ def test_calibrated_power_iteration_confines_then_normalises() -> None:
     got = estimate_smaps_calibrated(k, log_scaled=False, kernel_size=6, acs_size=24).to(
         torch.complex128
     )
-    ref = _reference_power_iter(_confine_to_acs(k, 24), 6, 10)
-    ref = ref / torch.sqrt(ref.abs().pow(2).sum(1, keepdim=True) + 1e-8)
-    signal = ifft2c(k).abs().pow(2).sum(1).sqrt() > 0.2 * ifft2c(k).abs().pow(2).sum(1).sqrt().max()
-    assert (got - ref).abs().amax(1)[signal].max() < 1e-4
-    assert torch.allclose(
-        got.abs().pow(2).sum(1)[signal], torch.ones(1, dtype=torch.float64), atol=1e-5
-    )
+    assert (_agreement(_confine_to_acs(k, 24), 6, got) - 1).abs().max() < 1e-4
 
 
 def test_a_tensor_that_requires_grad_raises_and_the_calibrated_owner_detaches() -> None:

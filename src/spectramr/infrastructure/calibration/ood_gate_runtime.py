@@ -89,6 +89,10 @@ class OODGateRuntime:
         self._sums = VolumeResidualSums()
         self._decisions: list[GateDecision] | None = None
 
+    def fresh(self) -> "OODGateRuntime":
+        """The same gate with no volume observed: one runtime holds one run's sums and decisions."""
+        return OODGateRuntime(self._gate, self._on_reject)
+
     def observe(self, file_id: str, k_pred: Tensor, y: Tensor, mask: Tensor) -> None:
         """Add this slice's squared residual sums to the volume's running pair; no host sync.
 

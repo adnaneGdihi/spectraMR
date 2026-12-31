@@ -23,7 +23,7 @@ from torch import nn
 from spectramr.config.schemas.child_node import ChildNode
 from spectramr.core.metrics.coil_manifold import as_complex_coils
 from spectramr.models.child_slots import ChildSlot
-from spectramr.models.factories.child_builder import build_child
+from spectramr.models.construction.child_builder import build_child
 from spectramr.models.registry import register_model
 
 LOSS_KEY = "loss_direction_capture"

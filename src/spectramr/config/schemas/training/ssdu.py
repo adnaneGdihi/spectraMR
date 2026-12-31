@@ -12,6 +12,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from spectramr.config.schemas.training.earlier_scan import EarlierScanConfigSchema
+
 
 class SSDUTrainingConfigSchema(BaseModel):
     """Parameters for the SSDU Lambda/Theta k-space split (+ Robust SSDU)."""
@@ -154,6 +156,15 @@ class SSDUTrainingConfigSchema(BaseModel):
             "pulled to the acquisition's band without any reference. Needs "
             "`support_mask` in the batch (`complementary_rep_masking` emits it). "
             "Vanilla SSDU only: Robust SSDU scores all of Omega with its own weights."
+        ),
+    )
+
+    earlier_scan: EarlierScanConfigSchema | None = Field(
+        default=None,
+        description=(
+            "Reconstruct the new scan with an earlier scan of the same patient. Needs "
+            "model_type earlier_scan_unrolled, data.emit_heldout_repetitions and the "
+            "data.target_mode that earlier_scan.scans names."
         ),
     )
 

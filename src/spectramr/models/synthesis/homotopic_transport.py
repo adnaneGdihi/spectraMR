@@ -248,29 +248,8 @@ class HomotopicTransport(nn.Module):
         return total, losses
 
 
-def create_homotopic_transport(
-    hidden_channels: int = 64,
-    num_steps: int = 10,
-) -> HomotopicTransport:
-    """Factory function for Homotopic Transport.
-
-    Args:
-        hidden_channels: Feature channels
-        num_steps: Transport steps
-
-    Returns:
-        Configured model
-    """
-    return HomotopicTransport(
-        in_channels=2,
-        hidden_channels=hidden_channels,
-        num_steps=num_steps,
-    )
-
-
 __all__ = [
     "HomotopicTransport",
     "IntensityTransformer",
     "TransportPotentialNet",
-    "create_homotopic_transport",
 ]

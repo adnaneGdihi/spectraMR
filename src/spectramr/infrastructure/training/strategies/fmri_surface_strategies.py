@@ -25,10 +25,10 @@ References:
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.data.batch_types import read_batch_field
@@ -36,12 +36,14 @@ from spectramr.infrastructure.physics.manifolds.spd_manifold import (
     SPDManifold,
 )
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.cortical_flatten import flatten_pair_to_disk
 from spectramr.infrastructure.training.strategies.fmri_surface_steps import (
-    cortical_losses,
-    hrf_losses,
-    riemannian_losses,
+    conformal_curvature,
+    flattened_inputs,
+    noised_hrf,
+    noised_spd,
 )
 from spectramr.infrastructure.training.strategies.loss_folding import (
     declared_loss_weights,
@@ -50,11 +52,17 @@ from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
 )
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
+
+from .engine import LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin
+from .engine.terms import Term, graded_loss
+from .listed_loss_build import pair_term
 
 logger = logging.getLogger(__name__)
 
 
-class CorticalConformalFMRIReconStrategy(BaseTrainingStrategy):
+class CorticalConformalFMRIReconStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Surface-based BOLD reconstruction in conformal cortical coordinates."""
 
     capabilities = StrategyCapabilities(
@@ -109,17 +117,17 @@ class CorticalConformalFMRIReconStrategy(BaseTrainingStrategy):
         )
         return super().validation_step(x_disk, y_disk, **kwargs)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        return cortical_losses(self, input_batch, target_batch, epoch, **kwargs)
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        return flattened_inputs(step, type(self).__name__)
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            Term("cortical_fmri_recon", graded_loss("l1"), "l1"),
+            Term("cortical_fmri_conformal_curvature", conformal_curvature, self.lambda_curv),
+        )
 
 
-class RiemannianDFCDiffusionStrategy(BaseTrainingStrategy):
+class RiemannianDFCDiffusionStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Riemannian DSM on Sym⁺(n) for dynamic-FC generation.
 
     Caller supplies a batch of clean FC matrices via ``input_batch``
@@ -139,8 +147,10 @@ class RiemannianDFCDiffusionStrategy(BaseTrainingStrategy):
         "defined."
     )
 
-    # Computes its own objective and reads no `losses:` block, so an empty builder stack
-    # is the design (LossBuilder.validate) and any declared image loss is a decoy.
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "score_matching": "image_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"score_matching"})
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
 
@@ -156,14 +166,15 @@ class RiemannianDFCDiffusionStrategy(BaseTrainingStrategy):
             self.sigma_max,
         )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        return riemannian_losses(self, input_batch, target_batch, epoch, **kwargs)
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        return noised_spd(self, step.input_batch)
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        sigma = prepared.batch_context["sigma"]
+        return Prediction(self.generator_model(prepared.model_input, sigma))
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (pair_term(self, "riemannian_dfc_dsm", "score_matching"),)
 
     @torch.no_grad()
     def validation_step(
@@ -188,11 +199,11 @@ class RiemannianDFCDiffusionStrategy(BaseTrainingStrategy):
         computer = self._get_validation_metrics_computer(self.config)
         metrics = {f"val_{k}": v for k, v in computer.compute(denoised, clean).items()}
         target_score = -noise / sigma.view(-1, 1, 1).clamp_min(1e-6)
-        metrics["val_riemannian_dfc_dsm"] = F.mse_loss(score, target_score)
+        metrics["val_riemannian_dfc_dsm"] = shared_loss("l2")(score, target_score)
         return metrics
 
 
-class HRFManifoldDiffusionStrategy(BaseTrainingStrategy):
+class HRFManifoldDiffusionStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """1-D diffusion over the HRF function manifold."""
 
     validation_skips_input_preparation = (
@@ -205,12 +216,13 @@ class HRFManifoldDiffusionStrategy(BaseTrainingStrategy):
     )
 
     inference_requires: ClassVar[str | None] = (
-        "Its generator is a score network over haemodynamic responses and no sampler is "
-        "defined."
+        "Its generator is a score network over haemodynamic responses and no sampler is defined."
     )
 
-    # Computes its own objective and reads no `losses:` block, so an empty builder stack
-    # is the design (LossBuilder.validate) and any declared image loss is a decoy.
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "score_matching": "image_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"score_matching"})
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = False
 
@@ -226,14 +238,15 @@ class HRFManifoldDiffusionStrategy(BaseTrainingStrategy):
             self.sigma_max,
         )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        return hrf_losses(self, input_batch, target_batch, epoch, **kwargs)
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        return noised_hrf(self, step.input_batch, step.target_batch)
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        score = self.generator_model(prepared.model_input, prepared.batch_context["sigma"])
+        return Prediction(score.squeeze(1) if score.dim() == 3 else score)
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (pair_term(self, "hrf_diffusion_dsm", "score_matching"),)
 
     @torch.no_grad()
     def validation_step(
@@ -251,11 +264,15 @@ class HRFManifoldDiffusionStrategy(BaseTrainingStrategy):
         self.generator_model.train()
         if score.dim() == 3:
             score = score.squeeze(1)
-        denoised = noisy + sigma.view(-1, 1) * score
+        # Unlike the SPD arm, training regresses the true score -noise / sigma of unit noise,
+        # so Tweedie's step is sigma**2.
+        denoised = noisy + sigma.view(-1, 1).square() * score
         computer = self._get_validation_metrics_computer(self.config)
         metrics = {f"val_{k}": v for k, v in computer.compute(denoised, clean).items()}
         target_score = -noise / sigma.view(-1, 1).clamp_min(1e-6)
-        metrics["val_hrf_diffusion_dsm"] = F.mse_loss(score, target_score)
+        metrics["val_hrf_diffusion_dsm"] = shared_loss("l2")(
+            score, target_score
+        )
         return metrics
 
 

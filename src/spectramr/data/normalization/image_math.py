@@ -137,6 +137,11 @@ def normalize_percentile(
     return normalized, scalar_like(stats["scale"], data)
 
 
+def percentile_scale(data: torch.Tensor, percentile: float) -> torch.Tensor:
+    """The scale :func:`normalize_percentile` divides ``data`` by, for a target scaled elsewhere."""
+    return normalize_percentile(data, percentile=percentile, clamp=False)[1]
+
+
 def denormalize_percentile(
     data: torch.Tensor,
     scale: torch.Tensor,

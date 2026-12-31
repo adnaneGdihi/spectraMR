@@ -18,7 +18,6 @@ from spectramr.data.collation.strategies import (
 
 from .exceptions import (
     DatasetNotFoundError,
-    DatasetTypeNotSupportedError,
     DatasetValidationError,
 )
 
@@ -26,7 +25,6 @@ __all__ = [
     "CollateStrategy",
     "CollateStrategyFactory",
     "DatasetNotFoundError",
-    "DatasetTypeNotSupportedError",
     "DatasetValidationError",
     "GraphCollateStrategy",
     "PhysicsCollateStrategy",

@@ -54,7 +54,6 @@ class TestFullTrainingIntegration:
                 "in_channels": 2,
                 "out_channels": 2,
                 "base_channels": 16,  # Minimal for speed
-                "num_res_units": 1,
                 "spatial_dims": 2,
             },
             "data": {
@@ -63,7 +62,7 @@ class TestFullTrainingIntegration:
                 "sampling": {"patch_size": [64, 64, 1]},
                 "processing": {"enable_kspace_normalization": True},
             },
-            "acceleration": {
+            "undersampling": {
                 "base_acceleration": 4.0,
                 "center_fraction": 0.08,
             },
@@ -108,7 +107,6 @@ class TestFullTrainingIntegration:
                 "save_top_k": 1,
                 "monitor": "val_loss",
                 "mode": "min",
-                "save_last": True,
             },
             "validation": {
                 "schedule": {"interval_epochs": 1},
@@ -146,7 +144,6 @@ class TestFullTrainingIntegration:
                 "in_channels": 2,
                 "out_channels": 2,
                 "base_channels": 16,
-                "num_res_units": 1,
                 "spatial_dims": 2,
             },
             "data": {
@@ -155,7 +152,7 @@ class TestFullTrainingIntegration:
                 "sampling": {"patch_size": [64, 64, 1]},
                 "processing": {"enable_kspace_normalization": True},
             },
-            "acceleration": {
+            "undersampling": {
                 "base_acceleration": 4.0,
                 "center_fraction": 0.08,
             },
@@ -292,7 +289,7 @@ class TestFullTrainingIntegration:
                 "loader": {"batch_size": 2},
                 "sampling": {"patch_size": [64, 64, 1]},
             },
-            "acceleration": {
+            "undersampling": {
                 "base_acceleration": 4.0,
             },
             "optimization": {
@@ -513,7 +510,7 @@ class TestMultiStrategyTraining:
                 "loader": {"batch_size": 2, "num_workers": 0},
                 "sampling": {"patch_size": [64, 64, 1]},
             },
-            "acceleration": {
+            "undersampling": {
                 "base_acceleration": 4.0,
             },
             "optimization": {

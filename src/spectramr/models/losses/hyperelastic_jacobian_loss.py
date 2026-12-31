@@ -150,7 +150,7 @@ class HyperelasticJacobianLoss(nn.Module):
             prediction: Primary prediction (often the reconstructed image).
             target: Ignored — this is a regularisation loss, not a
                 reconstruction loss.  Accepts ``target`` for API
-                compatibility with ``ILoss`` protocol.
+                compatibility with the common loss signature.
             intermediate_outputs: List of intermediate outputs from the generator.
                 If provided, the first element is assumed to be the deformation field.
                 Otherwise, falls back to using `prediction` directly.

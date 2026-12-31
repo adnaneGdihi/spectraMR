@@ -23,17 +23,18 @@ target k-space coordinates is observed (the ULF setting).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from functools import lru_cache
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.distributed.owned_modules import OWNED_PARAM_GROUP
 
 from .diffusion import DiffusionTrainingStrategy
+from .listed_loss_build import listed_loss
 from .owned_param_groups import add_owned_param_group
 
 
@@ -64,8 +65,12 @@ class CoordKSpaceGenStrategy(DiffusionTrainingStrategy):
     siren_hidden: int = 256
     siren_layers: int = 4
     omega_first: float = 30.0
-    lambda_dc: float = 1.0
-    lambda_radial: float = 1e-2
+
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "siren_kspace_fidelity": "kspace_losses",
+        "radial_profile_match": "kspace_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"radial_profile_match"})
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -123,7 +128,7 @@ class CoordKSpaceGenStrategy(DiffusionTrainingStrategy):
         # ``kspace`` is an image-domain alias in the subject builder; only measured_kspace is k-space.
         real_k = read_batch_field(batch, "measured_kspace")
         if real_k is None:
-            if self.lambda_dc > 0.0 or self.lambda_radial > 0.0:
+            if any(self._live_loss_weight(name) > 0.0 for name in self.required_losses):
                 raise ValueError(
                     "coord_kspace_gen requires batch['measured_kspace'] (the acquired k-space, "
                     "e.g. from the m4raw dataset); without it the SIREN k-space terms would "
@@ -152,20 +157,18 @@ class CoordKSpaceGenStrategy(DiffusionTrainingStrategy):
         pred_k = torch.complex(out[..., 0], out[..., 1]).view(-1, 1, H, W).expand_as(real_k)
 
         mask = read_batch_field(batch, "kspace_mask")
-        if mask is not None:
-            dc = self.lambda_dc * ((pred_k - real_k).abs() * mask).pow(2).mean()
-        else:
-            dc = self.lambda_dc * (pred_k - real_k).abs().pow(2).mean()
+        fidelity = listed_loss(self, "siren_kspace_fidelity")(pred_k, real_k, mask)
+        dc = self._live_loss_weight("siren_kspace_fidelity") * fidelity
         base["loss_kspace_dc"] = dc
 
         pred_mag = pred_k.abs().unsqueeze(1) if pred_k.dim() == 3 else pred_k.abs()
         real_mag = real_k.abs().unsqueeze(1) if real_k.dim() == 3 else real_k.abs()
         if pred_mag.dim() == 4:
-            radial = F.mse_loss(self._radial_profile(pred_mag), self._radial_profile(real_mag))
+            profiles = self._radial_profile(pred_mag), self._radial_profile(real_mag)
         else:
-            radial = pred_mag.mean() - real_mag.mean()
-            radial = radial.pow(2)
-        radial = self.lambda_radial * radial
+            profiles = pred_mag.mean(), real_mag.mean()
+        radial = listed_loss(self, "radial_profile_match")(*profiles)
+        radial = self._live_loss_weight("radial_profile_match") * radial
         base["loss_kspace_radial"] = radial
 
         for total_key in ("loss_total", "g_total_loss"):

@@ -343,29 +343,9 @@ class LagrangeEuler(nn.Module):
         }
 
 
-def create_lagrange_euler(
-    in_channels: int = 2,
-    hidden_channels: int = 32,
-) -> LagrangeEuler:
-    """Factory function for Lagrange-Euler model.
-
-    Args:
-        in_channels: Input channels
-        hidden_channels: Feature channels
-
-    Returns:
-        Configured model
-    """
-    return LagrangeEuler(
-        in_channels=in_channels,
-        hidden_channels=hidden_channels,
-    )
-
-
 __all__ = [
     "EulerianStream",
     "LagrangeEuler",
     "LagrangianStream",
     "RegionMask",
-    "create_lagrange_euler",
 ]

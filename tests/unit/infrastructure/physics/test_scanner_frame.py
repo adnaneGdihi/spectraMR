@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from spectramr_io.spatial import Grid
 
 from spectramr.infrastructure.physics import scanner_frame as sf
 from tests.utils.hardware_warp_synthetic_sessions import rotation_matrix
@@ -25,19 +26,11 @@ sitk = require_sitk()
 pytestmark = [pytest.mark.unit, pytest.mark.differential]
 
 
-def _image(origin=(10.0, 20.0, 30.0), spacing=(1.5, 2.0, 5.0), direction=None):
-    image = sitk.Image(4, 5, 6, sitk.sitkFloat32)
-    image.SetOrigin(origin)
-    image.SetSpacing(spacing)
-    if direction is not None:
-        image.SetDirection(np.asarray(direction, dtype=np.float64).reshape(-1).tolist())
-    return image
-
-
-def test_fov_center_is_the_physical_point_of_the_half_index() -> None:
-    image = _image(direction=rotation_matrix(np.array([0.0, 0.0, np.pi / 2])))
-    expected = image.TransformContinuousIndexToPhysicalPoint((1.5, 2.0, 2.5))
-    assert sf.fov_center_lps(image) == pytest.approx(np.asarray(expected), abs=1e-9)
+def _grid(origin=(10.0, 20.0, 30.0), spacing=(1.5, 2.0, 5.0), direction=None):
+    matrix = np.eye(4)
+    matrix[:3, :3] = (np.eye(3) if direction is None else direction) * spacing
+    matrix[:3, 3] = origin
+    return Grid((4, 5, 6), matrix)
 
 
 def test_lps_to_ras_maps_simpleitk_positions_onto_the_nibabel_affine(tmp_path: Path) -> None:
@@ -67,21 +60,19 @@ def test_vectors_and_matrices_transform_as_a_proper_rotation() -> None:
 
 class TestSharedFrame:
     def test_identical_headers_share_the_fov_centre(self) -> None:
-        a, b = _image(), _image()
-        assert sf.require_shared_frame(a, b, tolerance_mm=1.0) == pytest.approx(
-            sf.fov_center_lps(a)
-        )
+        a, b = _grid(), _grid()
+        assert sf.require_shared_frame(a, b, tolerance_mm=1.0) == pytest.approx(a.centre)
 
     def test_a_moved_fov_is_refused_unless_within_tolerance(self) -> None:
-        a, b = _image(), _image(origin=(10.0, 25.0, 30.0))
+        a, b = _grid(), _grid(origin=(10.0, 25.0, 30.0))
         with pytest.raises(ValueError, match="do not share a frame"):
             sf.require_shared_frame(a, b, tolerance_mm=1.0)
         assert sf.require_shared_frame(a, b, tolerance_mm=6.0) == pytest.approx(
-            (sf.fov_center_lps(a) + sf.fov_center_lps(b)) / 2
+            (a.centre + b.centre) / 2
         )
 
     def test_different_direction_cosines_are_refused(self) -> None:
-        a = _image()
-        b = _image(direction=rotation_matrix(np.array([0.0, 0.0, 1e-3])))
+        a = _grid()
+        b = _grid(direction=rotation_matrix(np.array([0.0, 0.0, 1e-3])))
         with pytest.raises(ValueError, match="do not share a frame"):
             sf.require_shared_frame(a, b, tolerance_mm=100.0)

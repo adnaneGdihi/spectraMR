@@ -2,7 +2,6 @@
 
 Targets ``spectramr.infrastructure.training.optimization_utils``:
 - ``GradientBuffer``: store/retrieve/evict/hit-rate
-- ``AsyncMetricsReporter``: report_async / flush / aggregate
 - ``OptimizationMetrics``: record_timing / get_stats / reset
 - ``PerformanceContextManager``: context-manager timing
 
@@ -85,39 +84,6 @@ def test_gradient_buffer_clear_resets_stats() -> None:
     assert buf.stats()["hits"] == 0
     assert buf.stats()["stores"] == 0
     assert buf.stats()["current_size"] == 0
-
-
-# ---------------------------------------------------------------------------
-# AsyncMetricsReporter
-# ---------------------------------------------------------------------------
-
-
-def test_async_reporter_report_and_flush() -> None:
-    from spectramr.infrastructure.training.optimization_utils import AsyncMetricsReporter
-
-    collected: list = []
-    reporter = AsyncMetricsReporter(batch_size=1)
-    reporter.set_callback(lambda m: collected.append(m))
-    reporter.report_async({"loss": 0.5})
-    reporter.flush()
-    # At least one aggregated entry recorded.
-    assert len(collected) >= 1
-
-
-def test_async_reporter_aggregate_averages() -> None:
-    from spectramr.infrastructure.training.optimization_utils import AsyncMetricsReporter
-
-    reporter = AsyncMetricsReporter(batch_size=3)
-    batch = [{"a": 1.0}, {"a": 3.0}, {"a": 5.0}]
-    agg = reporter._aggregate_metrics(batch)
-    assert agg["a"] == pytest.approx(3.0)  # mean of 1, 3, 5
-
-
-def test_async_reporter_aggregate_empty_returns_empty() -> None:
-    from spectramr.infrastructure.training.optimization_utils import AsyncMetricsReporter
-
-    reporter = AsyncMetricsReporter()
-    assert reporter._aggregate_metrics([]) == {}
 
 
 # ---------------------------------------------------------------------------

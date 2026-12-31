@@ -17,6 +17,7 @@ from __future__ import annotations
 import random
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -114,16 +115,13 @@ def _metric_table() -> Table:
 
 
 def _model_table() -> Table:
-    """The generator table ``ModelCreator.create_generator`` builds from."""
-    from spectramr.models.factories.model_factory import ModelFactory
-
-    creator = ModelFactory()._model_creator
+    """The generator table ``construct_generator`` builds from."""
+    from spectramr.models.construction.lookup import generator_class, generator_classes
 
     def resolve(n: str) -> str | None:
-        return n if creator.generator_kwargs_route(n)[1] is not None else None
+        return n if generator_class(n) is not None else None
 
-    generators = frozenset(creator._registry._generators)
-    return Table("model", generators, {}, str, resolve)
+    return Table("model", frozenset(generator_classes()), {}, str, resolve)
 
 
 def _strategy_table() -> Table:
@@ -310,7 +308,8 @@ def test_the_constructing_entry_points_resolve_like_the_model(stub_constructors,
 
     for t, bend, make, miss in (
         (tables[0], bend_side[0], loss_registry.create, ValueError),
-        (tables[1], bend_side[1], metric_registry.get, KeyError),
+        # The strategy-only refusal is a selection gate after the lookup, so it is switched off.
+        (tables[1], bend_side[1], partial(metric_registry.get, allow_strategy_only=True), KeyError),
     ):
         got = [built(make, miss, q) for q in _queries(t)]
         bad = [(q, g, b) for q, g, b in zip(_queries(t), got, bend, strict=True) if g != b]
@@ -329,26 +328,23 @@ def test_planted_build_path_mutation_is_caught(tables, bend_side) -> None:
     assert [_build_keeps_field_prefix(q) for q in _queries(build)] != bend_side[4]
 
 
-def test_create_generator_builds_the_class_the_table_names(tables, bend_side):
-    """The factory's build path, with each class swapped for an empty stand-in."""
-    from spectramr.models.factories.model_factory import ModelCreationError, ModelFactory
+def test_construct_generator_builds_the_class_the_table_names(tables, bend_side, monkeypatch):
+    """The production build path, with each class swapped for an empty stand-in."""
+    from spectramr.models.construction.construct import construct_generator
+    from spectramr.models.construction.lookup import generator_classes
+    from spectramr.models.errors import ModelCreationError
+    from spectramr.models.registry import MODEL_REGISTRY
 
-    creator = ModelFactory()._model_creator
-    generators = creator._registry._generators
     stand_ins = {
-        n: type(f"StandIn_{n}", (), {"__init__": lambda self, **kw: None}) for n in generators
+        n: type(f"StandIn_{n}", (), {"__init__": lambda self, **kw: None})
+        for n in generator_classes()
     }
-    # Bound on this factory's own registry, they shadow MODEL_REGISTRY without mutating it.
     for name, cls in stand_ins.items():
-        creator._registry.register_generator(name, cls)
+        monkeypatch.setitem(MODEL_REGISTRY, name, {**MODEL_REGISTRY[name], "class": cls})
     queried = dict(zip(_queries(tables[2]), bend_side[2], strict=True))
-    direct = [
-        q
-        for q, b in queried.items()
-        if b is not None and creator.generator_kwargs_route(q)[0] == "direct"
-    ]
-    assert direct
-    assert all(type(creator.create_generator(q)) is stand_ins[q] for q in direct)
+    built = [q for q, b in queried.items() if b is not None]
+    assert built
+    assert all(type(construct_generator(q)) is stand_ins[q] for q in built)
     for q in (q for q, b in queried.items() if b is None):
         with pytest.raises(ModelCreationError):
-            creator.create_generator(q)
+            construct_generator(q)

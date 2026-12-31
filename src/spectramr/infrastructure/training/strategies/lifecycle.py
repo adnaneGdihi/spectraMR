@@ -165,14 +165,14 @@ class StrategyEpochHookDriver:
         return completed
 
     def _enforce_budget_once(self) -> None:
-        # SPEC-LIFECYCLE-001 X8: the first completed epoch's measured peak against the declaration.
+        # SPEC-LIFECYCLE-001 X8: the first completed epoch's measured peak against the config's budget.
         if self._budget_checked:
             return
         self._budget_checked = True
-        caps = getattr(self._strategy, "capabilities", None)
-        budget = getattr(caps, "compute_budget", None)
-        if budget is not None:
-            enforce_after_epoch0(budget.peak_memory_gb, self._strategy.device)
+        config = getattr(self._strategy, "config", None)
+        if config is None:
+            return
+        enforce_after_epoch0(config.optimization.memory.peak_budget_gb, self._strategy.device)
 
     def begin_validation(self) -> None:
         """Fire ``on_validation_start`` immediately before a validation pass."""

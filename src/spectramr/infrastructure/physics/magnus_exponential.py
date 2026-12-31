@@ -44,6 +44,7 @@ of its applications," *Phys. Rep.*, 470(5-6), 2009.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 
 import torch
@@ -62,6 +63,10 @@ __all__ = [
 # Kept in sync with the ``bch_order_supported`` Tier-1 audit check.
 SUPPORTED_BCH_ORDERS: tuple[int, ...] = (1, 2, 3)
 
+#: At most ``2^8`` factors in :func:`expm_multiply`, and the residual that each may leave.
+_MAX_SQUARINGS = 8
+_KRYLOV_TOL = 1e-5
+
 _Matvec = Callable[[torch.Tensor], torch.Tensor]
 
 
@@ -78,6 +83,21 @@ def _inner(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def _norm(a: torch.Tensor) -> torch.Tensor:
     """Batched Euclidean norm → ``[B]`` (real)."""
     return _inner(a, a).real.clamp_min(0.0).sqrt()
+
+
+def _wide_norm(a: torch.Tensor) -> torch.Tensor:
+    """:func:`_norm` for entries whose square leaves float32 (above 1.8e19).
+
+    Entries above 2^50 are first divided by a power of two, which is exact, so a norm that
+    :func:`_norm` can form keeps its bits, and so does its gradient.
+    """
+    peak = a.detach().abs().amax(dim=_reduce_dims(a))
+    exponent = torch.frexp(peak).exponent
+    scale = torch.ldexp(torch.ones_like(peak), exponent.where(exponent > 50, 0))
+    view = scale.reshape((-1,) + (1,) * (a.dim() - 1))
+    # Two divisions, not one shared: the gradient of ``a`` then adds up in the order of _norm.
+    square = ((a.conj() / view) * (a / view)).sum(dim=_reduce_dims(a))
+    return square.real.clamp_min(0.0).sqrt() * scale
 
 
 class LinearOperator:
@@ -291,6 +311,11 @@ def assemble_omega(
     return omega
 
 
+def _passes(residual: float, finite: float) -> bool:
+    """Whether one factor is resolved and representable; a NaN residual is not."""
+    return residual <= _KRYLOV_TOL and bool(finite)
+
+
 def expm_multiply(
     op: LinearOperator,
     x: torch.Tensor,
@@ -306,7 +331,9 @@ def expm_multiply(
     special case for Hermitian ``op``; the symmetric Hessenberg falls out
     automatically) to build an orthonormal Krylov basis, then exponentiates
     the small Hessenberg matrix with :func:`torch.matrix_exp`. Optional
-    scaling-and-squaring bounds the spectral radius for stiff generators.
+    scaling-and-squaring splits ``exp(op)`` into ``2^s`` factors for stiff generators.
+    ``s`` starts from ``||op x|| / ||x||``, which can be far below the norm of ``op``, so
+    the residual of the projection decides: while it is above 1e-5, ``s`` goes up by one.
 
     The whole routine is autograd-differentiable, so gradients of ``y``
     w.r.t. any tensor feeding ``op`` (e.g. the severities inside
@@ -326,6 +353,11 @@ def expm_multiply(
 
     Returns:
         ``y`` with the same shape/dtype as ``x``.
+
+    Raises:
+        ArithmeticError: With ``scaling_squaring``: ``op`` or ``x`` is not finite, the result is
+            outside the range of the dtype, or 256 factors are too few for this ``op`` and
+            ``krylov_dim``.
     """
     if x.dim() < 1:
         raise ValueError("expm_multiply expects a batched operand [B, ...].")
@@ -334,47 +366,60 @@ def expm_multiply(
         n_ambient *= int(d)
     m = max(1, min(int(krylov_dim), n_ambient))
 
-    # ── scaling-and-squaring level ────────────────────────────────────
+    if not scaling_squaring:
+        return _expm_krylov(op, x, m)[0]
+
+    with torch.no_grad():
+        v = x.detach()
+        v = v / _wide_norm(v).clamp_min(1e-12).reshape((-1,) + (1,) * (x.dim() - 1))
+        est = float(_norm(op(v)).max().item())
+    if not math.isfinite(est):
+        raise ArithmeticError("exp(op) x: op or x holds NaN or Inf, or op x overflows its dtype.")
     squarings = 0
-    work_op = op
-    if scaling_squaring:
-        # One-shot power-iteration proxy for the spectral radius using the
-        # operand itself (cheap, differentiation-safe via .detach()).
-        with torch.no_grad():
-            v = x.detach()
-            nv = _norm(v).clamp_min(1e-12)
-            v = v / nv.reshape((-1,) + (1,) * (x.dim() - 1))
-            av = op(v)
-            est = float(_norm(av).max().item())
-        if est > norm_threshold:
-            import math
+    if est > norm_threshold:
+        squarings = min(math.ceil(math.log2(est / norm_threshold)), _MAX_SQUARINGS)
 
-            squarings = max(0, math.ceil(math.log2(est / norm_threshold)))
-            # Reconstruction below applies exp(op/2^s) a total of 2^s times, so
-            # the level is bounded (cap 8 → 256 applications). A tighter scaling
-            # would only sharpen the per-step Krylov proxy, not the exact answer.
-            squarings = min(squarings, 8)
-            scale = 1.0 / float(2**squarings)
-            work_op = op.scaled(scale)
+    failed = None
+    while True:
+        # exp(op) x = [exp(op / 2^s)]^(2^s) x
+        work_op = op.scaled(1.0 / 2**squarings) if squarings else op
+        y, checks = x, []
+        for _ in range(2**squarings):
+            y, residual = _expm_krylov(work_op, y, m)
+            checks.append(torch.stack([residual, _wide_norm(y.detach()).isfinite().all().float()]))
+            # A retry reads each check at once: the factors after a failure only hold memory.
+            if failed is not None and not _passes(*checks[-1].tolist()):
+                break
+        # The first factor that fails tells an overflow of the result from too few factors.
+        failed = next((c for c in torch.stack(checks).tolist() if not _passes(*c)), None)
+        if failed is None:
+            return y
+        if failed[0] <= _KRYLOV_TOL:
+            raise ArithmeticError(
+                f"exp(op) x leaves the range of {x.dtype} (largest value "
+                f"{torch.finfo(x.dtype).max:.1e}): the real part of op is too large. Lower its "
+                "norm (for a BCH series: the severities or the order)."
+            )
+        if squarings == _MAX_SQUARINGS:
+            raise ArithmeticError(
+                f"exp(op) x is not resolved: the Krylov residual is {failed[0]:.1e} with "
+                f"{2**squarings} factors of dimension {m}. Raise krylov_dim or lower the norm of op."
+            )
+        squarings += 1
 
-    # exp(op) x = [exp(op / 2^s)]^(2^s) x — apply the scaled exponential 2^s
-    # times (one initial application below, 2^s − 1 in the loop). The previous
-    # `range(squarings)` under-applied it (only s + 1 times), so the squaring
-    # path computed exp((s+1)/2^s · op) x for s ≥ 2.
-    y = _expm_krylov(work_op, x, m)
-    for _ in range(2**squarings - 1):
-        y = _expm_krylov(work_op, y, m)
-    return y
 
-
-def _expm_krylov(op: LinearOperator, x: torch.Tensor, m: int) -> torch.Tensor:
-    """One Arnoldi-projected ``exp(op) @ x`` with subspace size ``m``."""
+def _expm_krylov(
+    op: LinearOperator, x: torch.Tensor, m: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One Arnoldi-projected ``exp(op) @ x`` with subspace size ``m``, and the largest residual
+    ``h_{m+1,m} |exp(H)_{m,1}|`` (Saad 1992) of the batch relative to the result, NaN where
+    ``exp(H)`` or ``x`` is not finite."""
     batch = x.shape[0]
     rank = x.dim()
     view = (batch,) + (1,) * (rank - 1)
     eps = 1e-12
 
-    beta = _norm(x)  # [B]
+    beta = _wide_norm(x)  # [B]
     safe_beta = beta.reshape(view).clamp_min(eps)
     cdtype = x.dtype if x.is_complex() else torch.complex64
 
@@ -398,7 +443,10 @@ def _expm_krylov(op: LinearOperator, x: torch.Tensor, m: int) -> torch.Tensor:
     v_stack = torch.stack(basis, dim=1)  # [B, m, ...]
     coeff_view = coeffs.reshape((batch, m) + (1,) * (rank - 1)).to(v_stack.dtype)
     combo = (coeff_view * v_stack).sum(dim=1)  # [B, ...]
-    return beta.reshape(view).to(combo.dtype) * combo
+    with torch.no_grad():
+        size = _wide_norm(coeffs).clamp_min(1.0)
+        residual = (hnext * coeffs[:, -1].abs() / size * (beta > 0)).max().float()
+    return beta.reshape(view).to(combo.dtype) * combo, residual
 
 
 def dense_matrix(

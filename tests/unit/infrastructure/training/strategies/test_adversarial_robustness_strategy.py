@@ -59,6 +59,24 @@ def test_merge_emits_grad_carrying_g_total_loss(monkeypatch) -> None:
     assert "clean_g_total_loss" not in out  # the total is merged, not duplicated as a component
 
 
+def test_the_clean_total_survives_a_step_that_reuses_its_dict(monkeypatch) -> None:
+    import spectramr.infrastructure.training.strategies.adversarial_robustness_strategy as mod
+
+    shared: dict[str, torch.Tensor] = {}
+    totals = iter((2.0, 5.0))
+
+    def _reusing(self, **k):
+        shared.clear()
+        shared["g_total_loss"] = torch.tensor(next(totals))
+        return shared
+
+    monkeypatch.setattr(mod.ReconstructionTrainingStrategy, "_compute_losses_impl", _reusing)
+    monkeypatch.setattr(mod.AdversarialRobustnessStrategy, "pgd_attack", lambda self, x, loss_fn: x)
+    batch = {"input": torch.rand(1, 1, 4, 4), "target": torch.rand(1, 1, 4, 4)}
+    out = _make_strategy(nn.Conv2d(1, 1, 1))._compute_losses_impl(batch=batch)
+    assert out["g_total_loss"].item() == pytest.approx(0.1 * 2.0 + 0.9 * 5.0)
+
+
 # --------------------------------------------------------------------------- #
 # Attack-time validation pass, the clean-trained control and the knob block
 # --------------------------------------------------------------------------- #

@@ -31,8 +31,7 @@ class PhysicsEquivarianceLoss(nn.Module):
         ‖ f_θ(O(x)) − g_φ ( f_θ(x) ) ‖²
 
     where ``O`` is a physics operator drawn from the framework's physics
-    registry. The forward signature follows the
-    :class:`IComputableLoss` protocol: it takes
+    registry. The forward signature takes
     ``pred = f_θ(O(x))`` and ``target = g_φ(f_θ(x))`` and returns a dict.
     """
 

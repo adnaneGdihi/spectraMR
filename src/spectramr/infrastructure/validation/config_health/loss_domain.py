@@ -110,7 +110,7 @@ class LossDomainHealthChecks:
             # ignored or break the metric path". Previously the check
             # looked at list membership alone, forcing the user to
             # delete-rather-than-comment any cross-domain placeholder.
-            entries = [e for e in entries if getattr(e, "enabled", True)]
+            entries = self._bridged_entries(config, entries)
             if not entries:
                 continue
             domain_of_attr = attr_name.replace("_losses", "")

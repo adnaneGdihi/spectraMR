@@ -10,6 +10,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from spectramr.models.losses.elementary import shared_loss
 from spectramr.models.losses.metrics_aware_loss import MetricsAwareLossMixin
 from spectramr.models.losses.registry import register_loss
 from spectramr.models.losses.validation import validate_loss_inputs
@@ -217,6 +218,11 @@ class CrossEntropyLoss(nn.CrossEntropyLoss):
     """Cross Entropy Loss."""
 
     pass
+
+
+def mean_squared_gradient(x: torch.Tensor) -> torch.Tensor:
+    """``mean|dH|^2 + mean|dW|^2`` over the last two axes: half the registered ``tv``."""
+    return 0.5 * shared_loss("tv")(x.reshape(-1, 1, *x.shape[-2:]))
 
 
 @register_loss(name="tv")

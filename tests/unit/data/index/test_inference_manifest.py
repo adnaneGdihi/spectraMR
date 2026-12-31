@@ -10,11 +10,13 @@ import pytest
 
 from spectramr.data.index.inference_manifest import (
     INFERENCE_ROUTES,
+    Route,
     contrast_of,
     source_affine,
     write_inference_manifest,
 )
 from spectramr.data.index.manifest_v1 import read_v1
+from tests.unit.data.builders import _dicom_study as made
 from tests.utils import h5_fixture as h5fx
 
 
@@ -41,7 +43,9 @@ def _h5(path: Path, affine: np.ndarray | None = None) -> Path:
 
 
 def test_m4raw_inputs_are_written_relative_to_their_common_directory(arm, tmp_path):
-    inputs = [_h5(tmp_path / "in" / d / f"2022061001_T1{i:02d}.h5") for d, i in (("a", 1), ("b", 2))]
+    inputs = [
+        _h5(tmp_path / "in" / d / f"2022061001_T1{i:02d}.h5") for d, i in (("a", 1), ("b", 2))
+    ]
     out = write_inference_manifest(_config(arm, "m4raw"), inputs, tmp_path / "index.json")
     assert out.inputs == [p.resolve() for p in inputs]
     doc = json.loads(out.path.read_text())
@@ -66,18 +70,30 @@ def test_kspace_and_image_inputs_are_written_as_brain_fastmri(arm, tmp_path, dat
     assert (rec["subject_id"], rec["contrast"]) == (inp.stem, "AXT2")
 
 
-def test_the_route_table_names_the_three_routes():
-    assert {t: profile for t, (profile, _) in INFERENCE_ROUTES.items()} == {
+def test_the_route_table_names_the_routes():
+    assert {t: r.profile for t, r in INFERENCE_ROUTES.items()} == {
         "m4raw": "m4raw_data_slicechunked",
         "kspace": "brain_fastmri",
         "image": "brain_fastmri",
+        "nifti_paired": "flat_nifti",
+        "dicom": "dicom_folders",
     }
+
+
+def test_nifti_inputs_are_written_under_the_input_contrast(arm, tmp_path):
+    inp = tmp_path / "sub1_scan.nii.gz"
+    inp.write_bytes(b"")
+    cfg = _config(arm, "nifti_paired", contrasts=())
+    cfg = cfg.model_copy(update={"data": cfg.data.model_copy(update={"input_contrast": None})})
+    out = write_inference_manifest(cfg, [inp], tmp_path / "index.json")
+    (rec,) = read_v1(out.path, knob="data.source.index_path").records
+    assert (rec["subject_id"], rec["contrast"]) == ("sub1_scan", "image")
 
 
 def test_a_type_added_to_the_one_route_table_is_routed(arm, tmp_path, monkeypatch):
     # Planted: a profile with no identity reader once raised KeyError past the named refusal.
     monkeypatch.setitem(
-        INFERENCE_ROUTES, "nifti", ("brain_fastmri", lambda p: {"subject_id": "planted"})
+        INFERENCE_ROUTES, "nifti", Route("brain_fastmri", lambda p: {"subject_id": "planted"})
     )
     inp = _h5(tmp_path / "a_T1.h5")
     out = write_inference_manifest(_config(arm, "nifti"), [inp], tmp_path / "i.json")
@@ -85,7 +101,7 @@ def test_a_type_added_to_the_one_route_table_is_routed(arm, tmp_path, monkeypatc
     assert rec["subject_id"] == "planted"
 
 
-@pytest.mark.parametrize("dataset_type", ["nifti", "nifti_paired", "bids_paired"])
+@pytest.mark.parametrize("dataset_type", ["nifti", "bids_paired"])
 def test_unknown_route_raises_naming_the_type(arm, tmp_path, dataset_type):
     inp = _h5(tmp_path / "a_T1.h5")
     with pytest.raises(ValueError, match=dataset_type):
@@ -131,7 +147,34 @@ def test_source_affine_reads_an_affine_dataset_or_none(tmp_path):
 
 def test_source_affine_reads_a_nifti_affine(tmp_path):
     from tests.utils import nifti_fixture as nii
+
     affine = np.diag([1.5, 1.5, 4.0, 1.0])
     path = tmp_path / "v.nii.gz"
     nii.Nifti1Image(np.zeros((4, 4, 2), np.float32), affine).to_filename(str(path))
     assert np.allclose(source_affine(path), affine)
+
+
+def test_dicom_inputs_name_their_volume_and_give_its_affine(arm, tmp_path):
+    folder = made.two_echoes(tmp_path / "sub" / "T1", 1)
+    config = _config(arm, "dicom")
+    out = tmp_path / "i.json"
+    index = write_inference_manifest(config, [folder, folder], out, ["echo1", "echo2"])
+    assert index.served == {(str(folder), "echo1"), (str(folder), "echo2")}
+    records = read_v1(out, knob="data.source.index_path").records
+    assert [r["volume"] for r in records] == ["echo1", "echo2"]
+    assert index.read_as == "dicom"
+
+
+def test_the_inputs_can_be_of_another_type_than_the_arm(arm, tmp_path):
+    folder = made.series(tmp_path / "sub" / "T1", 1)
+    config = _config(arm, "nifti_paired")
+    index = write_inference_manifest(config, [folder], tmp_path / "i.json", [None], "dicom")
+    assert index.read_as == "dicom"
+    with pytest.raises(ValueError):
+        write_inference_manifest(config, [folder], tmp_path / "j.json", [None])
+
+
+def test_a_folder_without_a_dicom_file_is_refused(arm, tmp_path):
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(ValueError, match="reads DICOM inputs only"):
+        write_inference_manifest(_config(arm, "dicom"), [tmp_path / "empty"], tmp_path / "i")

@@ -16,6 +16,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.distributed.fsdp_scalars import lift_scalars
 from spectramr.infrastructure.distributed.fsdp_wrap_plan import (
     _check_tensor_parallel_compatible,
     _resolve_mixed_precision_policy,
@@ -89,6 +90,9 @@ def fsdp_shard_mesh(mesh: Any, sharding_strategy: str) -> Any:
 def _apply_units(model: nn.Module, units: list[str], **shard_kwargs: Any) -> None:
     from torch.distributed.fsdp import fully_shard
 
+    lifted = lift_scalars(model)
+    if lifted:
+        logger.info("FSDP2: %d scalar parameter(s) sharded with shape [1]", len(lifted))
     modules = dict(model.named_modules())
     for name in units:
         fully_shard(modules[name], **shard_kwargs)

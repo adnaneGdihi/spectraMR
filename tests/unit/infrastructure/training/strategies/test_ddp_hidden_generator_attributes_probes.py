@@ -95,9 +95,11 @@ def _check_debug_time_attr_seen_through_ddp(rank: int) -> None:
 
 
 def _check_x_diffusion_forward_kwargs_gated_by_inner(rank: int) -> None:
+    from spectramr.infrastructure.training.loop_state import LoopState
     from spectramr.infrastructure.training.strategies.diffusion import (
         XDiffusionTrainingStrategy,
     )
+    from tests.utils.weight_table_stub import weight_table
 
     s = object.__new__(XDiffusionTrainingStrategy)
     s.logging_service = _Rec()
@@ -107,9 +109,9 @@ def _check_x_diffusion_forward_kwargs_gated_by_inner(rank: int) -> None:
     )
     # The objective is the declared loss stack; an empty one raises (no MSE fallback).
     s.env = SimpleNamespace(generator=_ddp(_ScoreFree()), losses={"l2": torch.nn.MSELoss()})
-    s._get_loss_weight = lambda *a, **k: 1.0
+    s._loss_weight_table = weight_table({"l2": 1.0})
+    s.loop_state = LoopState()
     s._declare_model_input = lambda *a, **k: None
-    s._loss_dict_reuse = {}
     x = torch.rand(1, 1, 4, 4)
     out = s._compute_losses_impl(x, x, epoch=0)
     assert out is not None

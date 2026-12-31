@@ -16,6 +16,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.group_actions import DihedralGroup
 from spectramr.infrastructure.training.loop_state import LoopState
@@ -27,6 +28,7 @@ from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
 from spectramr.models.losses.equivariant_recon_loss import EquivariantSSLReconLoss
+from tests.utils.weight_table_stub import weight_table
 
 
 def _partial_mask(h: int, w: int):
@@ -373,23 +375,21 @@ def test_at_alpha_zero_rep_ei_is_the_same_mask_arm_exactly() -> None:
     baseline.env.generator.load_state_dict(rep_ei.env.generator.state_dict())
 
     torch.manual_seed(0)
-    ei_total = rep_ei._compute_losses_impl(train.input, train.target, 0, batch=train)["loss"]
+    ei_total = rep_ei._compute_losses_impl(train.input, train.target, 0, batch=train)["g_total_loss"]
     torch.manual_seed(0)
-    base_total = baseline._compute_losses_impl(train.input, train.target, 0, batch=train)["loss"]
+    base_total = baseline._compute_losses_impl(train.input, train.target, 0, batch=train)["g_total_loss"]
     assert torch.allclose(ei_total.detach(), base_total.detach(), rtol=1e-5, atol=1e-7)
 
 
-def test_the_alternate_repetition_anchor_needs_its_mask_and_its_loss(_rep_ei_run) -> None:
+def test_the_alternate_repetition_anchor_needs_its_mask(_rep_ei_run) -> None:
     from spectramr.infrastructure.training.strategies.equivariant_imaging_ops import (
         alternate_repetition_anchor,
     )
 
-    _, strategy, train, _ = _rep_ei_run
+    _, _, train, _ = _rep_ei_run
     out = torch.zeros_like(train.target)
     with pytest.raises(ValueError, match="loss_mask"):
-        alternate_repetition_anchor(out, train.target, {}, None, True, strategy.env)
-    with pytest.raises(ValueError, match="masked_kspace_l2"):
-        alternate_repetition_anchor(out, train.target, {"loss_mask": train.mask}, None, True, None)
+        alternate_repetition_anchor(out, train.target, {}, None, True, torch.nn.MSELoss())
 
 
 def test_a_multicoil_kspace_network_needs_the_multicoil_operator() -> None:
@@ -455,6 +455,7 @@ def _stub_step(alpha: float) -> tuple[EquivariantImagingStrategy, list[int], dic
     y = as_interleaved(mask * fft2c(_complex(1, 1, n, n, seed=4)))
     st = object.__new__(EquivariantImagingStrategy)
     st.loop_state = LoopState()
+    st._loss_weight_table = weight_table({"measurement_consistency": 1.0})
     st.multicoil_operator, st._consumes_kspace, st._emits_kspace = False, False, False
     st._group, st._rng, st.n_group_samples = DihedralGroup(), torch.Generator().manual_seed(0), 2
     st.measurement_target, st.alpha, st._gsure = "measured", alpha, None
@@ -486,7 +487,7 @@ def test_alpha_zero_runs_one_forward_and_keeps_the_stream_paired() -> None:
     assert len(control_calls) == 1, "alpha = 0 still ran the equivariance branch"
     assert torch.equal(control._rng.get_state(), paired._rng.get_state())
     assert float(control_losses["loss_equivariance"]) == 0.0
-    assert control_losses["loss"].requires_grad
+    assert control_losses["g_total_loss"].requires_grad
 
 
 def test_alpha_zero_keeps_a_nan_branch_out_of_the_total(monkeypatch) -> None:
@@ -499,7 +500,7 @@ def test_alpha_zero_keeps_a_nan_branch_out_of_the_total(monkeypatch) -> None:
 
     monkeypatch.setattr(ei_module, "equivariant_imaging_branches", nan_branches)
     _, _, losses = _stub_step(alpha=0.0)
-    assert torch.isfinite(losses["loss"])
+    assert torch.isfinite(losses["g_total_loss"])
 
 
 # ---------------------------------------------------------------------------
@@ -551,6 +552,7 @@ def test_the_step_declares_the_tensor_the_network_is_fed_once() -> None:
     y = as_interleaved(mask * fft2c(_complex(1, 1, n, n, seed=2)))
     st = object.__new__(EquivariantImagingStrategy)
     st.loop_state = LoopState()
+    st._loss_weight_table = weight_table({"measurement_consistency": 1.0})
     st.multicoil_operator, st._consumes_kspace, st._emits_kspace = False, False, False
     st._group, st._rng, st.n_group_samples = DihedralGroup(), torch.Generator().manual_seed(0), 2
     st.measurement_target, st.alpha, st._gsure = "measured", 1.0, None
@@ -581,31 +583,33 @@ class TestTheAnchorCarriesItsDeclaredWeight:
     """Non-negotiable 8: the alternate-repetition anchor ignored the YAML weight."""
 
     @staticmethod
-    def _strategy(config):
+    def _strategy(config=None):
         st = object.__new__(EquivariantImagingStrategy)
         st.loop_state = LoopState()
         st.config = config
+        st.measurement_target, st._gsure = "alternate_repetition", None
         return st
 
     def test_rep_ei_reads_weight_one(self) -> None:
         from tests.fixtures.self_supervised_batches import load_arm
 
-        assert self._strategy(load_arm("rep_ei_m4raw_r2"))._anchor_weight() == pytest.approx(1.0)
+        st = self._strategy(load_arm("rep_ei_m4raw_r2"))
+        assert st._live_loss_weight(st._anchor_loss) == pytest.approx(1.0)
 
     def test_a_declared_weight_reaches_the_anchor(self, monkeypatch) -> None:
         from tests.utils.weight_table_stub import weight_table
 
-        st = self._strategy(object())
+        st = self._strategy()
         st._loss_weight_table = weight_table({"masked_kspace_l2": 0.25})
-        assert st._anchor_weight() == pytest.approx(0.25)
+        assert st._live_loss_weight(st._anchor_loss) == pytest.approx(0.25)
 
     def test_planted_a_missing_declaration_raises(self, monkeypatch) -> None:
         from tests.utils.weight_table_stub import weight_table
 
-        st = self._strategy(object())
+        st = self._strategy()
         st._loss_weight_table = weight_table({"l1": 0.0})
-        with pytest.raises(ValueError, match="no entry for it"):
-            st._anchor_weight()
+        with pytest.raises(ConfigurationError, match="masked_kspace_l2"):
+            st._live_loss_weight(st._anchor_loss)
 
 
 # ---------------------------------------------------------------------------
@@ -706,4 +710,4 @@ def test_the_reported_terms_sum_to_the_training_loss(alpha: float) -> None:
         _, _, losses = _stub_step(alpha=alpha)
     expected = {"loss_consistency", "loss_equivariance"} if alpha else {"loss_consistency"}
     assert set(sink.terms) == expected
-    torch.testing.assert_close(sum(sink.terms.values()), losses["loss"].detach())
+    torch.testing.assert_close(sum(sink.terms.values()), losses["g_total_loss"].detach())

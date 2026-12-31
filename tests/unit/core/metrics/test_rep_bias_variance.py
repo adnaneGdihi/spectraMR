@@ -79,8 +79,8 @@ class TestRegistration:
             ("reference_noise_corrected_mse", ("coil_maps",), True, False),
             ("nex_equivalent", ("coil_maps", "y_kspace"), True, True),
             ("bias_squared", ("coil_maps", "pred_alt"), True, False),
-            ("rep_cross_error", ("alt_kspace",), True, False),
-            ("rep_heldout_error", ("alt_kspace",), True, False),
+            ("rep_cross_error", ("alt_kspace", "heldout_a"), True, False),
+            ("rep_heldout_error", ("heldout_a",), True, False),
         ],
     )
     def test_declared_contract(self, name, needs, reference, higher) -> None:
@@ -232,8 +232,8 @@ class TestRepCrossError:
         return _metric(
             "rep_cross_error",
             scene.k(prediction),
-            scene.k(scene.mean([second, third])),
             alt_kspace=fft2c(second),
+            heldout_a=fft2c(third),
         )
 
     def test_identity_reads_the_input_noise(self, scene) -> None:
@@ -264,6 +264,22 @@ class TestRepCrossError:
         with pytest.raises(ValueError, match="alt_kspace"):
             _metric("rep_cross_error", scene.k(scene.reps[0]), scene.k(scene.reps[1]))
 
+    def test_a_missing_heldout_repetition_raises(self, scene) -> None:
+        with pytest.raises(ValueError, match="heldout_a"):
+            _metric("rep_heldout_error", scene.k(scene.reps[0]), alt_kspace=fft2c(scene.reps[1]))
+
+    def test_a_six_repetition_reference_does_not_enter(self, scene) -> None:
+        """Planted: a five-average reference, where ``2t - y2`` is not a repetition."""
+        biased = 0.8 * scene.x
+        value = _metric(
+            "rep_cross_error",
+            scene.k(biased),
+            scene.k(scene.mean(scene.reps[1:6])),
+            alt_kspace=fft2c(scene.reps[1]),
+            heldout_a=fft2c(scene.reps[5]),
+        )
+        assert value == pytest.approx(scene.true_mse(biased), rel=0.05)
+
     def test_an_estimate_that_read_the_second_repetition_is_scored_by_the_third(self, scene) -> None:
         """Planted leak: the cross product is biased, the held-out distance is not."""
         leaky = 0.5 * (scene.reps[0] + scene.reps[1])
@@ -272,8 +288,7 @@ class TestRepCrossError:
         heldout = _metric(
             "rep_heldout_error",
             scene.k(leaky),
-            scene.k(scene.mean([scene.reps[1], scene.reps[2]])),
-            alt_kspace=fft2c(scene.reps[1]),
+            heldout_a=fft2c(scene.reps[2]),
         )
         noise = scene.true_mse(scene.reps[2])
         assert heldout == pytest.approx(truth + noise, rel=0.05)

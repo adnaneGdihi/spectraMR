@@ -146,10 +146,10 @@ def test_controlnet_without_control_channels_raises():
 
 
 def test_undeclared_model_kwarg_raises(sd_dir):
-    from spectramr.models.factories.model_factory import ModelFactory
+    from spectramr.models.construction.construct import construct_generator
 
     with pytest.raises(Exception, match="features"):
-        ModelFactory().create_generator(
+        construct_generator(
             "pretrained_sd_adapter",
             in_channels=2,
             out_channels=1,

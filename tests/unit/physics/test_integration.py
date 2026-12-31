@@ -119,6 +119,13 @@ class TestBlochNoB0Map:
         expected = math.exp(-50.0 / 100.0)
         assert torch.allclose(mag, torch.full_like(mag, expected), atol=1e-5)
 
+    def test_forward_carries_gradient_to_a_t2_map(self):
+        t2 = torch.full((1, 4, 4), 100.0, requires_grad=True)
+        m0 = torch.zeros((1, 4, 4, 3))
+        m0[..., 2] = 1.0
+        BlochEquationSolver(t2=t2, te=50.0)(m0).abs().sum().backward()  # ty: ignore[invalid-argument-type]
+        assert t2.grad is not None and bool((t2.grad > 0).all())
+
 
 class TestCreatePhysicsOperatorRegistry:
     def test_fft2d_resolves_through_registry(self):

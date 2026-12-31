@@ -47,14 +47,15 @@ it against the tree before relying on it. The gate prints the current list::
 Configuration
 =============
 
-Unknown keys inside an ``extra="ignore"`` block are dropped in silence
-----------------------------------------------------------------------
+Some old keys load and have no effect
+-------------------------------------
 
-The configuration schema is mostly strict: of the 356 schema classes reachable
-from a config, **291 are** ``extra="forbid"`` and reject an unknown
-key outright. But **56 are** ``extra="ignore"``, and inside one of those a key
-the schema does not declare is discarded with no error and no warning. The YAML
-still shows it; the run never sees it; the arm trains on the default.
+The configuration schema is mostly strict: of the 470 schema classes reachable
+from a config, **446 are** ``extra="forbid"`` and reject an unknown
+key outright. The other **15 are** ``extra="ignore"``: each lists the keys that old
+configs still set and nothing reads (``DEAD_KEYS`` on the class, for example
+``logging.enable_wandb`` or ``data.normalization``). A listed key is dropped, and the run
+uses the default; any other unknown key is refused.
 
 This is the failure mode to know about when a knob you set appears to do
 nothing. It is not detectable by reading the config back, because the key is
@@ -146,19 +147,6 @@ than a defect. Spell keys inside them carefully; nothing will tell you if you do
 not. The three diffusion parameter blocks matter most in practice: an
 ``extra="allow"`` class is where a misspelled cold-diffusion or latent-diffusion
 knob is carried silently instead of rejected.
-
-``config/presets/`` cannot load its own presets
------------------------------------------------
-
-The ``spectramr.config.presets`` subsystem is importable and documented, and
-resolves nothing. ``discover_and_register_presets()`` returns ``0`` and
-``get_baseline_presets()`` returns ``[]``, because discovery defaults to an
-experiments directory and globs ``experiment_*.yaml`` while the three shipped
-presets are named ``baseline_*.yaml``. The example in
-``spectramr/config/presets/cli.py``'s own docstring raises ``KeyError``.
-
-Do not build on this module. Load configuration from a YAML file instead, which
-is the path everything else uses.
 
 Continuous integration runs a reduced lane
 ------------------------------------------
@@ -309,7 +297,7 @@ Three more features degrade rather than fail, and say so in the log:
   adaptive solvers are unreachable.
 
 The remaining undeclared packages guard non-registry code paths: ``beartype``,
-``pydicom``, ``safetensors``, ``sigpy``, ``GPUtil``, ``ants``, ``fastrad``,
+``pydicom``, ``safetensors``, ``sigpy``, ``GPUtil``, ``fastrad``,
 ``flash_attn``, ``keras``, ``nvtx``, ``pypapi``, ``torch_fidelity``,
 ``torch_geometric`` and ``xformers``.
 

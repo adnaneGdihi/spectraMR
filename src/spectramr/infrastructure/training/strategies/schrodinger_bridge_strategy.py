@@ -66,7 +66,10 @@ from typing import Any, ClassVar
 import torch
 
 from spectramr.infrastructure.physics.manifolds import BlochRelaxationManifold
+from spectramr.models.losses.elementary import shared_loss
 
+from .engine import LossTerm, StepContext
+from .engine.terms import Term
 from .i2sb_strategy import BridgeVelocityLossMixin
 from .stochastic_interpolants_strategy import StochasticInterpolantsStrategy
 
@@ -97,7 +100,7 @@ class BlochSchrodingerBridgeStrategy(BridgeVelocityLossMixin, StochasticInterpol
     capabilities = replace(StochasticInterpolantsStrategy.capabilities, paradigm="bloch_schrodinger_bridge")
 
     #: Loss ownership (issue #1918). mse_loss(pred, true_velocity) regresses the drift; declared
-    #: ``losses.image_losses`` fold onto the endpoint estimate x1_hat = x0 + pred.
+    #: ``losses.image_losses`` fold onto x0 + pred - sigma_dot * z.
     inline_losses: ClassVar[frozenset[str]] = frozenset()
     folds_image_losses: ClassVar[bool] = True
     empty_loss_stack_is_design: ClassVar[bool] = True
@@ -163,16 +166,18 @@ class BlochSchrodingerBridgeStrategy(BridgeVelocityLossMixin, StochasticInterpol
         # Projection onto the manifold interior (reflection trick).
         proj = self.manifold._reflect_to_manifold(pts)
         # Genuine manifold call: Fisher-metric geodesic distance, NOT plain L2.
-        dist = self.manifold.geodesic_distance(pts, proj)  # [N]
-        return (dist**2).mean()
+        return shared_loss("fisher_geodesic_sq")(
+            pts, proj, distance=self.manifold.geodesic_distance
+        )
 
-    def _manifold_term(self, x1_hat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.lambda_bloch != 0.0:
-            raw = self._bloch_manifold_penalty(x1_hat)
-        else:
+    def _manifold_terms(self) -> tuple[LossTerm, ...]:
+        def raw(ctx: StepContext) -> torch.Tensor:
+            if self.lambda_bloch != 0.0:
+                return self._bloch_manifold_penalty(ctx.graded.pred)
             # Trivial I2SB limit: skip the manifold back-prop but still report the key as zero.
-            raw = x1_hat.new_zeros(())
-        return self.lambda_bloch * raw, raw
+            return ctx.graded.pred.new_zeros(())
+
+        return (Term("loss_bloch_manifold", raw, self.lambda_bloch),)
 
 
 __all__ = ["BlochSchrodingerBridgeStrategy"]

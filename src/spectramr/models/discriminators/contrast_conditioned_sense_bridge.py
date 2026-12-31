@@ -77,13 +77,13 @@ from spectramr.models.blocks.contrast_conditioning import (
     contrast_sequence_dim,
 )
 from spectramr.models.child_slots import ChildSlot
+from spectramr.models.construction.child_builder import build_child
 from spectramr.models.discriminators.sense_bridge_discriminator import (
     _PATCH_GAN,
     _REPR_CHANNELS,
     IMAGE_REPRS,
     SenseBridge,
 )
-from spectramr.models.factories.child_builder import build_child
 from spectramr.models.interfaces.models import IDiscriminator
 from spectramr.models.registry import register_model
 

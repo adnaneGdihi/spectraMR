@@ -13,10 +13,12 @@ import yaml
 from pydantic import ValidationError
 
 from spectramr.config.settings import TrainingSettings
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.contrastive_pretraining_strategy import (
     ContrastivePretrainingStrategy,
 )
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+from tests.utils.weight_table_stub import weight_table
 
 _FIXTURE = Path(__file__).parents[4] / "_fixtures" / "minimal_settings" / "mae.yaml"
 _BLOCK = {"temperature": 0.2, "projection_dim": 8}
@@ -48,6 +50,8 @@ def _strategy(settings: TrainingSettings) -> ContrastivePretrainingStrategy:
     gen = _Encoder()
     cls = ContrastivePretrainingStrategy
     s = object.__new__(cls)
+    s.loop_state = LoopState()
+    s._loss_weight_table = weight_table({"contrastive": 1.0})
     s.config, s.device, s.logging_service = settings, torch.device("cpu"), None
     s.env = SimpleNamespace(generator=gen, opt_g=torch.optim.SGD(gen.parameters(), lr=0.1))
     s._owned_modules, s._owned_wrappers = {}, {}
@@ -59,8 +63,8 @@ def _strategy(settings: TrainingSettings) -> ContrastivePretrainingStrategy:
 def _loss(s: ContrastivePretrainingStrategy, seed: int = 1) -> torch.Tensor:
     torch.manual_seed(seed)
     out = s._compute_losses_impl(torch.randn(4, 1, 16, 16), None, 0)
-    assert set(out) == {"loss_total", "loss_contrastive"}
-    return out["loss_total"]
+    assert set(out) == {"g_total_loss", "loss_contrastive"}
+    return out["g_total_loss"]
 
 
 def test_the_factory_resolves_contrastive_from_loaded_settings(tmp_path: Path) -> None:

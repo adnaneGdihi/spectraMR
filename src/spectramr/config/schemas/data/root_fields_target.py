@@ -13,7 +13,7 @@ VALID_TARGET_MODES: frozenset[str] = frozenset(get_args(TargetMode))
 
 
 class _DataTargetFields(BaseModel):
-    model_config = ConfigDict(protected_namespaces=(), extra="ignore", frozen=True)
+    model_config = ConfigDict(protected_namespaces=(), extra="forbid", frozen=True)
 
     target_mode: TargetMode = Field(
         default="complex_mean",

@@ -12,30 +12,16 @@ from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
+from spectramr.core.metrics.registry import shared_metric
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+
+from .engine import PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
 from .reconstruction import ReconstructionTrainingStrategy
 
 
-def compute_field_fno_loss(
-    model: Any, batch: dict[str, Any], *, lambda_l1: float = 1.0
-) -> dict[str, torch.Tensor]:
-    """L1 reconstruction of the target from the source via the field-conditioned FNO."""
-    x = batch["input"]
-    y = batch["target"]
-    b_t = batch["field_strength_target"].reshape(-1).float()
-    pred = model(x, field_strength=b_t)
-    loss_l1 = F.l1_loss(pred, y)
-    return {
-        "loss_total": lambda_l1 * loss_l1,
-        "loss_l1": loss_l1,
-        # Grad-carrying pair for the loss-SSOT seam (popped in _compute_losses_impl).
-        "prediction": pred,
-        "target_image": y,
-    }
-
-
-class FieldFNOStrategy(ReconstructionTrainingStrategy):
+class FieldFNOStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train a field-conditioned spectral transfer operator (B-1.6/3.7)."""
 
     reads_raw_batch_target = True
@@ -44,7 +30,7 @@ class FieldFNOStrategy(ReconstructionTrainingStrategy):
         ReconstructionTrainingStrategy.capabilities, paradigm="field_fno", workflows=None
     )
 
-    #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
+    #: The step engine folds the other declared image entries.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
@@ -55,37 +41,16 @@ class FieldFNOStrategy(ReconstructionTrainingStrategy):
             raise ValueError("FieldFNOStrategy reads the raw batch; remove adapters.pre_model.")
         if getattr(self, "logging_service", None):
             self._log_config_features(self.logging_service)
-        cfg = getattr(self.config.training, "field_fno", None)
-        self._fno_lambda_l1 = self._declared_inline_l1_weight()
+        self._declared_inline_l1_weight()  # raises when losses.image_losses declares no l1
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "FieldFNOStrategy requires a mapping batch (dict/TrainingBatch) from the mrixfields dataset; "
-                f"got {type(batch)!r}."
-            )
-        out = compute_field_fno_loss(
-            self.env.generator, batch, lambda_l1=self._live_loss_weight("l1")
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
+        b_t = batch["field_strength_target"].reshape(-1).float()
+        return PreparedInputs(
+            model_input=batch["input"],
+            forward_kwargs={"field_strength": b_t},
+            batch_context={"target": batch["target"]},
         )
-        # Loss-SSOT seam: fold declarative image losses (hfen/ms_ssim sharpness) onto
-        # the inline L1 so losses.image_losses is LIVE here. No-op when empty; the
-        # inline l1 placeholder is skipped by the seam (no double-count).
-        pred = out.pop("prediction", None)
-        target_image = out.pop("target_image", None)
-        if pred is not None and target_image is not None:
-            aux = self._apply_builder_image_losses(pred, target_image, out)
-            if aux is not None:
-                out["loss_total"] = out["loss_total"] + aux
-            self._last_prediction = pred
-            self._last_target = target_image
-        return out
 
     def validation_step(
         self,
@@ -124,8 +89,8 @@ class FieldFNOStrategy(ReconstructionTrainingStrategy):
             b = x.shape[0]
             hi = gen(x, field_strength=torch.full((b,), 7.0, device=x.device))
             lo = gen(x, field_strength=torch.full((b,), 0.1, device=x.device))
-            denom = 0.5 * (hi.abs().mean() + lo.abs().mean()) + 1e-8
-            sensitivity = float((hi - lo).abs().mean() / denom)
+            change = shared_metric("symmetric_relative_output_change", hi.device)
+            sensitivity = float(change(hi, lo))
         return {"val_fno_field_sensitivity": sensitivity}
 
     def _validation_forward(

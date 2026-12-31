@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from spectramr.config.schemas.enums import Regime
 from spectramr.config.schemas.workflow import WorkflowConfigSchema
 from spectramr.infrastructure.validation.config_health_checker import (
@@ -41,9 +43,10 @@ def test_quantitative_maps_under_structural_error() -> None:
     assert len(_errors(results)) == 1
 
 
-def test_the_maps_of_a_diffusion_series_are_quantitative() -> None:
+@pytest.mark.parametrize("regime", [Regime.DIFFUSION_WEIGHTED, Regime.PERFUSION])
+def test_the_maps_of_a_diffusion_or_label_series_are_quantitative(regime) -> None:
     data = SimpleNamespace(quantitative=SimpleNamespace(enabled=True))
-    assert _errors(_check(Regime.DIFFUSION_WEIGHTED, data=data)) == []
+    assert _errors(_check(regime, data=data)) == []
 
 
 def test_quantitative_maps_disabled_is_ok() -> None:

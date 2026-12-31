@@ -178,7 +178,3 @@ class Gen3DGS(nn.Module):
         dummy = torch.zeros(1, *input_shape)  # No device
         z, p = self(dummy)
         return z.shape, p.raw.shape
-
-
-def create_gen_3dgs(in_channels: int = 1, latent_dim: int = 128) -> Gen3DGS:
-    return Gen3DGS(in_channels, latent_dim)

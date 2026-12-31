@@ -7,12 +7,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from spectramr.infrastructure.training.strategies.hypernetwork_strategy import (
-    AcquisitionHypernetworkStrategy,
-)
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.hypernetwork_loss import (
     acquisition_vector,
     require_finite_acquisition,
+)
+from spectramr.infrastructure.training.strategies.hypernetwork_strategy import (
+    AcquisitionHypernetworkStrategy,
 )
 from spectramr.models.encoders.lcah_encoder import LCAHEncoder
 
@@ -31,6 +32,7 @@ def _metadata(n: int = 2) -> dict[str, torch.Tensor]:
 def _strategy() -> AcquisitionHypernetworkStrategy:
     torch.manual_seed(0)
     strategy = object.__new__(AcquisitionHypernetworkStrategy)
+    strategy.loop_state = LoopState()
     strategy.env = SimpleNamespace(
         generator=LCAHEncoder(in_channels=1, acq_dim=5, hidden_channels=8, out_channels=1)
     )
@@ -75,14 +77,13 @@ class TestAcquisitionVector:
 class TestTrainingStep:
     def test_trains_on_the_prepared_tensors_not_the_raw_batch(self) -> None:
         strategy = _strategy()
-        strategy._apply_builder_image_losses = lambda pred, target, out: None
         prepared = torch.rand(2, 1, 8, 8)
         # A raw input of the wrong width would fail the 1-channel conv if it were used.
         raw = {"input": torch.rand(2, 4, 8, 8), "acquisition_metadata": _metadata()}
         out = strategy._compute_losses_impl(
-            input_batch=prepared, target_batch=torch.rand(2, 1, 8, 8), batch=raw
+            input_batch=prepared, target_batch=torch.rand(2, 1, 8, 8), epoch=0, batch=raw
         )
-        assert torch.isfinite(out["loss_total"])
+        assert torch.isfinite(out["g_total_loss"])
         assert strategy._last_prediction.shape == (2, 1, 8, 8)
         assert strategy._lcah_train_phi[0].shape == (2, 5)
 
@@ -96,6 +97,8 @@ class TestValidation:
             a = strategy._validation_forward(x, {"acquisition": phi})
             b = strategy._validation_forward(x, {"acquisition": phi * 2.0})
         assert a.shape == (2, 1, 8, 8)
+        # The certificate is reported for the largest input graded, not a nominal one.
+        assert torch.isclose(strategy._lcah_input_rms, x.square().mean(dim=(1, 2, 3)).max().sqrt())  # ty: ignore[invalid-argument-type]
         assert not torch.allclose(a, b)
 
     def test_misaligned_vector_rows_are_refused(self) -> None:
@@ -107,8 +110,8 @@ class TestValidation:
         strategy = _strategy()
         phi = acquisition_vector({"acquisition_metadata": _metadata()})
         strategy._lcah_train_phi = [phi, phi.clone()]
-        on = strategy._certificate_metrics(phi)
-        off = strategy._certificate_metrics(phi + torch.tensor([10.0, 0.0, 0.0, 0.0, 0.0]))
+        on = strategy._certificate_metrics(phi, 1.0)
+        off = strategy._certificate_metrics(phi + torch.tensor([10.0, 0.0, 0.0, 0.0, 0.0]), 1.0)
         assert on["val_lcah_certified_radius"] == 0.0
         assert off["val_lcah_certified_radius"] > 0.0
         assert off["val_lcah_lipschitz_product"] > 0.0
@@ -118,7 +121,7 @@ class TestValidation:
     def test_no_support_yet_reports_nothing(self) -> None:
         strategy = _strategy()
         phi = acquisition_vector({"acquisition_metadata": _metadata()})
-        assert strategy._certificate_metrics(phi) == {}
+        assert strategy._certificate_metrics(phi, 1.0) == {}
 
 
 def test_acquisition_vector_reads_the_image_collates_per_sample_dicts() -> None:
@@ -225,7 +228,7 @@ def test_certificate_host_reads_do_not_grow_with_the_protocol_count() -> None:
     def reads(rows: int) -> int:
         strategy._lcah_train_phi = [support]
         phi = torch.rand(rows, 5, generator=torch.Generator().manual_seed(rows))
-        return host_reads(lambda: strategy._certificate_metrics(phi))
+        return host_reads(lambda: strategy._certificate_metrics(phi, 1.0))
 
     assert reads(8) == reads(1)
 
@@ -235,7 +238,7 @@ def test_certificate_metrics_match_the_per_protocol_radius() -> None:
     strategy.env.generator.eval()
     strategy._lcah_train_phi = [torch.rand(3, 5)]
     phi = torch.rand(4, 5)
-    radii = torch.stack([strategy.certified_radius_for(row) for row in phi])
-    out = strategy._certificate_metrics(phi)
+    radii = torch.stack([strategy.certified_radius_for(row, 1.0) for row in phi])
+    out = strategy._certificate_metrics(phi, 1.0)
     assert out["val_lcah_certified_radius"] == float(radii.mean())
     assert out["val_lcah_certified_radius_max"] == float(radii.max())

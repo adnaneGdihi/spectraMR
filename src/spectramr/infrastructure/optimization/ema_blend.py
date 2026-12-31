@@ -80,7 +80,9 @@ def blend_shadow(shadow: nn.Module, model: nn.Module, decay: float) -> None:
                     # For non-float (LongTensor buffers etc), just copy
                     ema_v.copy_(model_v)
                 elif ema_v.dtype is model_v.dtype:
-                    shadows, lives = buckets.setdefault((ema_v.device, ema_v.dtype), ([], []))
+                    # Nor can FSDP's sharded parameters and its plain buffers.
+                    kind = (ema_v.device, ema_v.dtype, hasattr(ema_v, "device_mesh"))
+                    shadows, lives = buckets.setdefault(kind, ([], []))
                     shadows.append(ema_v)
                     lives.append(model_v)
                 else:

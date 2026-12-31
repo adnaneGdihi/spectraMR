@@ -36,7 +36,6 @@ References
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -45,25 +44,6 @@ import torch.nn.functional as F
 
 from spectramr.models.interfaces.models import IGenerator
 from spectramr.models.registry import register_model
-
-
-@dataclass
-class SparseVAESlabToVolumeConfig:
-    """Configuration for the slab→volume sparse VAE."""
-
-    in_channels: int = 1
-    out_channels: int = 1
-    d_in: int = 1
-    """Input slab thickness (1 = single slice)."""
-    d_out: int = 64
-    """Output volume depth — what the decoder reconstructs."""
-    base_channels: int = 32
-    latent_channels: int = 4
-    num_layers: int = 3
-    """Spatial downsampling levels (factor 2^num_layers on H, W)."""
-    sparsity_lambda: float = 0.001
-    sparsity_target: float = 0.05
-    beta_kl: float = 1.0e-4
 
 
 def _conv_norm_act(

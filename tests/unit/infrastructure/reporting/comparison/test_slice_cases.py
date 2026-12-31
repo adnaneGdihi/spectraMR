@@ -100,3 +100,10 @@ def test_a_run_with_per_call_rows_keeps_them(tmp_path: Path) -> None:
     make_run(tmp_path, "exp_b_run")
     arms = load_arms(resolve_runs([tmp_path]), with_images=False)
     assert not arms.per_case["pair_key"].str.startswith("slice#").any()
+
+
+def test_a_run_that_graded_no_slice_with_a_metric_has_no_rows(tmp_path: Path) -> None:
+    run = _run(tmp_path, "arm", shift=0.0, seed=0)
+    path = run / "logs" / "validation_batches.csv"
+    pd.read_csv(path).assign(val_psnr=float("nan")).to_csv(path, index=False)
+    assert slice_case_rows(run, step=200, run_id="r", method="m").empty

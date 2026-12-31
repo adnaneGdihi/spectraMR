@@ -104,7 +104,7 @@ def test_infer_test_split_allows_an_ungated_checkpoint():
 def _director_calls() -> tuple[list[int], int, int]:
     tree = ast.parse((SRC / "pipelines" / "infer_director.py").read_text())
     fn = next(n for n in ast.walk(tree) if getattr(n, "name", "") == "run_infer_through_director")
-    loop = next(n for n in ast.walk(fn) if isinstance(n, ast.For) and "loader" in ast.dump(n.iter))
+    loop = next(n for n in ast.walk(fn) if isinstance(n, ast.For) and "feed" in ast.dump(n.iter))
     write_all = next(
         n.lineno for n in ast.walk(fn) if isinstance(n, ast.Attribute) and n.attr == "write_all"
     )
@@ -165,3 +165,18 @@ def test_classical_sense_resolves_through_the_model_registry_from_a_cold_import(
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip().splitlines()[-1] == "True"
+
+
+def test_a_fresh_runtime_shares_the_gate_and_no_volume():
+    """Two runs that name their volume alike, as a live session does, must not pool their sums."""
+    first = OODGateRuntime(_gate(), "abstain")
+    _observe(first, "same", 1.0)
+    first.decide_all()
+    second, alone = first.fresh(), OODGateRuntime(_gate(), "abstain")
+    with pytest.raises(ConfigurationError, match="observed no volume"):
+        second.decide_all()
+    for rt in (second, alone):
+        _observe(rt, "same", 0.01)
+    assert second.decide_all() == alone.decide_all()
+    _observe(first, "same", 0.01)
+    assert first.decide_all() != alone.decide_all()

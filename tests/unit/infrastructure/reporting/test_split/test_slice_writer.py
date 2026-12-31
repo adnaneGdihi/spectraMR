@@ -75,3 +75,12 @@ def test_a_poisoned_first_batch_renders_nothing(tmp_path) -> None:
         batch_index=0,
     )
     assert writer.poisoned and not writer.rows
+
+
+@pytest.mark.parametrize("leaks", [False, True])
+def test_a_blank_first_batch_leaves_the_check_to_the_next_one(tmp_path, leaks) -> None:
+    writer = HeldOutSliceWriter(tmp_path / "slices", DegradationGuard(None))
+    blank, target = torch.zeros(2, 1, 8, 8), torch.rand(2, 1, 8, 8) + 0.1
+    for i, (x, y) in enumerate([(blank, blank), (target if leaks else target / 2, target)]):
+        writer.observe(input_view=x, pred_view=y, target_view=y, batch_data=None, batch_index=i)
+        assert (writer.poisoned is not None) == (leaks and i == 1)

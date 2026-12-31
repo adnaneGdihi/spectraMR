@@ -254,31 +254,3 @@ class RobustVAEGenerator(nn.Module, IGenerator):
             )
 
         return self.decode(noise)
-
-
-def create_robust_vae_generator(
-    in_channels: int = 1,
-    latent_dim: int = 256,
-    hidden_dims: list | None = None,
-    beta: float = 1.0,
-    **kwargs,
-) -> RobustVAEGenerator:
-    """Create a robust VAE generator instance.
-
-    Args:
-        in_channels: Number of input channels
-        latent_dim: Dimension of latent space
-        hidden_dims: Hidden dimensions for encoder/decoder
-        beta: KL divergence weight
-        **kwargs: Additional arguments (ignored)
-
-    Returns:
-        Configured RobustVAEGenerator instance
-
-    """
-    return RobustVAEGenerator(
-        in_channels=in_channels,
-        latent_dim=latent_dim,
-        hidden_dims=hidden_dims,
-        beta=beta,
-    )

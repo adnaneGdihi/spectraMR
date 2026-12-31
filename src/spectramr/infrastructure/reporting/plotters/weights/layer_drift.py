@@ -12,7 +12,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from spectramr.infrastructure.reporting.legend import cell_axes
 from spectramr.infrastructure.reporting.metadata import RunMetadata
+from spectramr.infrastructure.reporting.palette import SEQUENTIAL
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
 from spectramr.infrastructure.reporting.style import column_width, use_default_style
 from spectramr.infrastructure.reporting.weights import (
@@ -83,7 +85,8 @@ def make(
 
     width = column_width("single" if len(cols) <= 4 else "double")
     fig, ax = plt.subplots(figsize=(width, width * min(1.1, max(0.5, 0.045 * len(names) + 0.3))))
-    im = ax.imshow(grid, aspect="auto", cmap="viridis", interpolation="nearest")
+    im = ax.imshow(grid, aspect="auto", cmap=SEQUENTIAL, interpolation="nearest")
+    cell_axes(ax)
     step = max(1, -(-len(names) // _MAX_ROW_LABELS))
     ax.set_yticks(range(0, len(names), step))
     ax.set_yticklabels([names[i] for i in range(0, len(names), step)])

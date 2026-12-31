@@ -854,15 +854,15 @@ therefore fails CI.
 ID                                   Shows
 ===================================  =======================================================
 ``fig_1_1_headline_pareto``          Quality vs cost (``params_m``) Pareto scatter
-``fig_1_2_learning_curves``          Train/val loss vs step (log-y), +/-1 sigma seed bands
-``fig_1_3_loss_decomposition``       Per-component loss stack over steps
-``fig_1_4_residual_diagnostics``     Residual QQ / histogram / vs-target
+``fig_1_2_learning_curves``          Loss, PSNR and SSIM vs step; dashed training, solid validation
+``fig_1_3_loss_decomposition``       Loss terms, stacked (lines when a term is negative)
+``fig_1_4_residual_diagnostics``     Residuals: vs fitted, standardised Q-Q, histogram, ACF
 ``fig_1_5_predicted_vs_true``        Predicted-vs-target calibration scatter
 ``fig_1_11_stratified_performance``  Metric by subgroup (age / site / pathology), with n
 ``fig_1_12_failure_gallery``         Worst-case montage
 ``fig_1_15_computational_profile``   Params / throughput / wall-time / memory panels
-``fig_1_16_run_summary_card``        Run facts + best-metrics card (triage at a glance)
-``fig_1_17_metric_correlation``      Spearman rho heatmap across validation metrics
+``fig_1_16_run_summary_card``        Run facts + metrics at the selected step, column per arm
+``fig_1_17_metric_correlation``      Spearman rho across the leading validation metrics
 ``fig_1_18_train_val_gap``           Matched train/val curves, shaded generalization gap
 ===================================  =======================================================
 
@@ -887,7 +887,7 @@ one indicates non-exchangeable splits (leakage or site shift).
                             k-space error] with ROI insets
 ``kspace_error_spectrum``   Radial k-space error vs spatial frequency
 ``mri_a1_sr_triptych``      LR / SR / HR triptych, optional radial spectrum
-``mri_a2_synthesis_c2c``    Contrast-to-contrast panel, 2-D joint histogram and MI
+``mri_a2_synthesis_c2c``    Contrast-to-contrast panel with a 2-D joint histogram
 ``mri_a11_cohort_table``    Cohort descriptor rendered as a figure
 ``mri_a12_fiducial_check``  Virtual-fiducial localization check
 ==========================  ==========================================================
@@ -897,10 +897,15 @@ one indicates non-exchangeable splits (leakage or site shift).
 ``pred.shape[-2:]`` and uses it as the ROI mask, so the pipeline does not need to
 plumb an extra fiducial-mask field through the case contract — the same
 ``{pred, target, ...}`` payload the other case plotters take works unchanged. It
-outlines the ROI in cyan and reports full-image PSNR against ROI PSNR per case.
+outlines the ROI in cyan and writes full-image and ROI PSNR per case to the scores
+file described below.
 Where the YAML sets ``physics.virtual_fiducial``, use the same ``grid_spacing``
 and ``sigma`` as the figure's defaults (``grid_spacing=16``, ``sigma=2.0``), or
 pass overrides through the plotter's ``**kwargs``.
+
+The image panels carry no numbers. ``mri_a1_sr_triptych``, ``mri_a2_synthesis_c2c``,
+``mri_a12_fiducial_check`` and ``fig_1_12_failure_gallery`` write each case's scores to
+``<figure>.scores.csv`` beside the figure; ``bland_altman`` writes its bias and limits there.
 
 *Publication statistics:*
 
@@ -942,7 +947,8 @@ pass overrides through the plotter's ``**kwargs``.
 ``qc_group_strip`` discovers its metric set from the data — preferring
 ``per_call_metrics.csv``, then the recorded-case ``predictions_df``, then the
 aggregate frame — so it tracks whatever metrics and losses the run computed
-rather than a fixed IQM list. The mosaic and carpet consume the recorded
+rather than a fixed IQM list. It draws at most eight, leading quality metrics first;
+``metrics=`` lifts the cap. The mosaic and carpet consume the recorded
 ``report_cases`` arrays (or, in the standalone ``spectramr report`` path, the
 recovered ``real_images`` / ``fake_images`` PNG pairs). All three appear in the
 run's hub page figures when ``reporting.html_report`` is on, and are gated per run by
@@ -1059,22 +1065,26 @@ The hub has four kinds of page, linked by breadcrumbs:
 - **Home** (``index.html``). Every campaign drawn as a row of a 1-D sampling mask, one line
   per run: tested runs rise by their test score, crashed runs hang below the axis, finished
   but untested runs are faint, and arms the campaign state lists but never wrote are
-  hollow. Below it, the cross-campaign test leaderboard (each run drawn from its own
-  zero-filled score), band metrics, the acceleration sweep, metric-vs-metric, training and
-  validation curves, the per-slice explorer and the runs table. A filter bar picks the
-  inference folder and shows archived (cancelled, ``.old``, ``acs20``, ``prefix``,
-  ``prev``) and smoke campaigns, which are hidden by default.
+  hollow. Beside each row stand the arms that came out better, worse and unclear against
+  their baseline. Below it, the cross-campaign test leaderboard (each run drawn from its own
+  zero-filled score), band metrics, the acceleration sweep, metric-vs-metric with the runs no
+  other run beats on both, training and validation curves, the per-slice explorer, GPU hours
+  and the runs table. A filter bar picks the inference folder and shows archived (cancelled,
+  ``.old``, ``acs20``, ``prefix``, ``prev``) and smoke campaigns, which are hidden by default.
 - **Campaign** (``campaign/<name>.html``). The ``description`` from
   ``campaign_state.json``, each arm's ``metadata`` (description, hypothesis, expected
   outcome), and a table of the settings that differ between arms, read from each run's
   ``resolved_config.json``. Each arm is marked against its own baseline: the baseline arm
   it shares the most settings with, so a campaign with one baseline per R reads each arm
-  against its own cell. Keys present in only some runs are code-version drift and are
-  counted, not shown. Then the search space (parallel coordinates from the varied settings
-  to the test score), the same charts as the home page for this campaign only, and one
-  report figure shown for every arm side by side.
+  against its own cell. Settings read model first, the most varied first. A key inside a
+  ``kwargs`` mapping that an arm does not write is shown as not set; other keys present in
+  only some runs are counted, not shown. **Result against the baseline** states how many arms came out better or
+  worse on the chosen metric, draws each difference with its interval, and tabulates every
+  metric at once, so an arm that gains on one metric and loses on another shows both. Then the
+  same charts as the home page for this campaign only, and one report figure shown for every
+  arm side by side.
 - **Run** (``run/<run_id>.html``). Status, error, model, acceleration, hardware and the
-  best checkpoint; test results per inference folder; diagnostics grouped by what they
+  best checkpoint; the run against its baseline on every metric; test results per inference folder; diagnostics grouped by what they
   measure (coil null space, unmeasured k-space, error by k-space band, bias and variance,
   data consistency, spectral power, stability, hallucination and uncertainty); training
   curves; per-slice metrics with slice images; validation images with a step slider; debug
@@ -1084,6 +1094,18 @@ The hub has four kinds of page, linked by breadcrumbs:
   ``comparison*/`` and ``contrasts/*/`` folder with a ``data/metrics_long.csv``: the
   leaderboard, ranks, results table, contrast effects with Holm correction, figures and
   downloads.
+
+A section with no data leaves the page and its navigation; one line at the end of the page
+lists what is missing and which setting records it.
+
+**Paired comparisons.** At build time each tested arm is paired with its own baseline, within
+one inference folder and on one test manifest, from ``test/per_slice_metrics.csv``
+(:mod:`~spectramr.infrastructure.reporting.hub.paired`). Slices are averaged within a subject;
+the interval is a 95% bootstrap over subjects, and an arm counts as better or worse when its
+paired t-test stays below 0.05 after Holm correction over the arms sharing that baseline and
+metric. The intervals describe the held-out subjects, not the spread between training seeds.
+An arm that cannot be paired is listed with the reason. Different checkpoint steps or sampling
+between an arm and its baseline are stated beside the result.
 
 **MLflow.** With the ``tracking`` extra (``pip install 'spectramr[tracking]'``),
 ``--sync-mlflow`` first loads every run into a local MLflow store
@@ -1552,7 +1574,8 @@ them would crash it). They are called directly from the certification and
 acquisition paths:
 
 - :func:`plotters.certificate_summary.render_certificate_summary` — R1/R2/R4/R5
-  plus validation-badge 2x3 grid, from the conformal-calibration JSON artefacts.
+  and the validation badge, from the conformal-calibration JSON artefacts: one panel
+  per computed certificate, the others named as not computed.
 - :func:`plotters.ksd_certificate.render_ksd_certificate` — KSD goodness-of-fit
   one-page PDF, from a ``KSDDefensibilityResult``.
 
@@ -1578,6 +1601,14 @@ prior it declared (``physics.digital_twin.theta_prior`` in ``resolved_config.jso
 share of draws per bin against the prior's mass for that bin, with the total-variation distance
 and the count of draws outside the declared support. A run that kept a theta log gets it
 without naming it; a run without one soft-skips.
+
+Shared figure style
+~~~~~~~~~~~~~~~~~~~
+
+Plotters take colours from ``reporting.palette`` (roles such as ``SERIES``, ``REFERENCE``,
+``GOOD``) and ``legend.arm_palette`` (one hue per arm), font sizes from the active style
+sheet, and the order of metrics from ``metric_names.LEADING``. A figure with a cap on its
+metrics shows the leading ones the run logged, not the first in the alphabet.
 
 Validation loss in the learning curves
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

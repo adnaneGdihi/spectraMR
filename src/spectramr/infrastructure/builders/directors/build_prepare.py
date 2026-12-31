@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
-from spectramr.config.schemas.data.constants import is_paired_nifti_dataset_type
 from spectramr.data.builders.loader_plan import loader_plan_for, manifest_pre_split
+from spectramr.data.index.paired_partition import reads_paired_manifest
 from spectramr.data.precision import apply_precision
 from spectramr.infrastructure.builders.directors.build_support import _Build
 
@@ -54,7 +54,7 @@ def prepare_build(
     _pre_split = manifest_pre_split(data_config, route)
     from spectramr.data.splits.site_split_apply import SiteSplitSink, site_split_config
 
-    _paired = is_paired_nifti_dataset_type(data_config.dataset_type)
+    _paired = reads_paired_manifest(data_config)
     data_config = site_split_config(
         data_config, split_role, pre_split=_pre_split, paired_route=_paired
     )

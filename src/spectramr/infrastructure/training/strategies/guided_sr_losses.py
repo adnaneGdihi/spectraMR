@@ -32,7 +32,8 @@ def build_guided_sr_criteria(block: Any, device: torch.device | str) -> GuidedSR
         bce=create_loss("bce_with_logits", **bce_kwargs).to(device),
         ref=create_loss("l2", reduction=block.ref_consistency_reduction),
         content=create_loss("l1", reduction=block.content_reduction),
-        ssim=SSIMLoss(
+        ssim=create_loss(
+            "ssim",
             window_size=ssim.window_size,
             sigma=ssim.sigma,
             data_range=ssim.data_range,
@@ -41,7 +42,8 @@ def build_guided_sr_criteria(block: Any, device: torch.device | str) -> GuidedSR
             reduction=ssim.reduction,
             auto_range=ssim.auto_range,
         ).to(device),
-        hfen=HFENLoss(
+        hfen=create_loss(
+            "hfen",
             kernel_size=hfen.kernel_size,
             sigma=hfen.sigma,
             normalize=hfen.normalize,

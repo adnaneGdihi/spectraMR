@@ -59,14 +59,9 @@ def register_model(
         training_mode: The training paradigm this model belongs to
             (e.g., 'gan', 'diffusion', 'reconstruction').
         role: Whether this registration is a generator or a discriminator.
-            ``ModelFactory`` keeps a separate bucket for each, and this is
-            the declaration it buckets on. It used to *guess*, with
-            ``issubclass(cls, IDiscriminator)`` and a silent
-            "default to generator for backward compatibility" branch --
-            which put 9 discriminator classes that do not subclass the
-            interface into the generator bucket, so ``create_discriminator``
-            raised "Discriminator type '<x>' not registered" for every one
-            of them (#1932).
+            ``models/construction/lookup.py`` splits names on it. Guessing
+            it from ``issubclass(cls, IDiscriminator)`` misfiled the discriminators that
+            do not subclass the interface (#1932).
 
             The default is deliberate, and is not the guess being removed.
             There are ~600 registration sites; requiring all of them to
@@ -217,7 +212,7 @@ def register_model(
         # (non-negotiable 17).
         # A class that implements the discriminator interface but is filed as
         # a generator is always a mistake, and a silent one: it lands in the
-        # generator bucket and ``create_discriminator`` then reports the name
+        # generator bucket and ``construct_discriminator`` then reports the name
         # as "not registered". Refuse it at registration, where the fix is
         # one keyword away -- same shape as the EMPTY-capabilities raise above.
         if role == "generator":
@@ -225,8 +220,7 @@ def register_model(
             # weight off torch (the interfaces package pulls it in). NOT
             # wrapped in try/except: a swallowed ImportError would set the
             # name to None and silently disable the very guard that exists to
-            # stop a silent misfiling -- the same non-negotiable 3 shape this
-            # change deletes from ModelRegistry. The interfaces package
+            # stop a silent misfiling (non-negotiable 3). The interfaces package
             # imports only abc/typing/torch and its own siblings, so there is
             # no cycle back to this module; if it ever fails to import, that
             # is a real breakage and must surface here.
@@ -237,7 +231,7 @@ def register_model(
                     f"Model '{name}' ({cls.__module__}.{cls.__qualname__}) "
                     f"subclasses IDiscriminator but is registered with "
                     f"role='generator' (the default). It would land in the "
-                    f"generator bucket and create_discriminator('{name}') "
+                    f"generator bucket and construct_discriminator('{name}') "
                     f"would report it as not registered. Pass "
                     f"role='discriminator' to @register_model."
                 )

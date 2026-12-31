@@ -7,10 +7,13 @@ Plan: ULF Phase-1 remainder + Phase-2 pipelines + Integration plan idea
 from __future__ import annotations
 
 import importlib
+from types import SimpleNamespace
 
 import pytest
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
+from tests.utils.weight_table_stub import declared
 
 
 V6_3_STRATEGIES: list[tuple[str, str, str]] = [
@@ -87,3 +90,31 @@ def test_phase2_pipelines_render_to_campaign_dict() -> None:
         assert len(d["stage_groups"]) == 3
         names = [s["name"] for s in d["stage_groups"]]
         assert len(set(names)) == 3
+
+
+def test_coord_kspace_gen_scores_only_the_sampled_entries(monkeypatch) -> None:
+    """The k-space term is a mean over the measured entries, whatever the acceleration."""
+    import torch
+
+    from spectramr.infrastructure.training.strategies import coord_kspace_gen_strategy as module
+
+    cls = module.CoordKSpaceGenStrategy
+    monkeypatch.setattr(cls.__mro__[1], "_compute_losses_impl", lambda self, **_: {})
+    strategy = object.__new__(cls)
+    losses = declared(siren_kspace_fidelity=3.0, radial_profile_match=0.0)
+    strategy.config, strategy.loop_state = SimpleNamespace(losses=losses), LoopState()
+    strategy.device = torch.device("cpu")
+    monkeypatch.setattr(
+        cls, "_ensure_siren", lambda self, *_: lambda c: torch.zeros(1, c.shape[1], 2)
+    )
+    kspace = torch.randn(2, 1, 8, 8, dtype=torch.complex64)
+    mask = torch.zeros(2, 1, 8, 8)
+    mask[..., ::4] = 1
+    monkeypatch.setattr(
+        cls,
+        "_resolve_legacy_batch",
+        lambda self, *_: {"measured_kspace": kspace, "kspace_mask": mask},
+    )
+    got = strategy._compute_losses_impl(None, None, 0)["loss_kspace_dc"]
+    want = 3.0 * (mask * kspace.abs() ** 2).sum() / (2 * mask.sum())
+    torch.testing.assert_close(got, want)

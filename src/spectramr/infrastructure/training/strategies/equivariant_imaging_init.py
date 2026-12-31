@@ -1,4 +1,4 @@
-"""Constructor body of :class:`EquivariantImagingStrategy`, moved out of the class file."""
+"""Constructor body of :class:`EquivariantImagingStrategy`."""
 
 from __future__ import annotations
 
@@ -8,7 +8,24 @@ from spectramr.infrastructure.physics.group_actions import get_group_action
 from spectramr.infrastructure.training.strategies.equivariant_imaging_ops import model_domains
 from spectramr.infrastructure.training.strategies.rng_streams import strategy_generator
 from spectramr.models.losses.equivariant_recon_loss import EquivariantSSLReconLoss
+from spectramr.models.losses.registry import create_loss
 from spectramr.models.losses.sure_n2self_losses import GSUREKspaceLoss
+
+
+def config_required_losses(cls: type, settings: Any) -> dict[str, str]:
+    """The arm's measurement anchor: the declared entry its weight comes from."""
+    del cls
+    cfg = getattr(settings.training, "equivariant_imaging", None)
+    if cfg is None:
+        return {}
+    return {anchor_loss(str(cfg.measurement_target), bool(cfg.robust_correction)): "kspace_losses"}
+
+
+def anchor_loss(measurement_target: str, robust: bool) -> str:
+    """The registered loss that anchors the reconstruction to the measurement."""
+    if measurement_target == "alternate_repetition":
+        return "masked_kspace_l2"
+    return "gsure_kspace" if robust else "measurement_consistency"
 
 
 def configure(self: Any, cfg: Any) -> None:
@@ -54,7 +71,8 @@ def configure(self: Any, cfg: Any) -> None:
                 "noise_std_estimate (the k-space noise σ); none was set "  # noqa: RUF001
                 "(pitfall #15: the knob must be wired)."
             )
-        self._gsure = GSUREKspaceLoss(
+        self._gsure = create_loss(
+            "gsure_kspace",
             sigma=float(self.noise_std),
             noise_model=self.noise_model,
             n_coils=self.n_coils,

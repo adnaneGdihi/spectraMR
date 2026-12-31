@@ -1,8 +1,10 @@
 import numpy as np
 import pandas as pd
 
-from spectramr.infrastructure.reporting.plotters import get
-from spectramr.infrastructure.reporting.plotters import metric_distribution  # noqa: F401
+from spectramr.infrastructure.reporting.plotters import (
+    get,
+    metric_distribution,
+)
 
 
 def _frame():
@@ -102,3 +104,54 @@ def test_the_best_two_follow_the_metric_direction():
     med = {a: tab["nmse"].xs(a, level="method").median() for a in ("arm0", "arm1", "arm2")}
     best = sorted(med, key=med.get)[:2]  # nmse: lower is better
     assert md._subject_test(tab, "nmse", *best) is not None
+
+
+def test_a_few_points_get_no_box_or_density(tmp_path, monkeypatch):
+    shapes = []
+    monkeypatch.setattr(metric_distribution, "_draw_shapes", lambda ax, data, *a: shapes.append(data))
+    rows = [("full", i, 30.0 + i) for i in range(6)] + [("few", i, 31.0 + i) for i in range(2)]
+    df = pd.DataFrame(rows, columns=["method", "case_id", "value"]).assign(
+        metric="psnr", split="test"
+    )
+    metric_distribution.make(df, tmp_path / "d.pdf", formats=("pdf",), dpi=72)
+    assert [len(d) for d in shapes[0]] == [6]
+
+
+def test_logged_names_resolve_to_the_leading_metrics(tmp_path, monkeypatch):
+    """Real runs log ``val_psnr_mean``; unparsed names fell back to alphabetical order."""
+    chosen = []
+    real = metric_distribution._frame.pick_metrics
+    monkeypatch.setattr(
+        metric_distribution._frame,
+        "pick_metrics",
+        lambda *a, **k: chosen.append(real(*a, **k)) or chosen[-1],
+    )
+    names = ["val_acquired_bin_nrmse_mean", "val_eta_null_mean", "val_psnr_mean", "val_psnr_8x"]
+    df = pd.DataFrame(
+        {"method": "a", "case_id": i, "metric": m, "value": 1.0 + i, "split": "test"}
+        for m in names
+        for i in range(5)
+    )
+    metric_distribution.make(df, tmp_path / "d.pdf", formats=("pdf",), dpi=72)
+    assert chosen[0][0] == "psnr" and "psnr_8x" not in chosen[0]
+
+
+def test_accelerations_are_not_pooled_into_one_box(tmp_path, monkeypatch):
+    """Recorded cases of a cascade span R = 2 to 32; one box over them is not a case spread."""
+    figs = []
+    real = metric_distribution._frame.finish
+    monkeypatch.setattr(
+        metric_distribution._frame, "finish", lambda fig, *a, **k: figs.append(fig) or real(fig, *a, **k)
+    )
+    df = pd.DataFrame(
+        {"method": "model", "subject_id": f"{r}-{i}", "metric": "val_psnr", "value": 40.0 - r + i,
+         "split": "test", "acceleration": float(r)}
+        for r in (32, 8, 2)
+        for i in range(2)
+    )
+    metric_distribution.make(
+        pd.DataFrame(), tmp_path / "d.pdf", predictions_df=df, formats=("pdf",), dpi=72
+    )
+    ticks = [t.get_text() for t in figs[0].axes[0].get_xticklabels()]
+    assert ticks == ["R = 2", "R = 8", "R = 32"]
+    assert figs[0].get_suptitle() == "recorded cases"

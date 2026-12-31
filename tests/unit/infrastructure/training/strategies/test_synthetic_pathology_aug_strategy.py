@@ -24,10 +24,12 @@ import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.training.strategies.synthetic_pathology_aug_strategy import (
     LesionSampler,
     SyntheticPathologyAugStrategy,
 )
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 
 
 class _TinyGenerator(nn.Module):
@@ -85,7 +87,6 @@ def _make_strategy() -> tuple[SyntheticPathologyAugStrategy, _TinyGenerator]:
     # for the duration of the test by attaching to the instance is not enough
     # (super() resolves on the class). Instead we patch the parent method to the
     # instance-aware stub via the class MRO entry the child uses.
-    from spectramr.infrastructure.training.strategies import reconstruction
 
     strat._test_parent_impl = _parent_impl  # type: ignore[attr-defined]
     return strat, gen
@@ -114,7 +115,7 @@ def test_loss_lesion_weighted_is_present_and_nonzero(monkeypatch) -> None:
         monkeypatch.setattr(
             ReconstructionTrainingStrategy,
             "_compute_losses_impl",
-            lambda self, **kw: impl(**kw),
+            shared_step_stub(lambda self, **kw: impl(**kw)),
         )
 
     out = _run_one_step(strat, gen, _patch)
@@ -137,7 +138,7 @@ def test_loss_lesion_weighted_folded_into_total(monkeypatch) -> None:
         monkeypatch.setattr(
             ReconstructionTrainingStrategy,
             "_compute_losses_impl",
-            lambda self, **kw: impl(**kw),
+            shared_step_stub(lambda self, **kw: impl(**kw)),
         )
 
     out = _run_one_step(strat, gen, _patch)
@@ -160,7 +161,7 @@ def test_loss_lesion_weighted_carries_grad_to_generator(monkeypatch) -> None:
         monkeypatch.setattr(
             ReconstructionTrainingStrategy,
             "_compute_losses_impl",
-            lambda self, **kw: impl(**kw),
+            shared_step_stub(lambda self, **kw: impl(**kw)),
         )
 
     out = _run_one_step(strat, gen, _patch)
@@ -168,12 +169,33 @@ def test_loss_lesion_weighted_carries_grad_to_generator(monkeypatch) -> None:
     for p in gen.parameters():
         if p.grad is not None:
             p.grad = None
-    out["loss_lesion_weighted"].backward(retain_graph=True)
+    (out["g_total_loss"] - out["loss"]).backward(retain_graph=True)  # the term alone
     grads = [p.grad for p in gen.parameters()]
     assert any(g is not None and torch.any(g != 0) for g in grads), (
         "loss_lesion_weighted produced no gradient on the generator — the "
         "prediction operand was detached (or the term is dead)."
     )
+
+
+def test_loss_lesion_weighted_divides_by_the_weight_sum(monkeypatch) -> None:
+    """``lambda * sum(w * |error|) / sum(w)`` with ``w = 1 + 4 * lesion_mask``."""
+    torch.manual_seed(0)  # a small blob can miss every pixel of a 16x16 grid: empty mask
+    strat, _gen = _make_strategy()
+    B, C, H, W = 2, 1, 16, 16
+    batch = {"input": torch.randn(B, C, H, W), "target": torch.randn(B, C, H, W)}
+    patched: list[dict] = []
+
+    def _parent(**kwargs):
+        patched.append(kwargs["batch"])
+        return strat._test_parent_impl(**kwargs)
+
+    _patch_parent(monkeypatch)(_parent)
+    out = strat._compute_losses_impl(input_batch=batch, batch=batch, epoch=0)
+    weight = 1.0 + 4.0 * read_batch_field(patched[0], "lesion_mask")
+    assert weight.max() > 1.0
+    error = (strat._last_prediction - strat._last_target).abs()
+    expected = strat.lambda_lesion_l1 * (weight * error).sum() / weight.sum()
+    torch.testing.assert_close(out["loss_lesion_weighted"], expected)
 
 
 def test_lesion_sampler_shapes() -> None:
@@ -195,7 +217,7 @@ def _patch_parent(monkeypatch):
         monkeypatch.setattr(
             ReconstructionTrainingStrategy,
             "_compute_losses_impl",
-            lambda self, **kw: impl(**kw),
+            shared_step_stub(lambda self, **kw: impl(**kw)),
         )
 
     return _patch
@@ -286,12 +308,13 @@ def test_lesion_cls_head_trains_and_folds_into_total(monkeypatch) -> None:
 
     batch = {"input": torch.randn(4, 1, 16, 16), "target": torch.randn(4, 1, 16, 16)}
     _patch_parent(monkeypatch)(_parent_impl)
+    strat.lambda_lesion_l1 = 0.0  # only the classifier may move the generator
     out = strat._compute_losses_impl(input_batch=batch, batch=batch, epoch=0)
     assert "loss_lesion_cls" in out and out["loss_lesion_cls"].item() > 0.0
     expected = out["loss_lesion_cls"] + out["loss_lesion_weighted"]
     assert out["g_total_loss"].item() >= expected.item() - 1e-6
 
-    out["loss_lesion_cls"].backward()
+    (out["g_total_loss"] - out["loss"]).backward()
     assert any(p.grad is not None and torch.any(p.grad != 0) for p in head_params)
     assert any(p.grad is not None and torch.any(p.grad != 0) for p in gen.parameters())
 

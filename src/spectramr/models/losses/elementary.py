@@ -26,6 +26,7 @@ from typing import Any
 
 from torch import nn
 
+from spectramr.core.module_utils import refuse_shared_state
 from spectramr.models.losses.registry import create_loss
 
 # ``loss_type`` string as exposed by the p_losses call surfaces → registry name.
@@ -40,11 +41,15 @@ _ELEMENTARY_REGISTRY_NAMES: dict[str, str] = {
 def shared_loss(name: str, **kwargs: Any) -> nn.Module:
     """Return a process-wide shared instance of a registered loss.
 
-    Only safe for stateless losses (no parameters/buffers, no train/eval
-    behaviour) — which holds for every name routed through this module.
     ``kwargs`` values must be hashable (they form the cache key).
+
+    Raises:
+        ValueError: The loss holds parameters or buffers, which the callers would
+            then share. Build it once at its owner with ``create_loss`` instead.
     """
-    return create_loss(name, **kwargs)
+    loss = create_loss(name, **kwargs)
+    refuse_shared_state("loss", name, loss)
+    return loss
 
 
 def resolve_elementary_loss(loss_type: str) -> nn.Module:

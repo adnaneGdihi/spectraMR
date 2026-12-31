@@ -206,8 +206,8 @@ def _not_applicable(name: str, tier: Tier, severity: Severity = Severity.INFO) -
     )
 
 
-def _declared_certification_levels(doc: dict) -> list[dict]:
-    """Offline C2/C3 estimates declared under ``undersampling.certification``.
+def _declared_certification_levels(doc: dict, *needed: str) -> list[dict]:
+    """Offline C2/C3 levels of ``undersampling.certification`` that declare every ``needed`` estimate.
 
     The reach ``tau_hat``, per-level increment ``delta_hat``, and tangential
     defect ``theta_hat`` are estimator-dependent (they need embeddings of the
@@ -220,14 +220,15 @@ def _declared_certification_levels(doc: dict) -> list[dict]:
             per_level:
               - {t: 1, delta_hat: 0.9, tau_hat: 2.4, theta_hat: 0.31}
 
-    ``AccelerationConfigSchema`` runs ``extra: ignore`` so the block never
+    ``resolve_undersampling_kwargs`` does not read the block, so it never
     perturbs the built process. delta_hat and tau_hat must come from the SAME
     estimation law — pairing a synthetic-prior delta with a real-data reach
     produces a ratio that is not ``kappa_t``.
     """
     certification = _undersampling(doc).get("certification") or {}
     levels = certification.get("per_level") or []
-    return [lv for lv in levels if isinstance(lv, dict)]
+    # A config dump carries an undeclared estimate as None.
+    return [lv for lv in levels if all(lv.get(name) is not None for name in needed)]
 
 
 # ---------------------------------------------------------------------------

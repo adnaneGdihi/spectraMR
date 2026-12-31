@@ -80,14 +80,15 @@ def test_read_reaches_the_rust_function(tmp_path, monkeypatch) -> None:
 def test_dicom_routes_to_the_native_function(tmp_path, monkeypatch) -> None:
     seen = []
 
-    def stub(path, selector, float_dtype):
-        seen.append((path, selector, float_dtype))
+    def stub(path, selector, float_dtype, force, rescale, volume):
+        seen.append((path, selector, float_dtype, force, rescale, volume))
         return np.zeros((2, 2), np.int16), {"source_format": "dicom", "disk_dtype": "int16"}
 
     _fake_extension(monkeypatch, read_dicom=stub)
     (tmp_path / "x.dcm").write_bytes(b"")
     record = read(tmp_path / "x.dcm", (1,))
-    assert seen == [(str(tmp_path / "x.dcm"), (1,), None)] and record.attrs["source_format"] == "dicom"
+    assert seen == [(str(tmp_path / "x.dcm"), (1,), None, False, True, None)]
+    assert record.attrs["source_format"] == "dicom"
     assert np.dtype(record.attrs["disk_dtype"]) == np.dtype("int16")
 
 

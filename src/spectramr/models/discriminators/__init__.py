@@ -7,7 +7,6 @@ Only PatchGAN and Balanced discriminators are included for simplicity.
 
 from .balanced_discriminators import (
     RealESRGANDiscriminator,
-    create_balanced_discriminator,
 )
 from .contrast_conditioned_sense_bridge import (
     ContrastConditionedSenseBridgeDiscriminator,
@@ -24,5 +23,4 @@ __all__ = [
     "RealESRGANDiscriminator",
     "SenseBridgeDiscriminator",
     "StarGANv2Discriminator",
-    "create_balanced_discriminator",
 ]

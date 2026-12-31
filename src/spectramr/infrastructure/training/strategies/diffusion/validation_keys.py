@@ -6,6 +6,7 @@ from typing import Any
 import torch
 
 from spectramr.core.metrics.acquired_bin_error import ACQUIRED_NAME, UNACQUIRED_NAME
+from spectramr.core.metrics.guide_gain import GUIDE_GAIN_METRICS
 from spectramr.core.metrics.heldout_ring_judge import HELDOUT_RING_METRICS
 from spectramr.core.metrics.heldout_sampler_judge import SAMPLER_JUDGE_METRICS
 from spectramr.core.metrics.heldout_selector import COMPOSITES as HELDOUT_COMPOSITES
@@ -136,6 +137,8 @@ _MEASUREMENT_AWARE_METRIC_NAMES: tuple[str, ...] = (
     *SAMPLER_JUDGE_METRICS,
     # The model's gain on the input's own noise, from a second forward on heldout_a.
     *INPUT_NOISE_GAIN_METRICS,
+    # The guide contrast's increment, from a placebo-guide forward.
+    *GUIDE_GAIN_METRICS,
     # Wiener share of the error the acquisition cannot correct; reads noise_cov.
     *UNOBSERVABLE_METRICS,
 )

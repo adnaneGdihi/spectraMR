@@ -28,26 +28,32 @@ from spectramr.core.seed_lookup import stream_seed
 from spectramr.core.seeding import generator_from_seed
 from spectramr.infrastructure.physics.kinematic_forward import KinematicForwardOperator
 from spectramr.infrastructure.physics.virtual_fiducial import VirtualFiducial
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import (
+    LossInputs,
+    LossTerm,
+    Prediction,
+    PreparedInputs,
+)
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
 from spectramr.infrastructure.training.strategies.listed_loss_build import (
     build_listed_losses,
+    composite_recon_terms,
 )
-from spectramr.infrastructure.training.strategies.loss_folding import (
-    declared_loss_weights,
-    scheduled_overrides,
-)
-from spectramr.infrastructure.training.strategies.loss_folding_apply import (
-    fold_builder_image_losses,
-)
+from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
 from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
 from spectramr.infrastructure.training.utils.held_out_severity import declared_severity_axes
+from spectramr.infrastructure.training.utils.metric_data_range import registered_psnr
+from spectramr.infrastructure.training.utils.metric_views import MetricViews
 from spectramr.models.capabilities import StrategyCapabilities
 
 logger = logging.getLogger(__name__)
 
 
-class ConcreteMotionMetaTrainingStrategy(BaseTrainingStrategy):
+class ConcreteMotionMetaTrainingStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Strategy for meta-training the HyperMambaUNet on synthetic motion.
 
     Uses clean M4Raw averaged volumes as ground truth. Random rigid-body
@@ -304,65 +310,25 @@ class ConcreteMotionMetaTrainingStrategy(BaseTrainingStrategy):
 
         return pred, target_real
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute motion meta-training losses.
-
-        Steps:
-            1. target_batch is clean, fully-sampled image (ground truth)
-            2. Generate random motion θ
-            3. Corrupt target via kinematic operator → motion-corrupted input
-            4. Corrupt fiducial via same θ → corrupted_fiducial
-            5. Forward through HyperMambaUNet with corrupted_fiducial
-            6. Compute composite loss vs clean target
-
-        Args:
-            input_batch: Input tensor (not used — we corrupt target instead).
-            target_batch: Clean ground truth [B, C, H, W].
-            epoch: Current epoch.
-            **kwargs: Additional kwargs (batch dict, etc.).
-
-        Returns:
-            Loss dict with 'g_total_loss' and component losses.
-        """
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """The clean target alone: the network's input is its motion-corrupted copy."""
         # ``validation_step`` hands over the pass it also scores.
-        pred, target_real = kwargs.get("reconstruction") or self._reconstruct(target_batch)
+        context = {"reconstruction": step.extras.get("reconstruction")}
+        return PreparedInputs(step.target_batch, batch_context=context)
 
-        # Composite loss
-        loss_l1 = self.loss_l1(pred, target_real)
-        loss_ssim = self.loss_ssim(pred, target_real)
-        loss_hfen = self.loss_hfen(pred, target_real)
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        done = prepared.batch_context["reconstruction"]
+        pred, target_real = done or self._reconstruct(prepared.model_input)
+        return Prediction(pred, intermediates=[target_real])
 
-        g_total_loss = (
-            self._live_loss_weight("l1") * loss_l1
-            + self._live_or_static_weight("ssim", self._lambda_ssim) * loss_ssim
-            + self._live_or_static_weight("hfen", self._lambda_hfen) * loss_hfen
-        )
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        return LossInputs(pred=prediction.output, target=prediction.intermediates[0])
 
-        out = {
-            "g_total_loss": g_total_loss,
-            "loss_l1": loss_l1.detach(),
-            "loss_ssim": loss_ssim.detach(),
-            "loss_hfen": loss_hfen.detach(),
-        }
-        aux = fold_builder_image_losses(
-            getattr(self.env, "losses", None),
-            self._weight_table,
-            scheduled_overrides(self),
-            pred,
-            target_real,
-            out,
-            inline_managed=self.inline_losses,
-            iteration=resolve_loop_iteration(self),
-        )
-        if aux is not None:
-            out["g_total_loss"] = g_total_loss + aux
-        return out
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """The composite L1 + SSIM + HFEN against the clean target."""
+        return composite_recon_terms(self)
 
     def validation_step(
         self,
@@ -423,18 +389,14 @@ class ConcreteMotionMetaTrainingStrategy(BaseTrainingStrategy):
                     reconstruction=(pred, target_real),
                 )
 
-            mse = torch.nn.functional.mse_loss(pred, target_real)
-            psnr = -10.0 * torch.log10(mse + 1e-10)
+            # The real-stacked pair is scored against a unit range.
+            psnr = registered_psnr(self.config, pred, target_real, default_range=1.0)
 
         result = {k: float(v) for k, v in losses.items() if isinstance(v, torch.Tensor)}
         result["val_psnr"] = float(psnr)
 
-        # Emit YAML-configured ``validation.metrics`` so early-stopping /
-        # best-metric monitors (val_robust_mri_psnr, val_hfen, …) resolve;
-        # without this only val_psnr existed and monitors never fired
-        # (dispatch 6944227, 2026-05-25). Metrics run on magnitude images.
-        # compute() guards each metric; failures are warned, not swallowed
-        # (CLAUDE.md #9/#10).
+        # Emits validation.metrics so best-metric monitors resolve; a failure raises. The
+        # complex pair lets phase metrics score phase.
         computer = getattr(self, "validation_metrics_computer", None)
         if computer is not None:
             with torch.no_grad():
@@ -445,18 +407,12 @@ class ConcreteMotionMetaTrainingStrategy(BaseTrainingStrategy):
                 # because the reference arm uses C=1).
                 cp = pred.shape[1] // 2
                 ct = target_real.shape[1] // 2
-                pred_mag = torch.complex(pred[:, :cp], pred[:, cp:]).abs()
-                target_mag = torch.complex(target_real[:, :ct], target_real[:, ct:]).abs()
-            try:
-                result.update(
-                    {k: float(v) for k, v in computer.compute(pred_mag, target_mag).items()}
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[MotionMetaStrategy] validation_metrics_computer failed; "
-                    "only val_psnr available this step: %s",
-                    exc,
-                )
+                pred_complex = torch.complex(pred[:, :cp], pred[:, cp:])
+                target_complex = torch.complex(target_real[:, :ct], target_real[:, ct:])
+            views = MetricViews(
+                pred_complex.abs(), target_complex.abs(), pred_complex, target_complex
+            )
+            result.update({k: float(v) for k, v in views.compute(computer).items()})
         return result
 
 

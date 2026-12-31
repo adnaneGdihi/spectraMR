@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from spectramr.domain.exceptions import ConfigurationError
 from spectramr.models.generators.kspace_cold_diffusion.kwarg_refusals.refusals import (
     backbone_kwargs_defects,
 )
@@ -125,3 +126,58 @@ def test_the_bridge_refuses_a_plan_that_contradicts_its_domain() -> None:
             force_pure_kspace=True,
             kspace_log_scaled=False,
         )
+
+
+_MATCHED = {"network_log_compress": True, "kspace_feature_norm": "rms"}
+
+
+def _run_with_maps(scale: str) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor]:
+    """A k-space plane with a DC peak and smooth maps, whose linear spectrum is one tall spike."""
+    gen = _generator(**_MATCHED, network_log_scale=scale, condition_with_smaps=True)
+    x = 0.05 * torch.randn(1, 2, 16, 16)
+    x[:, :, 8, 8] = 60.0
+    seen: dict[str, torch.Tensor] = {}
+    handle = gen.backbone.backbone.register_forward_hook(
+        lambda _m, args, out: seen.update(inp=args[0].detach(), out=out.detach())
+    )
+    maps = torch.ones(1, 1, 16, 16, dtype=torch.complex64)
+    try:
+        with torch.no_grad():
+            y = gen(x, timesteps=torch.tensor([3]), mask=torch.ones(1, 1, 16, 16), smaps=maps)
+    finally:
+        handle.remove()
+    return (y[0] if isinstance(y, tuple) else y), seen, x
+
+
+def test_matched_compresses_the_map_spectra_beside_the_coils() -> None:
+    peaks = {s: _modulus(_run_with_maps(s)[1]["inp"][:, 2:4]).max() for s in ("unmatched", "matched")}
+    torch.testing.assert_close(peaks["matched"], torch.log1p(peaks["unmatched"]))
+
+
+def test_matched_multiplies_the_prediction_by_the_compressed_coils_rms() -> None:
+    out, seen, x = _run_with_maps("matched")
+    rms = torch.log1p(_modulus(x)).square().mean().sqrt()
+    torch.testing.assert_close(_modulus(out), torch.expm1(rms * _modulus(seen["out"])), rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({**_MATCHED, "network_log_scale": "auto"}, "is unknown"),
+        ({"kspace_feature_norm": "rms", "network_log_scale": "matched"}, "log1p seat"),
+        ({"network_log_compress": True, "network_log_scale": "matched"}, "kspace_feature_norm: rms"),
+    ],
+)
+def test_a_log_scale_nothing_would_read_is_a_defect(kwargs, match) -> None:
+    base = {"backbone": {"type": "complex_unet"}, "force_pure_kspace": True}
+    assert any(match in d for d in backbone_kwargs_defects({**base, **kwargs}))
+    with pytest.raises(ValueError, match=match):
+        _generator(**kwargs)
+
+
+@pytest.mark.parametrize(("saved", "built"), [("unmatched", "matched"), ("matched", "unmatched")])
+def test_a_checkpoint_of_the_other_log_scale_is_refused(saved: str, built: str) -> None:
+    state = _generator(**_MATCHED, network_log_scale=saved).state_dict()
+    _generator(**_MATCHED, network_log_scale=saved).load_state_dict(state)
+    with pytest.raises(ConfigurationError, match=f"network_log_scale='{saved}'"):
+        _generator(**_MATCHED, network_log_scale=built).load_state_dict(state)

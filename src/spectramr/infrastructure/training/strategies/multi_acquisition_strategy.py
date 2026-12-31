@@ -21,7 +21,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 import torch
-from torch.nn.functional import interpolate, mse_loss
+from torch.nn.functional import interpolate
 
 from spectramr.config.schemas.enums import HeldOutLevelKind, LifecycleStage, TwinSeverityAxis
 from spectramr.config.schemas.physics import subvoxel_input_channels
@@ -32,6 +32,7 @@ from spectramr.core.metrics.anchor_conformal import (
 )
 from spectramr.core.metrics.b0_field_rmse import B0FieldRMSE
 from spectramr.core.metrics.quantitative.qmri_agreement import qmri_agreement_metrics
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.core.metrics.subject_conformal import SubjectResidualBank
 from spectramr.core.metrics.super_nyquist_fidelity import SuperNyquistFidelity
 from spectramr.core.module_utils import has_buffers_or_dropout
@@ -85,6 +86,7 @@ from spectramr.infrastructure.training.strategies.validation_windowing import (
 )
 from spectramr.infrastructure.training.utils.domain_inference import loss_inverts_kspace_target
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.elementary import shared_loss
 
 logger = logging.getLogger(__name__)
 
@@ -532,9 +534,8 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
 
     @staticmethod
     def _spatial_smoothness(field: torch.Tensor) -> torch.Tensor:
-        dx = field[..., 1:, :] - field[..., :-1, :]
-        dy = field[..., :, 1:] - field[..., :, :-1]
-        return dx.abs().mean() + dy.abs().mean()
+        # Registered ``smoothness_loss`` halves the sum of the two axis means.
+        return 2.0 * shared_loss("smoothness_loss")(field.reshape(-1, 1, *field.shape[-2:]))
 
     @staticmethod
     def _object_mask(anat: torch.Tensor, field_shape: torch.Size) -> torch.Tensor:
@@ -652,10 +653,10 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
             shifts = torch.zeros_like(true_shifts)
             rows = np.zeros(tuple(true_shifts.shape), dtype=np.float32).tolist()
 
-        if true_shifts is not None and self._shift_source != "blind":
-            self._last_shift_mae = (shifts - true_shifts).abs().mean().detach()
-        elif true_shifts is not None:
-            self._last_shift_mae = true_shifts.abs().mean().detach()
+        if true_shifts is not None:
+            # Under "blind" the shifts are zeros, so this is the size of the true ones.
+            mae = shared_metric("mae", shifts.device)
+            self._last_shift_mae = mae(shifts, true_shifts).detach()
 
         self._last_shifts = shifts
         # The one device-to-host copy of the step, unless the simulator already made it.
@@ -857,7 +858,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         if self._snf is None:
             return None
         rho = self._snf.transfer(pred, target)
-        return (1.0 - rho[:, list(self._snf.super_nyquist_bands)]).mean()
+        return shared_loss("super_nyquist_decorrelation")(rho, self._snf.super_nyquist_bands)
 
     def _band_probe_due(self) -> bool:
         """Whether a training step runs the unweighted probe: it is logged or has side effects."""
@@ -942,7 +943,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         # the ringing would discard real information. A support weight becomes
         # meaningful only once the marker is embedded alongside anatomy.
         rho = self._snf.transfer(pred, self._probe_loss_target(res, target))
-        loss = (1.0 - rho[:, list(self._snf.super_nyquist_bands)]).mean()
+        loss = shared_loss("super_nyquist_decorrelation")(rho, self._snf.super_nyquist_bands)
         self._last_band_spectrum = {}
         if not report:
             return loss
@@ -1001,9 +1002,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
 
     @property
     def _needs_loaded_input(self) -> bool:
-        return (
-            self._input_stream == "acquired" or self._fov_mask != "none" or self._use_real_stack
-        )
+        return self._input_stream == "acquired" or self._fov_mask != "none" or self._use_real_stack
 
     def _acquired_result(self, ulf: torch.Tensor, m0: torch.Tensor) -> AcquisitionResult:
         """The REAL 64 mT slice as a one-frame, undithered acquisition (VFU-07)."""
@@ -1063,7 +1062,7 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
             floor = 1e-6 * ulf.amax(dim=(-2, -1), keepdim=True)
             support = (ulf > floor).to(pred_field.dtype)
             pred_field, field = pred_field * support, field * support
-        mse = mse_loss(pred_field, field)
+        mse = shared_loss("l2")(pred_field, field)
         loss = mse + self._lambda_smooth * self._spatial_smoothness(pred_field)
         # The TASK objective, before the probe term. Kept separate so a reader
         # can attribute a change in g_total_loss to the task or to the probe;
@@ -1108,7 +1107,10 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         pred = self.generator_model(stack)
         k = field.shape[1]
         pred_field = pred[:, :k]
-        loss = mse_loss(pred_field, field)
+        mse = shared_loss("l2")(pred_field, field)
+        self._last_mse = mse.detach()
+        loss = mse + self._lambda_smooth * self._spatial_smoothness(pred_field)
+        self._last_task_loss = loss.detach()
         return loss, pred_field, field
 
     # ── training ──────────────────────────────────────────────────────────
@@ -1201,11 +1203,8 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
             )
         self._store_field_visuals(pred_field, field)
         out: dict[str, torch.Tensor] = {"g_total_loss": loss}
-        if getattr(self, "_last_mse", None) is not None:
-            out["field_mse"] = self._last_mse
-            out["task_loss"] = self._last_task_loss
-        else:  # real-stack path: the objective IS the MSE
-            out["field_mse"] = loss.detach()
+        out["field_mse"] = self._last_mse
+        out["task_loss"] = self._last_task_loss
         # Diagnostic, never optimised: see SubvoxelRegistrationConfig on why a
         # lambda_shift term would have identically zero gradient.
         if self._last_shift_mae is not None:
@@ -1334,20 +1333,27 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
                 # Crop the padding off before anything is graded.
                 pred_field = crop_to(untile_batch(pred_field, batch_size, grid), slice_hw)
                 field = crop_to(untile_batch(field, batch_size, grid), slice_hw)
+                # The display mask is taken from the anatomy, which was cut with the fields.
+                self._last_anat = crop_to(untile_batch(self._last_anat, batch_size, grid), slice_hw)  # ty: ignore[invalid-argument-type]
             self._store_field_visuals(pred_field, field)
-            bias = (pred_field - field).mean()
-            mae = (pred_field - field).abs().mean()
+            bias = shared_metric("mean_signed_error", pred_field.device)(pred_field, field)
+            mae = shared_metric("mae", pred_field.device)(pred_field, field)
             # Per-sample data range: a batch-wide range would make the PSNR
             # depend on which samples share a batch. B0 fields are in Hz, so a
             # fixed unit range would be wrong for them.
-            flat_p, flat_f = pred_field.reshape(pred_field.shape[0], -1), field.reshape(
-                field.shape[0], -1
+            flat_p, flat_f = (
+                pred_field.reshape(pred_field.shape[0], -1),
+                field.reshape(field.shape[0], -1),
             )
             rng = (flat_f.amax(dim=1) - flat_f.amin(dim=1)).clamp(min=1e-8)
-            mse_s = ((flat_p - flat_f) ** 2).mean(dim=1)
-            psnr = (10.0 * torch.log10(rng**2 / (mse_s + 1e-10))).mean()
+            # A field in Hz: its own extent is the range, whatever the run declares for images.
+            psnr = shared_metric("psnr", flat_p.device)(
+                flat_p[:, None, None], flat_f[:, None, None], data_range=rng
+            )
         result = {
-            "val_field_mse": float(mse_loss(pred_field, field)),
+            "val_field_mse": float(
+                shared_metric("mse", pred_field.device)(pred_field, field)
+            ),
             # SIGNED systematic offset -- a DIAGNOSTIC, never a selection target.
             # Minimising a signed bias picks the most NEGATIVE field estimate, so
             # this key carries no direction and monitoring it now raises (#230).
@@ -1406,9 +1412,9 @@ class ConcreteMultiAcquisitionStrategy(BaseTrainingStrategy):
         if self._last_kappa_measured is not None:
             result["val_kappa_measured"] = float(self._last_kappa_measured)
             if self._marker_kappa:
-                result["val_kappa_error"] = float(
-                    self._last_kappa_measured / self._marker_kappa - 1.0
-                )
+                measured = self._last_kappa_measured
+                error = shared_metric("signed_relative_gain_error", measured.device)
+                result["val_kappa_error"] = float(error(measured, self._marker_kappa))
         # Absolute Hz accuracy for the B0 methods, graded vs the REAL b0_map via
         # the guarded b0_field_rmse metric. The guard returns NaN (skip) if the
         # model handed an image instead of an Hz field (pitfall #16) — so this

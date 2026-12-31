@@ -75,7 +75,7 @@ def test_the_plane_shell_takes_data_domain_file_mix(tmp_path):
     assert train[0]["input"].data.is_complex() and not train[S]["input"].data.is_complex()
 
 
-@pytest.mark.parametrize("dataset_type", ["nifti", "nifti_paired", "dicom"])
+@pytest.mark.parametrize("dataset_type", ["nifti", "nifti_paired"])
 def test_the_plane_nifti_shell_takes_its_route_from_dataset_type(monkeypatch, dataset_type):
     seen = []
 

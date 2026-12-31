@@ -30,8 +30,12 @@ import torch
 from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.acquired_lines import acquired_lines
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine import LossTerm
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+    own_loss_computer,
+)
 from spectramr.infrastructure.training.strategies.ib_acquisition_policy import (
     apply_line_mask,
     equispaced_line_mask,
@@ -61,7 +65,7 @@ logger = logging.getLogger(__name__)
 POLICY_ROLLOUTS: tuple[str, ...] = ("ib", "variance", "equispaced")
 
 
-class IBActiveAcquisitionStrategy(BaseTrainingStrategy):
+class IBActiveAcquisitionStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Random-mask reconstruction training with IB policy rollouts at validation."""
 
     capabilities = StrategyCapabilities(
@@ -180,26 +184,10 @@ class IBActiveAcquisitionStrategy(BaseTrainingStrategy):
         masked = apply_line_mask(data, masks, pe_dim)
         return super()._prepare_model_input(masked)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """The declared reconstruction losses on the masked-input prediction."""
-        pred = self.generator_model(input_batch)
-        env_losses = (self.env.losses or {}) if self.env else {}
-        loss_output = self.loss_computer.compute(
-            pred=pred,
-            target=target_batch,
-            epoch=epoch,
-            iteration=resolve_loop_iteration(self),
-            losses_dict=env_losses,
-        )
-        out: dict[str, torch.Tensor] = {"g_total_loss": loss_output.total}
-        out.update(loss_output.components)
-        return out
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return ()
+
+    _step_computer = own_loss_computer
 
     # ---- validation rollouts ----------------------------------------- #
 

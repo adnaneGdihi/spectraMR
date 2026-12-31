@@ -291,31 +291,8 @@ class QuaternionINR(nn.Module):
         return values.reshape(1, D, H, W, C).permute(0, 4, 1, 2, 3)
 
 
-def create_quaternion_inr(
-    hidden_dims: tuple[int, ...] = (64, 64, 64),
-    out_channels: int = 2,
-    num_coils: int = 1,
-) -> QuaternionINR:
-    """Factory function for Q-INR.
-
-    Args:
-        hidden_dims: Hidden layer dimensions
-        out_channels: Output channels
-        num_coils: Number of coils
-
-    Returns:
-        Configured Q-INR model
-    """
-    return QuaternionINR(
-        hidden_dims=hidden_dims,
-        out_channels=out_channels,
-        num_coils=num_coils,
-    )
-
-
 __all__ = [
     "QuaternionINR",
     "QuaternionLinear",
     "QuaternionReLU",
-    "create_quaternion_inr",
 ]

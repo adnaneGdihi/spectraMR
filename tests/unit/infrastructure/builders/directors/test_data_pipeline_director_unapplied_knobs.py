@@ -23,7 +23,7 @@ def _settings(tmp_path, extra: str = "") -> TrainingSettings:
         model: {model_type: standard_unet, in_channels: 1, out_channels: 1}
         training: {training_mode: reconstruction, epochs: 1}
         optimization: {optimizer: {type: adam, learning_rate: 0.001}}
-        logging: {sinks: {dir: /tmp/logs}, tensorboard_enabled: false}
+        logging: {sinks: {dir: /tmp/logs}}
         data:
           dataset_type: synthetic
           sampling:

@@ -191,9 +191,7 @@ class LearnedEPIForwardOperator(nn.Module):
     simulated EPI k-space.
 
     Forward signature: ``(volume[B, T, S, H, W]) → kspace[B, 2, T, S, H, W]``
-    (real-imag interleaved). Caller composes this with the static
-    aliasing physics in
-    :func:`spectramr.infrastructure.physics.epi_simulator.simulated_multiband_epi`.
+    (real-imag interleaved). The caller adds the static multiband aliasing.
     """
 
     def __init__(

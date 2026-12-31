@@ -31,6 +31,7 @@ from spectramr.data.plane_spec.patch_plan import declared_patch_size
 from spectramr.infrastructure.physics.fft_ops import _to_complex, fft2c, ifft2c
 from spectramr.infrastructure.physics.kinematic_forward import KinematicForwardOperator
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 from spectramr.infrastructure.training.strategies.mixins.adversarial import AdversarialMixin
 from spectramr.infrastructure.training.strategies.mixins.reconstruction import (
@@ -40,15 +41,27 @@ from spectramr.infrastructure.training.strategies.virtual_fiducial_strategy impo
     bind_builder_losses,
     declared_domain_losses,
 )
+from spectramr.infrastructure.training.utils.metric_data_range import (
+    physical_unit_slice_data_range,
+    registered_psnr,
+)
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.computers.base import LossOutput
 from spectramr.models.losses.registry import create_loss
+
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, ObjectiveComputer
+from .engine.protocols import DeclaredLossComputer
+from .engine.terms import Term
 
 logger = logging.getLogger(__name__)
 
 _EQ_DEFECT_COMPONENT = "se3_equivariance_defect"
 
 
-class SE3EquivariantNavigatorStrategy(BaseTrainingStrategy, ReconstructionMixin, AdversarialMixin):
+class SE3EquivariantNavigatorStrategy(
+    InlineObjectiveMixin, BaseTrainingStrategy, ReconstructionMixin, AdversarialMixin
+):
     """Training strategy for the SE(3)-equivariant DC-navigator.
 
     Attributes:
@@ -285,37 +298,44 @@ class SE3EquivariantNavigatorStrategy(BaseTrainingStrategy, ReconstructionMixin,
         target_ri = self._complex_to_real(target_complex)
         return pred, target_ri, corrupted_ksp_ri
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute reconstruction + equivariance-defect losses."""
-        if target_batch.ndim == 5:
-            mid = target_batch.shape[-1] // 2
-            target_batch = target_batch[..., mid]
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        target = step.target_batch
+        if target.ndim == 5:
+            target = target[..., target.shape[-1] // 2]
+        return PreparedInputs(target)
 
-        pred, target_ri, corrupted_ksp_ri = self._corrupt_and_forward(target_batch)
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        pred, target_ri, corrupted_ksp_ri = self._corrupt_and_forward(prepared.model_input)
+        return Prediction(pred, intermediates=[target_ri, corrupted_ksp_ri])
 
-        g_total, loss_dict = self._apply_domain_losses(self._weighted_loss_specs(), pred, target_ri)
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        return LossInputs(pred=prediction.output, target=prediction.intermediates[0])
 
-        # Defect of the latent-to-latent Mamba stack under Ad_R; the loss acts on [B, L, 6].
+    def _step_computer(
+        self, terms: tuple[LossTerm, ...]
+    ) -> tuple[DeclaredLossComputer, dict[str, Any]]:
+        return ObjectiveComputer(self, self._score_declared), {}
+
+    def _score_declared(self, pred: torch.Tensor, target: torch.Tensor, **_: Any) -> LossOutput:
+        total, components = self._apply_domain_losses(self._weighted_loss_specs(), pred, target)
+        return LossOutput(total=total, components=components)
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """The equivariance defect; a pure monitor at weight 0."""
+        if self._eq_defect is None or not hasattr(self.generator_model, "refine_motion_latent"):
+            return ()
+        weight = self._lambda_eq if self._lambda_eq > 0 else None
+        return (Term("loss_se3_equivariance", self._equivariance_defect, weight),)
+
+    def _equivariance_defect(self, ctx: StepContext) -> torch.Tensor:
+        """Defect of the latent-to-latent Mamba stack under Ad_R; the loss acts on [B, L, 6]."""
         gen = self.generator_model
-        if self._eq_defect is not None and hasattr(gen, "refine_motion_latent"):
-            # Pure monitor at weight 0: no graph, so it adds no backward cost.
-            with torch.set_grad_enabled(self._lambda_eq > 0 and torch.is_grad_enabled()):
-                z = gen.encode_motion_latent(corrupted_ksp_ri)  # [B, L, 6]
-                eq_defect = self._eq_defect(
-                    z, lie_input=z, equivariant_fn=gen.refine_motion_latent
-                )
-            if self._lambda_eq > 0:
-                g_total = g_total + self._lambda_eq * eq_defect
-            loss_dict["loss_se3_equivariance"] = eq_defect.detach()
-
-        loss_dict["g_total_loss"] = g_total
-        return loss_dict
+        # No graph at weight 0, so the monitor adds no backward cost.
+        with torch.set_grad_enabled(self._lambda_eq > 0 and torch.is_grad_enabled()):
+            z = gen.encode_motion_latent(ctx.prediction.intermediates[1])  # [B, L, 6]
+            return self._eq_defect(z, lie_input=z, equivariant_fn=gen.refine_motion_latent)
 
     def _snapshot_context(self) -> dict[str, Any]:
         """Stamp the equivariance-probe settings into the snapshot provenance."""
@@ -331,7 +351,7 @@ class SE3EquivariantNavigatorStrategy(BaseTrainingStrategy, ReconstructionMixin,
         **kwargs: Any,
     ) -> dict[str, float]:
         """Validate with a fixed motion seed and report PSNR + configured metrics."""
-        target = target_batch
+        target = self._validation_chained_target(target_batch)
         if target.ndim == 5:
             mid = target.shape[-1] // 2
             target = target[..., mid]
@@ -341,9 +361,8 @@ class SE3EquivariantNavigatorStrategy(BaseTrainingStrategy, ReconstructionMixin,
 
             pred_mag = _to_complex(pred).abs()
             target_mag = _to_complex(target_ri).abs()
-            mse = torch.nn.functional.mse_loss(pred_mag, target_mag)
-            data_range = target_mag.max() - target_mag.min() + 1e-8
-            psnr = 10.0 * torch.log10(data_range**2 / (mse + 1e-10))
+            peaks = physical_unit_slice_data_range(target_mag)
+            psnr = registered_psnr(self.config, pred_mag, target_mag, default_range=peaks)
 
             self._last_visual_pred = pred_mag.detach().cpu()
             self._last_visual_target = target_mag.detach().cpu()

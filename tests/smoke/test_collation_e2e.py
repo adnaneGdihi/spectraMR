@@ -23,15 +23,19 @@ class TestDataLoaderWithCollation:
         config_yaml = f"""config_version: '{CANONICAL_CONFIG_VERSION}'
 data:
   dataset_type: "kspace"
-  data_root: "databases/fastmri"
-  batch_size: 2
+  source:
+    root: "databases/fastmri"
+  loader:
+    batch_size: 2
   collation:
     strategy: "robust"
 optimization:
-  learning_rate: 1e-4
-  optimizer_type: "adam"
+  optimizer:
+    learning_rate: 1e-4
+    type: "adam"
 logging:
-  enable_tensorboard: false
+  tracking:
+    enable_tensorboard: false
 training:
   strategy_class: "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
 model:
@@ -50,16 +54,20 @@ model:
         config_yaml = f"""config_version: '{CANONICAL_CONFIG_VERSION}'
 data:
   dataset_type: "kspace"
-  data_root: "databases/fastmri"
-  batch_size: 2
+  source:
+    root: "databases/fastmri"
+  loader:
+    batch_size: 2
   collation:
     strategy: "image"
     padding_mode: "zeros"
 optimization:
-  learning_rate: 1e-4
-  optimizer_type: "adam"
+  optimizer:
+    learning_rate: 1e-4
+    type: "adam"
 logging:
-  enable_tensorboard: false
+  tracking:
+    enable_tensorboard: false
 training:
   strategy_class: "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
 model:
@@ -92,15 +100,19 @@ model:
             config_yaml = f"""config_version: '{CANONICAL_CONFIG_VERSION}'
 data:
   dataset_type: "kspace"
-  data_root: "databases/fastmri"
-  batch_size: 2
+  source:
+    root: "databases/fastmri"
+  loader:
+    batch_size: 2
   collation:
     strategy: "{strategy_name}"
 optimization:
-  learning_rate: 1e-4
-  optimizer_type: "adam"
+  optimizer:
+    learning_rate: 1e-4
+    type: "adam"
 logging:
-  enable_tensorboard: false
+  tracking:
+    enable_tensorboard: false
 training:
   strategy_class: "spectramr.infrastructure.training.strategies.reconstruction.ReconstructionTrainingStrategy"
 model:

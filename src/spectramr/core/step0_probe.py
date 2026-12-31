@@ -160,20 +160,6 @@ def report_weighted_terms(terms: Mapping[str, tuple[Any, Any]]) -> None:
             )
 
 
-def reported_sum(terms: Mapping[str, tuple[Any, Any]]) -> Any:
-    """Report ``{name: (value, weight)}`` and return ``sum(weight * value)`` in order.
-
-    A term whose weight is exactly 0 is neither reported nor summed: it is not part of
-    the objective (an ``alpha = 0`` control's placeholder). ``None`` when none is left.
-    """
-    live = {n: vw for n, vw in terms.items() if not (isinstance(vw[1], int | float) and vw[1] == 0)}
-    report_weighted_terms(live)
-    total = None
-    for value, weight in live.values():
-        total = weight * value if total is None else total + weight * value
-    return total
-
-
 def is_graph_connected(value: Any) -> bool:
     """Whether ``value`` carries autograd history; reads attributes only, never syncs."""
     return (

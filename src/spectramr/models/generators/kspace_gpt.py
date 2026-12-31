@@ -15,8 +15,9 @@ class KSpaceGPT(nn.Module, IGenerator):
     ``causal_mask=True`` makes each row of the ``[..., H, W]`` plane (dim -2, the axis the
     Cartesian loader mask removes lines along) one token, in raster order, and masks
     attention so the output row ``j`` reads input rows ``0..j`` only. An unacquired row
-    arrives as zeros, so its prediction comes from the rows before it. One causal pass,
-    teacher-forced on the measured context; no sequential rollout.
+    arrives as zeros, so its prediction comes from the rows before it. Training is one causal
+    pass, teacher-forced on the measured context; ``generate``, and ``forward`` in ``eval`` with
+    ``rollout``, go row by row and read each filled row before the next.
     """
 
     def __init__(
@@ -32,12 +33,16 @@ class KSpaceGPT(nn.Module, IGenerator):
         features: list[int] = None,  # Compatibility with UNet-style configs
         causal_mask: bool = False,
         max_seq_length: int | None = None,
+        rollout: bool = False,
+        condition_on_field: bool = False,
     ):
         """
         Args:
             causal_mask (bool): Causal line tokens instead of bidirectional patches.
             max_seq_length (int | None): Longest line sequence the causal path accepts
                 (its positional table); defaults to ``image_size``. Causal path only.
+            rollout (bool): Evaluate row by row, each filled row read by the next. Causal path only.
+            condition_on_field (bool): Add an embedding of the batch's ``field_strength`` (T).
         """
         super().__init__()
 
@@ -55,6 +60,15 @@ class KSpaceGPT(nn.Module, IGenerator):
                 "max_seq_length sizes the causal line sequence and is unread with "
                 "causal_mask=False; remove it or set causal_mask: true."
             )
+
+        if rollout and (not causal_mask or in_channels != out_channels):
+            raise ValueError("rollout needs causal_mask: true and as many channels out as in.")
+        self.rollout = rollout
+        self.field_embed = (
+            nn.Sequential(nn.Linear(2, d_model), nn.GELU(), nn.Linear(d_model, d_model))
+            if condition_on_field
+            else None
+        )
 
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -131,10 +145,22 @@ class KSpaceGPT(nn.Module, IGenerator):
         self._cached_shape = seq_len
         return self._cached_pos_emb
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _field_code(self, x: torch.Tensor, field_strength: torch.Tensor | None):
+        """``[B, 1, d_model]``, or 0 for a model that does not read the field."""
+        if self.field_embed is None:
+            return 0.0
+        if field_strength is None:
+            raise ValueError("condition_on_field needs the batch's field_strength (T)")
+        field = torch.as_tensor(field_strength, device=x.device, dtype=x.dtype).reshape(-1, 1)
+        return self.field_embed(torch.cat([field, field.log10()], 1)).expand(len(x), -1)[:, None]
+
+    def forward(self, x: torch.Tensor, field_strength: torch.Tensor | None = None) -> torch.Tensor:
         # x: [B, C, H, W]
+        code = self._field_code(x, field_strength)
         if self.causal_mask:
-            return self._forward_causal_lines(x)
+            if self.rollout and not self.training:
+                return self._roll_out(x, code)
+            return self._forward_causal_lines(x, code)
         B, C, H, W = x.shape
 
         # Embed patches
@@ -143,7 +169,7 @@ class KSpaceGPT(nn.Module, IGenerator):
 
         # Add pos embedding (O(1) lookup most of the time)
         pos_emb = self._get_pos_embedding(x.shape[1])
-        x = x + pos_emb
+        x = x + pos_emb + code
 
         # Transformer
         x = self.transformer(x)
@@ -157,8 +183,7 @@ class KSpaceGPT(nn.Module, IGenerator):
 
         return x
 
-    def _forward_causal_lines(self, x: torch.Tensor) -> torch.Tensor:
-        """``[B, C, H, W]`` -> same, row ``j`` of the output a function of input rows ``<= j``."""
+    def _line_tokens(self, x: torch.Tensor) -> torch.Tensor:
         b, c, n_lines, width = x.shape
         if n_lines > self.max_seq_length:
             raise ValueError(
@@ -170,11 +195,27 @@ class KSpaceGPT(nn.Module, IGenerator):
                 f"causal line tokens are {self.in_channels} channels x {self.img_size} "
                 f"samples (in_channels x img_size); got {c} x {width}."
             )
-        tokens = x.permute(0, 2, 1, 3).reshape(b, n_lines, c * width)
-        h = self.line_embed(tokens) + self.line_pos[:, :n_lines]
+        return x.permute(0, 2, 1, 3).reshape(b, n_lines, c * width)
+
+    def _forward_causal_lines(self, x: torch.Tensor, code: torch.Tensor | float) -> torch.Tensor:
+        """``[B, C, H, W]`` -> same, row ``j`` of the output a function of input rows ``<= j``."""
+        b, _, n_lines, width = x.shape
+        h = self.line_embed(self._line_tokens(x)) + self.line_pos[:, :n_lines] + code
         h = self.transformer(h, mask=self.attn_mask[:n_lines, :n_lines], is_causal=True)
         out = self.line_out(h).reshape(b, n_lines, self.out_channels, width)
         return out.permute(0, 2, 1, 3).contiguous()
+
+    def _roll_out(self, x: torch.Tensor, code: torch.Tensor | float) -> torch.Tensor:
+        """The causal pass row by row: a row of zeros is predicted, filled in and then read by the
+        rows after it. The training pass on the rows so far is run for each row that needs filling."""
+        filled = x.clone()
+        empty = (x == 0).all(dim=3).all(dim=1)  # [B, lines]
+        for j in empty.any(dim=0).nonzero().flatten().tolist():
+            row = self._forward_causal_lines(filled[:, :, : j + 1], code)[:, :, j]
+            filled[:, :, j] = torch.where(empty[:, j, None, None], row, filled[:, :, j])
+        out = self._forward_causal_lines(filled, code)
+        # A filled row is what was predicted while it was empty, not a prediction that has read it.
+        return torch.where(empty[:, None, :, None], filled, out)
 
     def get_parameter_count(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -182,8 +223,11 @@ class KSpaceGPT(nn.Module, IGenerator):
     def get_output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
         return (input_shape[0], self.out_channels, input_shape[2], input_shape[3])
 
-    def generate(self, x: torch.Tensor) -> torch.Tensor:
-        return self.forward(x)
+    def generate(self, x: torch.Tensor, field_strength: torch.Tensor | None = None) -> torch.Tensor:
+        """Row by row for the causal model; the bidirectional one has a single pass."""
+        if self.causal_mask and self.in_channels == self.out_channels:
+            return self._roll_out(x, self._field_code(x, field_strength))
+        return self.forward(x, field_strength)
 
     @property
     def name(self) -> str:

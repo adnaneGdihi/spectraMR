@@ -24,6 +24,7 @@ class MetricsContext:
     _decompress_scored: Any = None
     _ensemble_members: Any = None
     _gain_proposals: Any = None
+    _guide_proposals: Any = None
     _heldout_for_metrics: Any = None
     _log_scaled: Any = None
     _maps_kw: Any = None

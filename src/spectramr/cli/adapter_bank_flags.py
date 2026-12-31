@@ -8,9 +8,11 @@ from spectramr.config.group_axis import GroupAxis
 if TYPE_CHECKING:
     from spectramr.config.schemas.adapter_bank import AdapterBankConfig
 
-__all__ = ["adapter_bank_from_args", "add_adapter_bank_flags", "refuse_adapter_bank"]
+__all__ = ["ADAPTER_BANK_FLAGS", "adapter_bank_from_args", "add_adapter_bank_flags"]
 
 _FLAGS = {"adapter_match": "--adapter-match", "adapter_override": "--adapter-override"}
+#: The names of all bank flags in the parsed arguments.
+ADAPTER_BANK_FLAGS = ("adapter_bank", *_FLAGS)
 
 
 def add_adapter_bank_flags(parser: argparse.ArgumentParser) -> None:
@@ -38,12 +40,6 @@ def add_adapter_bank_flags(parser: argparse.ArgumentParser) -> None:
         metavar="NAME",
         help="Use this adapter of the bank for every volume, whatever its scan metadata says.",
     )
-
-
-def refuse_adapter_bank(args: argparse.Namespace, route: str) -> None:
-    """Raise when a bank flag is set on a route that would ignore it."""
-    if any(getattr(args, k, None) for k in ("adapter_bank", *_FLAGS)):
-        raise SystemExit(f"infer: the adapter bank flags are not read by {route}; drop them.")
 
 
 def adapter_bank_from_args(args: argparse.Namespace) -> "AdapterBankConfig | None":

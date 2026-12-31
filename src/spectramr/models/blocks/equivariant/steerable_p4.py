@@ -2,10 +2,9 @@
 
 A *genuine spatial* roto-translation-equivariant conv group for the cyclic group
 ``C_4`` (90-degree rotations), realised exactly with :func:`torch.rot90` — no kernel
-interpolation. Distinct from the sibling :class:`~spectramr.models.blocks.equivariant.group_conv.GroupConv2d`,
-which only cyclically rolls the *channel* group axis (an abstract internal symmetry used
-by the equivariant flows) and does NOT rotate the spatial kernel — so it is not
-equivariant to rotation of the image. These blocks are: rotate the input image by 90 deg
+interpolation. The sibling :class:`~spectramr.models.blocks.equivariant.group_conv.GroupConv2d`
+generalises the group convolution to ``C_8`` for the equivariant flows; this module adds the
+lifting and projection layers of a reconstruction network. Rotate the input image by 90 deg
 and the output rotates by 90 deg, exactly.
 
 Feature layout for a regular-representation P4 field is ``[B, base*4, H, W]`` with the

@@ -30,6 +30,7 @@ import torch
 from spectramr.infrastructure.physics.fft_ops import fft2c
 from spectramr.infrastructure.training.strategies import reconstruction as recon_mod
 from spectramr.infrastructure.training.strategies.loupe_strategy import LOUPEStrategy
+from tests.unit.infrastructure.training.strategies._shared_step_stub import shared_step_stub
 
 
 def _adaptive_cfg(enabled: bool = True, budget: str = "soft"):
@@ -85,7 +86,7 @@ def test_mask_logits_registered_on_opt_g(monkeypatch):
     monkeypatch.setattr(
         recon_mod.ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        lambda self, **kw: {"g_total_loss": torch.tensor(0.0, requires_grad=True)},
+        shared_step_stub(lambda self, **kw: {"g_total_loss": torch.tensor(0.0, requires_grad=True)}),
     )
 
     before = _param_ids(s.env.opt_g)
@@ -108,7 +109,7 @@ def test_learned_mask_is_applied_to_input(monkeypatch):
 
     s = _make_strategy()
     monkeypatch.setattr(
-        recon_mod.ReconstructionTrainingStrategy, "_compute_losses_impl", _capture
+        recon_mod.ReconstructionTrainingStrategy, "_compute_losses_impl", shared_step_stub(_capture)
     )
 
     x = torch.randn(2, 2, 16, 16)
@@ -131,7 +132,7 @@ def test_gradient_flows_to_mask_logits(monkeypatch):
 
     s = _make_strategy()
     monkeypatch.setattr(
-        recon_mod.ReconstructionTrainingStrategy, "_compute_losses_impl", _recon_loss
+        recon_mod.ReconstructionTrainingStrategy, "_compute_losses_impl", shared_step_stub(_recon_loss)
     )
 
     x = torch.randn(1, 2, 8, 8)
@@ -155,7 +156,7 @@ def test_disabled_adaptive_is_passthrough(monkeypatch):
     s = _make_strategy()
     s._adaptive_cfg = _adaptive_cfg(enabled=False)
     monkeypatch.setattr(
-        recon_mod.ReconstructionTrainingStrategy, "_compute_losses_impl", _capture
+        recon_mod.ReconstructionTrainingStrategy, "_compute_losses_impl", shared_step_stub(_capture)
     )
 
     x = torch.randn(2, 2, 8, 8)
@@ -278,7 +279,7 @@ def test_eval_pass_does_not_advance_the_schedule(monkeypatch) -> None:
     monkeypatch.setattr(
         recon_mod.ReconstructionTrainingStrategy,
         "_compute_losses_impl",
-        lambda self, **kw: {"g_total_loss": torch.tensor(0.0, requires_grad=True)},
+        shared_step_stub(lambda self, **kw: {"g_total_loss": torch.tensor(0.0, requires_grad=True)}),
     )
     s = _make_strategy()
     s.env.generator.training = False

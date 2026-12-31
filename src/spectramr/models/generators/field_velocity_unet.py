@@ -30,6 +30,7 @@ from spectramr.models.blocks.contrast_conditioning import (
     build_contrast_sequence,
     contrast_sequence_dim,
 )
+from spectramr.models.blocks.double_conv import gn_double_conv
 from spectramr.models.blocks.field_film_modulation import FieldFiLMBlock
 from spectramr.models.registry import register_model
 
@@ -37,18 +38,6 @@ from spectramr.models.registry import register_model
 # (T1w, T2w, T2-FLAIR). Kept as a default, not imported, to preserve the
 # models←data layer direction.
 _NUM_CONTRASTS_DEFAULT = 3
-
-
-def _conv_block(cin: int, cout: int) -> nn.Sequential:
-    g = min(8, cout)
-    return nn.Sequential(
-        nn.Conv2d(cin, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-        nn.Conv2d(cout, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-    )
 
 
 @register_model(
@@ -77,14 +66,14 @@ class FieldVelocityUNet(nn.Module):
             )
         self.use_contrast_conditioning = bool(use_contrast_conditioning)
         self.num_contrasts = int(num_contrasts)
-        self.body_in = _conv_block(in_channels, width)
+        self.body_in = gn_double_conv(in_channels, width)
         # FiLM sequence slot: contrast one-hot when conditioning is on, else a
         # scalar zero placeholder (B0-only). Shared with every field-FiLM
         # generator via models.blocks.contrast_conditioning.
         seq_dim = contrast_sequence_dim(0, self.num_contrasts, self.use_contrast_conditioning)
         self.film = FieldFiLMBlock(num_channels=width, sequence_dim=seq_dim)
         self.body_out = nn.Sequential(
-            _conv_block(width, width),
+            gn_double_conv(width, width),
             nn.Conv2d(width, out_channels, 1),
         )
 

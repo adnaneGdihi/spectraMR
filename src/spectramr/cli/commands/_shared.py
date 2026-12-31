@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any
 from spectramr.core.compute_device import resolve_torch_device
 
 if TYPE_CHECKING:
+    import argparse
+
     import torch
 
 
@@ -30,3 +32,19 @@ def _resolve_device(spec: str | None, *, pipeline: str = "evaluate") -> torch.de
 
     decision = resolve_torch_device(spec, pipeline=pipeline, source="cli")
     return torch.device(decision.device)
+
+
+def parse_slurm_overrides(args: argparse.Namespace) -> dict[str, str]:
+    """``--slurm key=value`` pairs plus ``--time``; raises ``ValueError`` on a bad or conflicting one."""
+    out: dict[str, str] = {}
+    for raw in getattr(args, "slurm", None) or []:
+        if "=" not in raw:
+            raise ValueError(f"Invalid --slurm {raw!r}: expected 'key=value' form.")
+        key, value = raw.split("=", 1)
+        out[key.strip()] = value.strip()
+    time = getattr(args, "time", None)
+    if time is not None:
+        if out.get("time", time) != time:
+            raise ValueError("Conflicting --time and --slurm time=...; pass one.")
+        out["time"] = time
+    return out

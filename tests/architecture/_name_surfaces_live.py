@@ -9,10 +9,6 @@ Entry shapes, one baseline line per membership:
 * ``alias <registry>[<spelling>] -> <canonical>`` -- a runtime-populated alias table.
 * ``m2o <surface>: <module.Class> <- <name>`` -- ``name`` is one of several names that
   resolve to that same object.
-* ``differs model_factory[<name>]: <built> != <MODEL_REGISTRY class>`` -- the factory
-  bucket overwrote the class MODEL_REGISTRY reports for ``name``.
-* ``factory_only <bucket>[<name>]`` / ``registry_only [<name>]`` -- a model name only one
-  of the two tables knows.
 * ``two_banks degradation[<name>]`` -- a degradation name both the registry and the
   digital twin's native axes answer to.
 
@@ -75,28 +71,6 @@ def model_registry_aliases(model_registry: Mapping[str, dict]) -> set[str]:
         owner = first.setdefault(id(meta), name)
         if owner != name:
             out.add(f"alias model_registry[{name}] -> {owner}")
-    return out
-
-
-def factory_entries(
-    generators: Mapping[str, Any],
-    discriminators: Mapping[str, Any],
-    model_registry: Mapping[str, dict],
-) -> set[str]:
-    """Divergence and one-sided names between the factory and MODEL_REGISTRY."""
-    out: set[str] = set()
-    for bucket, table in (("generator", generators), ("discriminator", discriminators)):
-        for name, cls in table.items():
-            meta = model_registry.get(name)
-            if meta is None:
-                out.add(f"factory_only {bucket}[{name}]")
-            elif cls is not meta["class"]:
-                out.add(
-                    f"differs model_factory[{name}]: {qualname(cls)} != {qualname(meta['class'])}"
-                )
-    for name in model_registry:
-        if name not in generators and name not in discriminators:
-            out.add(f"registry_only [{name}]")
     return out
 
 
@@ -215,7 +189,7 @@ def live_inputs() -> dict[str, Any]:
     try:
         from spectramr.config.schemas.severity_axes import NATIVE_DEGRADATION_AXES
         from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
-        from spectramr.models.factories.model_factory import ModelFactory
+        from spectramr.models.construction.lookup import discriminator_class, generator_classes
         from spectramr.models.init_registry import populate_model_registry
         from spectramr.models.registry import MODEL_REGISTRY
 
@@ -224,7 +198,6 @@ def live_inputs() -> dict[str, Any]:
             raise AssertionError(
                 f"MODEL_REGISTRY holds {len(MODEL_REGISTRY)} names: populated only partially"
             )
-        factory = ModelFactory()
         registries = {}
         for surface, module, attr, pre, target in _REGISTRIES:
             if pre:
@@ -232,8 +205,10 @@ def live_inputs() -> dict[str, Any]:
             registries[surface] = (dict(_attr(module, attr)), target)
         return {
             "model_registry": dict(MODEL_REGISTRY),
-            "generators": dict(factory._registry._generators),
-            "discriminators": dict(factory._registry._discriminators),
+            "generators": generator_classes(),
+            "discriminators": {
+                n: cls for n in MODEL_REGISTRY if (cls := discriminator_class(n)) is not None
+            },
             "strategies": dict(TrainingStrategyFactory.STRATEGY_CLASS_PATHS),
             "native_degradations": frozenset(NATIVE_DEGRADATION_AXES),
             "registries": registries,
@@ -250,9 +225,6 @@ def live_entries(inputs: Mapping[str, Any]) -> set[str]:
     models = inputs["model_registry"]
     out = model_registry_aliases(models)
     out |= many_to_one("model_registry", models, lambda meta: meta["class"])
-    out |= many_to_one("model_factory.generator", inputs["generators"], _same)
-    out |= many_to_one("model_factory.discriminator", inputs["discriminators"], _same)
-    out |= factory_entries(inputs["generators"], inputs["discriminators"], models)
     out |= many_to_one("strategy", inputs["strategies"], _strategy_class)
     for surface, (mapping, target) in inputs["registries"].items():
         out |= many_to_one(surface, mapping, target)

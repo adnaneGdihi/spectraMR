@@ -10,14 +10,9 @@ import torch.nn as nn
 
 from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
 from spectramr.infrastructure.training.loop_state import LoopState
-from spectramr.infrastructure.training.strategies.mixins.batch_preparation import (
-    BatchPreparationMixin,
-)
-from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import MetricsMixin
-from spectramr.infrastructure.training.strategies.mixins.validation import ValidationMixin
 
 
-class TrainingStepStrategy(ABC, MetricsMixin, BatchPreparationMixin, ValidationMixin):
+class TrainingStepStrategy(ABC):
     """Abstract base class for different training task strategies.
 
     This class provides foundational functionality for all training strategies,

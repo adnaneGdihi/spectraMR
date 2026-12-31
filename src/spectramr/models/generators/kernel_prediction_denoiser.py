@@ -21,7 +21,7 @@ from spectramr.core.metrics.coil_manifold import as_complex_coils, as_interleave
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.models.blocks.kernel_prediction import KernelPredictionHead
 from spectramr.models.child_slots import ChildSlot
-from spectramr.models.factories.child_builder import build_child
+from spectramr.models.construction.child_builder import build_child
 from spectramr.models.registry import register_model
 
 _COMPLEX_UNET = ChildNode(type="complex_unet")

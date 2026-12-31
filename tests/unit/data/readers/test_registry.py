@@ -19,6 +19,7 @@ def test_every_format_is_registered_and_available() -> None:
     assert set(readers) == {
         "hdf5", "nifti", "dicom", "gipl", "metaimage", "nrrd",
         "npy", "npz", "png", "jpeg", "twix", "pt", "ismrmrd", "cfl", "mat",
+        "bruker", "bruker_2dseq", "philips", "parrec", "ge",
     }  # fmt: skip
 
 

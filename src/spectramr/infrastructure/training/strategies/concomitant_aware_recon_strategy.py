@@ -25,7 +25,9 @@ import torch
 
 from spectramr.data.batch_types import read_batch_field
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 
+from .engine import LossTerm
 from .mixins.concomitant_aware_mixin import ConcomitantAwareMixin
 from .reconstruction import ReconstructionTrainingStrategy
 
@@ -35,14 +37,8 @@ logger = logging.getLogger(__name__)
 class ConcomitantAwareReconStrategy(ConcomitantAwareMixin, ReconstructionTrainingStrategy):
     """Reconstruction with Maxwell concomitant-field phase correction.
 
-    Audit fix (2026-05-31): ``__init__`` validated ``physics.concomitant.enabled``
-    but never called :py:meth:`configure_concomitant_correction`, so the mixin
-    stayed disabled (``_concomitant_enabled`` False) and the correction was a
-    silent no-op. The operator's spatial shape depends on the batch resolution,
-    which is unknown at construction time, so we configure **lazily** on the
-    first ``_compute_losses_impl`` call (guarded by ``_concomitant_configured``)
-    and then pre-rotate the network input into the concomitant frame before the
-    parent reconstruction loss is computed.
+    The operator's shape depends on the batch resolution, so it is configured on the first
+    ``_plan_step``, which then rotates the network input into the concomitant frame.
     """
 
     capabilities = replace(
@@ -157,17 +153,13 @@ class ConcomitantAwareReconStrategy(ConcomitantAwareMixin, ReconstructionTrainin
     # Loss
     # ------------------------------------------------------------------
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
         # Resolve the dict/tensor batch via the shared F6 helper.
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
+        batch = self._resolve_legacy_batch(step.input_batch, step.extras)
         # Configure from the prepared tensor the correction is applied to, not the raw batch.
-        image = self._batch_image(input_batch)
+        image = self._batch_image(step.input_batch)
         if image is None:
             image = self._batch_image(batch)
 
@@ -175,18 +167,7 @@ class ConcomitantAwareReconStrategy(ConcomitantAwareMixin, ReconstructionTrainin
             raise ValueError("concomitant_aware_recon needs the batch 'input' to configure its operator.")
         self._ensure_concomitant_configured(image)
 
-        # Apply the concomitant phase correction to the model INPUT directly and
-        # forward the corrected tensor through the parent reconstruction loss.
-        # (An earlier approach wrapped + reassigned ``self.env.generator``, but
-        # ``env.generator`` is a read-only property with no setter -> it raises
-        # AttributeError in production; only a settable stub env masked it.)
-        corrected_input = input_batch
-        if self._concomitant_configured and isinstance(input_batch, torch.Tensor):
-            corrected_input = self._correct_input(input_batch)
-
-        return super()._compute_losses_impl(
-            input_batch=corrected_input,
-            target_batch=target_batch,
-            epoch=epoch,
-            **kwargs,
-        )
+        # Correct the model INPUT: ``env.generator`` is read-only, so it cannot be wrapped.
+        if isinstance(step.input_batch, torch.Tensor):
+            step = replace(step, input_batch=self._correct_input(step.input_batch))
+        return super()._plan_step(step)

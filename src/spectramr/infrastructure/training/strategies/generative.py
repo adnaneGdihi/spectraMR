@@ -24,19 +24,31 @@ from typing import Any, ClassVar
 import torch
 
 from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
 )
 from spectramr.models.capabilities import StrategyCapabilities
+from spectramr.models.losses.computers.base import LossOutput
+from spectramr.models.losses.elementary import shared_loss
 
 from .base import BaseTrainingStrategy
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin, ObjectiveComputer
 
 logger = logging.getLogger(__name__)
 
 _NLL_METRIC = "nll_bits_per_dim"
 
 
-class GenerativeTrainingStrategy(BaseTrainingStrategy):
+def _model_objective(
+    pred: torch.Tensor, column: str, value: torch.Tensor, **_: Any
+) -> LossOutput:
+    """The objective is already in the prediction; ``column`` logs ``value`` beside it."""
+    return LossOutput(total=pred, components={column: value})
+
+
+class GenerativeTrainingStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """Maximum-likelihood training for generative density models."""
 
     capabilities = StrategyCapabilities(
@@ -65,10 +77,11 @@ class GenerativeTrainingStrategy(BaseTrainingStrategy):
         log_pz = -0.5 * (z_flat**2).sum(dim=1) - 0.5 * d * math.log(2 * math.pi)
         return log_pz + log_det.reshape(z.shape[0])
 
-    @classmethod
-    def _standard_normal_nll(cls, z: torch.Tensor, log_det: torch.Tensor) -> torch.Tensor:
-        """Negative log-likelihood under a standard-normal prior, averaged over the batch."""
-        return -cls._standard_normal_log_prob(z, log_det).mean()
+    @staticmethod
+    def _likelihood_terms(likelihood: Any, num_dims: int) -> dict[str, torch.Tensor]:
+        """The objective in nats and the registered bits-per-dimension it is logged as."""
+        bpd = shared_loss("nll_bits_per_dim")(likelihood, num_dims=num_dims)
+        return {"g_total_loss": bpd * (num_dims * math.log(2.0)), "loss_nll": bpd}
 
     @staticmethod
     def _density_input(input_batch: Any, target_batch: Any) -> torch.Tensor:
@@ -138,44 +151,61 @@ class GenerativeTrainingStrategy(BaseTrainingStrategy):
             metrics.update(computer.compute(nats_per_dim, x))
         return self._convert_metrics_to_floats(metrics)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        # Lazy fallback: only reach for ``self.generator_model`` (→
-        # ``self.env.generator``) when the caller did NOT pass an explicit
-        # model. ``dict.get`` evaluates its default eagerly, so the old form
-        # touched ``self.env`` even on the explicit-model path — crashing any
-        # caller that supplied ``model=`` without a full env.
-        model = kwargs["model"] if "model" in kwargs else self.generator_model
-        x = self._density_input(input_batch, target_batch)
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        # ``extras.get`` would evaluate the default eagerly and touch ``self.env`` even
+        # for a caller that supplied ``model=``.
+        model = step.extras["model"] if "model" in step.extras else self.generator_model  # noqa: SIM401
+        x = self._density_input(step.input_batch, step.target_batch)
+        has_likelihood = callable(getattr(model, "log_prob", None))
+        has_objective = callable(getattr(model, "training_loss", None))
+        column = "loss_objective" if has_objective and not has_likelihood else "loss_nll"
+        context = {"model": model, "condition": step.input_batch, "column": column}
+        return PreparedInputs(x, batch_context=context)
 
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        context = prepared.batch_context
+        terms = self._objective_terms(context["model"], prepared.model_input, context["condition"])
+        return Prediction(terms["g_total_loss"], intermediates=[terms[context["column"]]])
+
+    def _objective_terms(
+        self, model: Any, x: torch.Tensor, condition: torch.Tensor | None
+    ) -> dict[str, torch.Tensor]:
+        """The objective and its logged column, from the model's likelihood."""
         log_prob = getattr(model, "log_prob", None)
         if callable(log_prob):
             if getattr(model, "conditions_on_input", False):
                 # A conditional density p(target | input): the input is its condition.
-                if input_batch is None:
+                if condition is None:
                     raise ValueError(f"{type(model).__name__} conditions on the input batch.")
-                nll = -log_prob(x, condition=input_batch).mean()
+                log_px = log_prob(x, condition=condition)
             else:
-                nll = -log_prob(x).mean()
-            return {"g_total_loss": nll, "loss": nll, "loss_nll": nll}
+                log_px = log_prob(x)
+            return self._likelihood_terms(log_px, x[0].numel())
 
         training_loss = getattr(model, "training_loss", None)
         if callable(training_loss):
             loss = training_loss(x)
-            return {"g_total_loss": loss, "loss": loss, "loss_objective": loss}
+            return {"g_total_loss": loss, "loss_objective": loss}
 
         out = model(x)
         if isinstance(out, tuple) and len(out) == 2:
             z, log_det = out
-            nll = self._standard_normal_nll(z, log_det)
-            return {"g_total_loss": nll, "loss": nll, "loss_nll": nll}
+            return self._likelihood_terms((z, log_det), z[0].numel())
 
         raise TypeError(
             f"GenerativeTrainingStrategy trains a likelihood, but {type(model).__name__} "
             "exposes neither log_prob(x), training_loss(x) nor a (z, log_det) forward."
         )
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        (value,) = prediction.intermediates
+        kwargs = {"column": prepared.batch_context["column"], "value": value}
+        return LossInputs(prediction.output, None, kwargs=kwargs)
+
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return ()
+
+    def _step_computer(self, terms: tuple[LossTerm, ...]) -> tuple[Any, dict[str, Any]]:
+        return ObjectiveComputer(self, _model_objective), {}

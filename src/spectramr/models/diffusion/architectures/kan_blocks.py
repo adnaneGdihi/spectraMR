@@ -56,6 +56,8 @@ class DoubleConvWithKAN(nn.Module):
     ):
         """
         Args:
+            time_emb_dim: Width of the embedding added after the first convolution; ``None``
+                builds no projection.
             groups, stride, dilation, grid_size, base_activation, grid_range, dropout,
                 norm_layer, wavelet_type, wav_version, eps, momentum, affine,
                 track_running_stats, num_groups: Options of the KAN conv layer and its
@@ -100,9 +102,17 @@ class DoubleConvWithKAN(nn.Module):
             ),
             nn.LeakyReLU(0.2, inplace=False),
         )
+        self.time_proj = (
+            nn.Sequential(nn.SiLU(), nn.Linear(time_emb_dim, mid_channels))
+            if time_emb_dim is not None
+            else None
+        )
 
     def forward(self, x, t_emb=None):
-        return self.double_conv(x)
+        h = self.double_conv[:3](x)
+        if self.time_proj is not None and t_emb is not None:
+            h = h + self.time_proj(t_emb)[:, :, None, None]
+        return self.double_conv[3:](h)
 
 
 class DownWithKAN(nn.Module):
@@ -165,7 +175,8 @@ class DownWithKAN(nn.Module):
         )
 
     def forward(self, x, t_emb=None):
-        return self.maxpool_conv(x)
+        pool, conv = self.maxpool_conv
+        return conv(pool(x), t_emb)
 
 
 class UpWithKAN(nn.Module):

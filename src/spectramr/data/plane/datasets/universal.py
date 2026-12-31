@@ -12,10 +12,10 @@ source row declares (``spectramr_io/.../datasets/heads.rs``) and the item path a
 Ported: ``io_strategy="fastmri_h5"`` with every coil mode and the composable ``coil_plan``;
 ``io_strategy="nifti"`` (the ``nifti``,
 ``nifti_paired`` and ``dicom`` routes; kinds ``volume`` (``layout="universal"``) and ``dicom_series``, one reader
-each) with what those routes pass: coil mode ``none``, ``.nii``/``.nii.gz`` files or files the
-facade reads as DICOM (the crate's DICOM reader, as the owner's native backend; ``route`` picks the
-source through ``PLANE_SOURCES`` and a file of the other format raises by name) and, under a nifti
-``paired_io_strategy``, its ``target_path``; the rest raises by name. ``num_virtual_coils``,
+each) with what those routes pass: coil mode ``none``, ``.nii``/``.nii.gz`` files or DICOM files and
+folders, whose records name their ``volume`` (``route`` picks the source through ``PLANE_SOURCES``
+and a file of the other format raises by name) and, under a nifti ``paired_io_strategy``, its
+``target_path`` and ``target_volume``; the rest raises by name. ``num_virtual_coils``,
 ``svd_calibration_lines``, ``kspace_percentile`` and ``log_scaling`` are the chain's (the owner
 stores them unread); a non-default value where the chain does not apply it raises.
 ``rss_volume_pairing`` (not an owner option) names how ``rss`` brings a whole volume's real RSS back to k-space: ``"slice_interleave"`` is the
@@ -199,12 +199,20 @@ class UniversalMRIDataset(torch.utils.data.Dataset):
             links = [] if maps is None else self._map_link(maps, meta, origins)
             if nifti and paired_io_strategy and record.get("target_path") is not None:
                 links.append(("target", str(record["target_path"])))
-            entries.append((primary, slice_index, group, links, meta))
+            entries.append((primary, slice_index, group, links, meta, self._volumes(record, meta, links)))
 
         if nifti:
             self._core = dataset_index(nifti_src, entries, precision_options(active_precision()))
             return
         self._core = dataset_index(SOURCE, entries, fastmri_opts)
+
+    @staticmethod
+    def _volumes(record: dict[str, Any], meta: list, links: list) -> list[tuple[str, str]]:
+        """Which volume of its DICOM folder each side of ``record`` is; the item says its own."""
+        if record.get("volume") is not None:
+            meta.append(("dicom_volume", record["volume"]))
+        sides = ("volume", "target_volume") if "target" in dict(links) else ("volume",)
+        return [(side, record[side]) for side in sides if record.get(side) is not None]
 
     @staticmethod
     def _map_link(source: Any, meta: list, origins: dict[str, tuple[str, str]]) -> list:

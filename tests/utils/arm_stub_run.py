@@ -79,8 +79,18 @@ def strategy_services(log_dir: Path) -> Iterator[Any]:
         di_module._global_container = previous
 
 
-def build_arm_strategy(arm: str, logging_service: Any) -> tuple[Any, OracleGenerator]:
-    """The arm's strategy, built by the production factory around an :class:`OracleGenerator`."""
+def build_arm_strategy(
+    arm: str,
+    logging_service: Any,
+    *,
+    generator: nn.Module | None = None,
+    discriminator: nn.Module | None = None,
+    lr: float = 0.0,
+) -> tuple[Any, nn.Module]:
+    """The arm's strategy from the production factory, around the given stand-in networks.
+
+    ``generator`` defaults to an :class:`OracleGenerator`; each network gets its own SGD.
+    """
     from spectramr.config.settings import TrainingSettings
     from spectramr.infrastructure.training.builders.environment import TrainingEnvironment
     from spectramr.infrastructure.training.builders.loss_builder import LossBuilder
@@ -91,7 +101,13 @@ def build_arm_strategy(arm: str, logging_service: Any) -> tuple[Any, OracleGener
 
     path = REPO_ROOT / arm
     config = TrainingSettings.from_yaml(str(path))
-    generator = OracleGenerator(build_process_from_config(yaml.safe_load(path.read_text())))
+    if generator is None:
+        generator = OracleGenerator(build_process_from_config(yaml.safe_load(path.read_text())))
+    models = {"generator": generator}
+    optimizers = {"opt_g": torch.optim.SGD(generator.parameters(), lr=lr)}
+    if discriminator is not None:
+        models["discriminator"] = discriminator
+        optimizers["opt_d"] = torch.optim.SGD(discriminator.parameters(), lr=lr)
     losses = (
         LossBuilder(config, "cpu")
         .build_reconstruction_losses()
@@ -103,8 +119,8 @@ def build_arm_strategy(arm: str, logging_service: Any) -> tuple[Any, OracleGener
     )
     env = TrainingEnvironment.from_components(
         config=config,
-        models={"generator": generator},
-        optimizers={"opt_g": torch.optim.SGD(generator.parameters(), lr=0.0)},
+        models=models,
+        optimizers=optimizers,
         losses=losses,
         device="cpu",
     )

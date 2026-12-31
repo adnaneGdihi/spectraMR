@@ -17,95 +17,20 @@ shared k-space diffusion machinery. Pure helpers hold the testable math.
 
 from __future__ import annotations
 
-import math
-from collections.abc import Callable
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
 
 from spectramr.infrastructure.training.sampler_sweep import SweepFacts, swept_guidance, swept_steps
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
+from .eps_matching import make_alphas_cumprod, noised
+from .listed_loss_build import pair_term
 from .reconstruction import ReconstructionTrainingStrategy
-
-
-def make_alphas_cumprod(
-    timesteps: int,
-    kind: str = "cosine",
-    *,
-    device: torch.device | None = None,
-    dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
-    """Return ``alphas_cumprod`` of length ``timesteps`` (monotone decreasing in t)."""
-    if kind == "cosine":
-        s = 0.008
-        steps = timesteps + 1
-        x = torch.linspace(0, timesteps, steps, device=device, dtype=dtype)
-        acp = torch.cos(((x / timesteps + s) / (1.0 + s)) * math.pi * 0.5) ** 2
-        acp = acp / acp[0].clamp_min(1e-12)
-        return acp[:timesteps].clamp(1e-5, 1.0)
-    if kind == "linear":
-        # 1000-step linear betas rescaled by 1000/T (IDDPM), so a small T still noises x_T to
-        # the pure noise DDIM starts from. Clamped to keep 1-beta in (0, 1].
-        scale = 1000.0 / float(timesteps)
-        betas = torch.linspace(1e-4, 2e-2, timesteps, device=device, dtype=dtype) * scale
-        betas = betas.clamp(1e-4, 0.999)
-        return torch.cumprod(1.0 - betas, dim=0).clamp(1e-5, 1.0)
-    raise ValueError(f"Unknown beta schedule {kind!r}; expected 'cosine' or 'linear'.")
-
-
-def q_sample(
-    x0: torch.Tensor, t: torch.Tensor, noise: torch.Tensor, alphas_cumprod: torch.Tensor
-) -> torch.Tensor:
-    """Forward diffusion: ``x_t = sqrt(acp_t)·x0 + sqrt(1-acp_t)·noise``."""
-    a = alphas_cumprod[t].reshape(-1, 1, 1, 1)
-    return a.sqrt() * x0 + (1.0 - a).sqrt() * noise
-
-
-def compute_field_guided_diffusion_loss(
-    model: Any,
-    batch: dict[str, Any],
-    *,
-    alphas_cumprod: torch.Tensor,
-    guidance_prob: float = 0.1,
-    fold_image_losses: Callable[
-        [torch.Tensor, torch.Tensor, dict[str, torch.Tensor]], torch.Tensor | None
-    ]
-    | None = None,
-) -> dict[str, torch.Tensor]:
-    """ε-matching loss with per-sample field dropout (the CFG training rule).
-
-    ``fold_image_losses(x0_hat, x0, components)`` adds declared image losses on the x0 estimate.
-    """
-    x0 = batch["target"]
-    src = batch["input"]
-    b_t = batch["field_strength_target"]
-    bsz = x0.shape[0]
-    timesteps = alphas_cumprod.shape[0]
-    t = torch.randint(0, timesteps, (bsz,), device=x0.device)
-    noise = torch.randn_like(x0)
-    x_t = q_sample(x0, t, noise, alphas_cumprod)
-    # Field dropout: keep the field with prob (1 - guidance_prob); else use the null.
-    field_cond = (torch.rand(bsz, device=x0.device) >= guidance_prob).float()
-    eps = model(
-        x_t,
-        timesteps=t,
-        field_strength=b_t,
-        cond_image=src,
-        field_cond=field_cond,
-        contrast_id=batch.get("contrast_id"),
-    )
-    loss = torch.mean((eps - noise) ** 2)
-    components = {"loss_eps": loss}
-    total = loss
-    if fold_image_losses is not None:
-        # Same x0 estimate (and clamp) as the sampler's per-step update.
-        a_t = alphas_cumprod[t].reshape(-1, 1, 1, 1)
-        x0_hat = ((x_t - (1.0 - a_t).sqrt() * eps) / a_t.sqrt().clamp_min(1e-6)).clamp(-1.0, 2.0)
-        aux = fold_image_losses(x0_hat, x0, components)
-        if aux is not None:
-            total = total + aux
-    return {"loss_total": total, **components}
 
 
 @torch.no_grad()
@@ -165,12 +90,11 @@ def field_guided_sample(
             x = a_next.sqrt() * x0_hat + (1.0 - a_next).sqrt() * eps
         else:
             x = x0_hat
-    # The per-step clamp only bounds divergence; the sample must land in [0,1] or the metrics
-    # grade it off-scale (b35_field_cfg: PSNR -3.22 dB with the intermediate clamp alone).
+    # The metrics need [0,1]; the per-step clamp alone gave b35_field_cfg PSNR -3.22 dB.
     return x.clamp(0.0, 1.0)
 
 
-class FieldGuidedDiffusionStrategy(ReconstructionTrainingStrategy):
+class FieldGuidedDiffusionStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train a source-conditioned, continuous-field-guided diffusion model (B-3.5)."""
 
     reads_raw_batch_target = True
@@ -181,6 +105,10 @@ class FieldGuidedDiffusionStrategy(ReconstructionTrainingStrategy):
 
     #: Loss ownership (mrixfields review 2026-09-03): the eps-matching term is computed inline; declared
     #: ``losses.image_losses`` are folded onto the x0 estimate the sampler also uses (against the target).
+    required_losses: ClassVar[Mapping[str, str]] = {
+        "eps_matching": "image_losses",
+    }
+    routed_loss_kwargs: ClassVar[frozenset[str]] = frozenset({"eps_matching"})
     inline_losses: ClassVar[frozenset[str] | None] = frozenset()
     folds_image_losses: ClassVar[bool | None] = True
     empty_loss_stack_is_design: ClassVar[bool] = True
@@ -212,29 +140,46 @@ class FieldGuidedDiffusionStrategy(ReconstructionTrainingStrategy):
             self._acp_cache[key] = acp
         return acp
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "FieldGuidedDiffusionStrategy requires a mapping batch (dict/TrainingBatch) from the "
-                f"mrixfields dataset; got {type(batch)!r}."
-            )
-        acp = self._alphas_cumprod(batch["target"].device, batch["target"].dtype)
-        return compute_field_guided_diffusion_loss(
-            self.env.generator,
-            batch,
-            alphas_cumprod=acp,
-            guidance_prob=getattr(self, "_fgd_guidance_prob", 0.1),
-            fold_image_losses=lambda pred, target, comps: self._apply_builder_image_losses(
-                pred, target, comps
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return (
+            pair_term(
+                self,
+                "loss_eps",
+                "eps_matching",
+                lambda ctx: (ctx.prediction.output, ctx.prepared.batch_context["noise"]),
             ),
         )
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        """The noised target, with per-sample field dropout (the CFG training rule)."""
+        batch = mapping_batch(self, step)
+        x0 = batch["target"]
+        src = batch["input"]
+        b_t = batch["field_strength_target"]
+        acp = self._alphas_cumprod(x0.device, x0.dtype)
+        bsz = x0.shape[0]
+        x_t, t, noise = noised(x0, acp)
+        # Field dropout: keep the field with prob (1 - guidance_prob); else use the null.
+        keep = torch.rand(bsz, device=x0.device) >= self._fgd_guidance_prob
+        return PreparedInputs(
+            model_input=x_t,
+            forward_kwargs={
+                "timesteps": t,
+                "field_strength": b_t,
+                "cond_image": src,
+                "field_cond": keep.float(),
+                "contrast_id": batch.get("contrast_id"),
+            },
+            batch_context={"target": x0, "noise": noise, "a_t": acp[t].reshape(-1, 1, 1, 1)},
+        )
+
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        """Declared image losses grade the x0 estimate (and clamp) of the sampler's update."""
+        a_t, eps = prepared.batch_context["a_t"], prediction.output
+        x0_hat = (prepared.model_input - (1.0 - a_t).sqrt() * eps) / a_t.sqrt().clamp_min(1e-6)
+        return LossInputs(pred=x0_hat.clamp(-1.0, 2.0), target=prepared.batch_context["target"])
 
     def validation_step(
         self,

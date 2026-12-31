@@ -56,7 +56,11 @@ class KLDivergenceLoss(nn.Module):
         self.annealing_end = annealing_end
 
         self.current_step = 0
-        self.register_buffer("annealing_weight", torch.tensor(annealing_start))
+        # No buffer without annealing, so the plain KL stays stateless and shareable.
+        self.register_buffer(
+            "annealing_weight",
+            torch.tensor(annealing_start) if annealing_steps is not None else None,
+        )
 
     def forward(self, mu: torch.Tensor, log_var: torch.Tensor) -> torch.Tensor:
         """Compute KL divergence loss.
@@ -107,11 +111,12 @@ class KLDivergenceLoss(nn.Module):
     def reset_annealing(self) -> None:
         """Reset annealing to initial state."""
         self.current_step = 0
-        self.annealing_weight.data.fill_(self.annealing_start)
+        if self.annealing_steps is not None:
+            self.annealing_weight.data.fill_(self.annealing_start)
 
     def get_current_weight(self) -> float:
         """Get current annealing weight."""
-        return self.annealing_weight.item()
+        return 1.0 if self.annealing_steps is None else self.annealing_weight.item()
 
 
 @register_loss(name="vq_kl")

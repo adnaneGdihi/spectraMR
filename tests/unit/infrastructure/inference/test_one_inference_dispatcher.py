@@ -25,9 +25,10 @@ def test_the_dead_dispatcher_is_gone():
 def test_the_live_dispatcher_is_the_one_the_pipeline_calls():
     import inspect
 
-    from spectramr.pipelines import infer
+    from spectramr.pipelines import infer, infer_model
 
-    assert "InferenceStrategyFactory" in inspect.getsource(infer)
+    assert "load_model" in inspect.getsource(infer)
+    assert "InferenceStrategyFactory" in inspect.getsource(infer_model)
 
 
 def test_the_live_dispatcher_refuses_an_unknown_type():

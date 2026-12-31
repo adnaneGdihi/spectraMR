@@ -63,9 +63,9 @@ def _diff_varnet(volume: bool = False):
 
 def _nc_pdnet():
     from spectramr.infrastructure.physics.nufft_ops import NUFFTForwardModel
-    from spectramr.infrastructure.physics.trajectory_dispatch import get_trajectory
+    from spectramr_io.masks import trajectory
 
-    traj, dcf = get_trajectory("spiral", im_size=(16, 16))
+    traj, dcf = trajectory("spiral", (16, 16))
     torch.manual_seed(0)
     samples = NUFFTForwardModel(im_size=(16, 16)).forward_project(
         torch.randn(2, 1, 16, 16, dtype=torch.complex64), traj

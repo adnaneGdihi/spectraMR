@@ -1,4 +1,4 @@
-"""``complex_kspace_diffusion_steps`` holds bodies moved out of the strategy class files, which delegate to them."""
+"""``complex_kspace_diffusion_steps`` holds the step inputs the strategy class delegates to."""
 
 import importlib
 import inspect
@@ -14,8 +14,8 @@ P = "spectramr.infrastructure.training.strategies."
         (
             "complex_kspace_diffusion_strategy",
             "ComplexKspaceDiffusionStrategy",
-            "_compute_losses_impl",
-            "complex_kspace_losses",
+            "_step_inputs",
+            "complex_kspace_inputs",
         )
     ],
 )

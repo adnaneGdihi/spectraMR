@@ -10,9 +10,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pandas as pd
-from matplotlib.ticker import NullFormatter
 
-from spectramr.infrastructure.reporting.legend import arm_palette
+from spectramr.infrastructure.reporting.legend import arm_palette, sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata
 from spectramr.infrastructure.reporting.plotters.distributions import _frame
 from spectramr.infrastructure.reporting.style import column_width, use_default_style
@@ -60,10 +59,10 @@ def make(
             ax.plot([q1, q3], [y, y], color=colours[arm], lw=1.4, alpha=0.6)
             ax.plot(med, y, "o", color=colours[arm], ms=4)
         ax.set_xscale("log")
-        ax.xaxis.set_minor_formatter(NullFormatter())
-        ax.set_title(f"{band} band", fontsize=8)
+        sparse_ticks(ax, 3, axes="x")
+        ax.set_title(f"{band} band")
         ax.set_xlabel(label)
-    axes[0].set_yticks(range(len(arms)), arms, fontsize=7)
+    axes[0].set_yticks(range(len(arms)), arms)
     axes[0].invert_yaxis()
-    fig.suptitle(f"Per-slice error by k-space band ({_slices.PHASE_NOTE})", fontsize=8)
+    fig.suptitle(f"Per-slice error by k-space band ({_slices.PHASE_NOTE})")
     return _frame.finish(fig, out_path, formats, dpi, metadata)

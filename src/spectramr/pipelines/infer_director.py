@@ -20,11 +20,11 @@ from spectramr.config.schemas.enums import SplitRole
 from spectramr.core.volume_layout import fold_depth_into_batch
 from spectramr.data.adapters.registry import PostModelContext
 from spectramr.data.chain.normalization_plan import NormalizationPlan
-from spectramr.data.index.inference_manifest import source_affine, write_inference_manifest
 from spectramr.data.plane.device_checks import discard
 from spectramr.data.plane.writers.output_writer import OutputWriter
 from spectramr.data.plane.writers.volume_assembler import VolumeAssembler
 from spectramr.data.precision import require_device_lift_route
+from spectramr.data.readers.dicom_volumes import DicomSource
 from spectramr.data.staging.layout import source_of, stage_dir
 from spectramr.infrastructure.builders.directors.data_pipeline_director import (
     DataPipelineDirector,
@@ -42,6 +42,14 @@ from spectramr.infrastructure.calibration.ood_gate_runtime import OODGateRuntime
 from spectramr.infrastructure.training.strategies.validation_windowing import chunk_size_of
 from spectramr.models.blocks.noise_unit_encoding import network_input_is_scale_invariant
 from spectramr.pipelines.infer_feed import batch_scale, model_feed, row_chunks, single, volume_id
+from spectramr.pipelines.infer_index import written_index
+from spectramr.pipelines.infer_measures import measured_channels, write_label_measures
+from spectramr.pipelines.scan_inputs import (
+    FOLDER,
+    Input,
+    import_scan_inputs,
+    refuse_other_grid,
+)
 from spectramr.pipelines.training.loop.device_feed import open_feed, resolve_feed_depth
 
 logger = logging.getLogger(__name__)
@@ -62,18 +70,19 @@ def normalization_owner(enabled: bool, strategy_inverts: bool) -> str | None:
 PredictFn = Callable[[torch.Tensor, Mapping[str, Any]], torch.Tensor]
 
 
-def _served_paths(index: Sequence[dict[str, Any]], staging: Any) -> set[str]:
-    """Every source file a served sample reads, resolved; a repetition group lists all its files.
+def _served(index: Sequence[dict[str, Any]], staging: Any) -> set[tuple[str, str | None]]:
+    """Every source file a served sample reads, resolved, with the volume of it a DICOM record
+    names; a repetition group lists all its files.
 
     A record's paths are the manifest's relative paths joined onto its root, so they are resolved
     before they are compared with the resolved inputs. Under ``data.staging.mode: node_local`` the
     index names the node-local copies, which are mapped back to the files they were copied from.
     """
-    paths = [p for rec in index for p in (rec["paths"] if "paths" in rec else [rec["primary_path"]])]
+    read = [(p, rec.get("volume")) for rec in index for p in rec.get("paths") or [rec["primary_path"]]]
     if staging.mode != "off":
         stage = stage_dir(staging)
-        paths = [source_of(stage, p) for p in paths]
-    return {str(Path(p).resolve()) for p in paths}
+        read = [(source_of(stage, p), volume) for p, volume in read]
+    return {(str(Path(p).resolve()), volume) for p, volume in read}
 
 
 def run_infer_through_director(
@@ -139,26 +148,28 @@ def run_infer_through_director(
     mode = config.data.modes.infer
     if mode.output is None:
         raise ValueError("data.modes.infer.output is required to write the predictions.")
+    measured = measured_channels(mode.output)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    input_index = write_inference_manifest(config, list(input_paths), out_dir / INDEX_NAME)
-
-    infer_cfg = config_for_inference(config, input_index.path)
-    director = DataPipelineDirector(infer_cfg, torch.device(device))
-    _, loader = director.build_dataloaders(
-        num_workers=0,
-        persistent_workers=False,
-        val_batch_size=1,
-        split_role=SplitRole.EVALUATION,
-        val_only=True,
-    )
+    if mode.output.format == "dicom" and any(out_dir.rglob("*.dcm")):
+        raise ValueError(f"{out_dir} already holds DICOM files, which are not overwritten.")
+    scans = import_scan_inputs(config, input_paths, out_dir / FOLDER)
+    with written_index(config, scans, out_dir / INDEX_NAME) as input_index:
+        infer_cfg = config_for_inference(config, input_index.path, input_index.read_as)
+        director = DataPipelineDirector(infer_cfg, torch.device(device))
+        _, loader = director.build_dataloaders(
+            num_workers=0,
+            persistent_workers=False,
+            val_batch_size=1,
+            split_role=SplitRole.EVALUATION,
+            val_only=True,
+        )
     # The loader build applies data.precision; only from here does the active plan say half.
     require_device_lift_route("inference (spectramr infer)")
     index = getattr(loader.dataset, "index", None)
     if index is None:
         raise ValueError("The inference dataset exposes no index, so coverage cannot be checked.")
-    requested = {str(p) for p in input_index.inputs}
-    dropped = sorted(requested - _served_paths(index, infer_cfg.data.staging))
+    dropped = sorted(map(str, input_index.served - _served(index, infer_cfg.data.staging)))
     if dropped:
         raise ValueError(f"The loader serves none of these inputs: {dropped}.")
 
@@ -171,8 +182,10 @@ def run_infer_through_director(
             "serve it through validation."
         )
     finish = finalize or (lambda tensor: tensor)
-    assembler = VolumeAssembler(OutputWriter(mode.output, out_dir))
+    writer = OutputWriter(mode.output, out_dir)
+    assembler = VolumeAssembler(writer)
     affines: dict[str, np.ndarray | None] = {}
+    sources: dict[str, DicomSource | None] = {}
     dataset = str(getattr(config.data.dataset_type, "value", config.data.dataset_type))
     slices = 0
     patch = config.data.sampling.patch_size
@@ -199,9 +212,15 @@ def run_infer_through_director(
                     raise ValueError(
                         "input_sampling='retrospective' but the batch carries no target."
                     )
-                fid = volume_id(batch, gated=gate is not None, dataset=dataset)
+                volume = single(batch["dicom_volume"]) if "dicom_volume" in batch else None
+                source: Input = (Path(single(batch["source_path"])).resolve(), volume)
+                fid = scans.name(source, volume_id(batch, gated=gate is not None, dataset=dataset))
+                if source in scans.names:  # what a strategy or the adapter bank calls the volume
+                    batch = {**batch, "file_id": [fid], "volume_name": [fid], "numbered": [fid]}
                 if fid not in affines:
-                    affines[fid] = source_affine(single(batch["source_path"]))
+                    refuse_other_grid(scans, source, batch["input"].shape[2:4], mode.output.format)  # ty: ignore[missing-union-attribute]
+                    affines[fid] = scans.affine(source)
+                    sources[fid] = scans.dicom.get(source)
                 volume_item, volume_planes, volume_feed_kind = model_feed(batch, patch)
                 feeds.add(volume_feed_kind.value)
                 planes_out: list[int] = []
@@ -236,15 +255,23 @@ def run_infer_through_director(
         for fid in gate.abstained():
             assembler.discard(fid)
 
-    written = assembler.write_all(affines)
+    written = assembler.write_all(affines, sources, turned=scans.turned)
     if evaluator is not None:
         for fid in assembler.file_ids:
             evaluator.observe(case_id=fid, prediction=torch.from_numpy(assembler.written(fid)))
+    volumes = {fid: assembler.written(fid) for fid in written} if measured else {}
+    measures = write_label_measures(
+        config, volumes, written, affines, device, writer.extension
+    )
     logger.info("[INFER-DIRECTORY] %d slices -> %d volumes", slices, len(written))
     return {
         "outputs": [str(p) for paths in written.values() for p in paths],
         "input_sampling": sampling,
         "output_format": mode.output.format,
+        "imported_inputs": scans.stamp(),
+        "canonical_orientation": scans.turned,
+        "dicom_series": writer.dicom_reports,
+        "label_measures": [str(p) for p in measures],
         "loader_mask": "chain" if sampling == "retrospective" else "file",
         "normalization_owner": normalization_owner(spec.enabled, owns_normalization),
         "kspace_denormalized": spec.enabled and not owns_normalization,
@@ -254,7 +281,7 @@ def run_infer_through_director(
         "chunk_size": chunk,
         "device_prefetch": prefetch,
         "num_volumes": len(written),
-        "index_path": str(input_index.path),
+        "index_path": str(out_dir / INDEX_NAME),
         "data_plane": director.split_provenance.plane,
         "ood_gate": ABSENT if gate is None else gate.provenance(),
     }

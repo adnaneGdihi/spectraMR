@@ -332,29 +332,9 @@ class GenMRF(nn.Module):
         return params
 
 
-def create_gen_mrf(
-    signal_length: int = 1000,
-    latent_dim: int = 32,
-) -> GenMRF:
-    """Factory function for Gen-MRF.
-
-    Args:
-        signal_length: MRF signal length
-        latent_dim: Latent space dimension
-
-    Returns:
-        Configured Gen-MRF model
-    """
-    return GenMRF(
-        signal_length=signal_length,
-        latent_dim=latent_dim,
-    )
-
-
 __all__ = [
     "GenMRF",
     "ParameterMapper",
     "SignalDecoder",
     "SignalEncoder",
-    "create_gen_mrf",
 ]

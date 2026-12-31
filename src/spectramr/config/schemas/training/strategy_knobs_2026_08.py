@@ -47,7 +47,7 @@ schema-only batch.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -109,12 +109,12 @@ class BeltramiEPIDistortionTrainingConfigSchema(BaseModel):
 
     model_config = _KNOB_BLOCK
 
-    t_esp: float = Field(
+    t_esp: Annotated[float, Field(gt=0.0)] | Literal["batch"] = Field(
         default=0.5e-3,
-        gt=0.0,
         description=(
             "Echo spacing in SECONDS. Distortion scales with it, so this is the "
-            "physical axis an echo-spacing study varies."
+            "physical axis an echo-spacing study varies. batch: that of the played sequence, "
+            "which scanner_twin item: series serves as echo_spacing_s and phase_encode_polarity."
         ),
     )
     lambda_mu: float = Field(
@@ -411,7 +411,8 @@ class PrivilegedLearningTrainingConfigSchema(BaseModel):
         default=0.0,
         ge=0.0,
         le=1.0,
-        description="Floor of the marker keep-fraction the curriculum decays towards.",
+        description="Floor of the marker keep-fraction the curriculum decays towards, until the "
+        "final 20% of training.epochs, where no marker is visible.",
     )
     initial_keep_fraction: float = Field(
         default=1.0,

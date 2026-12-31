@@ -365,7 +365,7 @@ def _shrunk_cohort_generator():
     """
     from spectramr.config.settings import TrainingSettings
     from spectramr.infrastructure.builders.generator_kwargs import resolve_full_generator_kwargs
-    from spectramr.models.factories.model_factory import get_model_factory
+    from spectramr.models.construction.construct import construct_generator
     from spectramr.models.registry import get_model_class
 
     settings = TrainingSettings.from_yaml(_ARM_11B)
@@ -378,7 +378,7 @@ def _shrunk_cohort_generator():
         settings, model_cls=get_model_class(model_type), device="cpu"
     )
     torch.manual_seed(0)
-    return get_model_factory().create_generator(
+    return construct_generator(
         model_type,
         in_channels=settings.model.in_channels,
         out_channels=settings.model.out_channels,

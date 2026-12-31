@@ -343,7 +343,7 @@ def test_closures_store_floats_via_no_grad(strategy, mock_env):
     # no-GPU-sync invariant is being exercised on live values.
     assert isinstance(metrics["g_total_loss"], torch.Tensor)
     assert metrics["g_total_loss"].numel() == 1
-    assert isinstance(metrics["loss"], torch.Tensor)
+    assert isinstance(metrics["g_total_loss"], torch.Tensor)
 
 
 def test_validation_visual_target_is_ground_truth_4d(strategy, mock_env):
@@ -1256,3 +1256,43 @@ def test_a_training_step_decodes_the_tissue_maps_once(strategy, mock_env, output
     assert set(rendered["ab"]) == set(again)
     assert all(torch.equal(rendered["ab"][k], again[k]) for k in again)
     assert not torch.equal(rendered["a"]["predicted_tr"], rendered["ab"]["predicted_tr"])
+
+
+def test_validation_decodes_with_the_inputs_style_not_the_targets(strategy, mock_env):
+    """The graded image must not depend on the target it is graded against."""
+    mock_env.config.metrics.output_dir = None
+    mock_env.generator = _FactorisedGenerator()
+    strategy.logging_service = None
+    strategy._in_channels = 1
+    graded = []
+    computer = MagicMock()
+    computer.compute.side_effect = lambda pred, target: (graded.append(pred), {})[1]
+    strategy._get_validation_metrics_computer = MagicMock(return_value=computer)
+    x = torch.rand(1, 1, 8, 8) * 0.2
+    for target in (x + 0.1, x + 0.6):
+        strategy.validation_step(x, target, batch_data={"input": x, "target": target})
+    assert torch.equal(*graded)
+
+
+def test_pcgrad_reaches_the_strategys_own_parameters(strategy, mock_env):
+    """Loss weights and a learnable flip angle sit in opt_g beside the generator."""
+    from spectramr.models.losses.computers.base import LossOutput
+
+    mock_env.config.losses.reconstruction.use_curriculum_scheduling = False
+    mock_env.config.losses.latent.use_capacity_scheduling = False
+    param, flip = (torch.nn.Parameter(torch.ones(2)) for _ in range(2))
+    mock_env.generator.parameters = MagicMock(return_value=[param])
+    strategy._bloch_layer = torch.nn.ParameterList([flip])
+    strategy._enable_pcgrad = True
+    adv = MagicMock()
+    adv.compute_generator_loss.return_value = LossOutput(total=param.sum(), components={}, metrics={})
+    adv._get_loss_weight.return_value = 1.0
+    strategy.adv_loss_computer = adv
+    x = torch.randn(2, 1, 64, 64)
+    with patch.object(strategy.loss_computer, "compute") as compute:
+        compute.return_value = LossOutput(
+            total=(param * 2.0).sum() + (flip * 3.0).sum(), components={}, metrics={}
+        )
+        steps = strategy.train_step({"input": x, "target": x.clone()}, epoch=0)
+        steps[0]["closure"]().backward()
+    assert flip.grad is not None and torch.allclose(flip.grad, torch.full((2,), 3.0))

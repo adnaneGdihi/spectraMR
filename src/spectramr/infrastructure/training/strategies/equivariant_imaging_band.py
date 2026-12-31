@@ -23,6 +23,7 @@ from spectramr.data.subject_keys import SUPPORT_MASK_KEY
 from spectramr.infrastructure.physics.fft_ops import fft2c, ifft2c
 from spectramr.infrastructure.physics.multicoil_ei_operator import interleaved_to_complex
 from spectramr.infrastructure.training.strategies.mixins.reconstruction import _as_aux_mapping
+from spectramr.models.losses.elementary import shared_loss
 
 __all__ = ["band_project", "batch_support", "scored_anchor"]
 
@@ -74,9 +75,9 @@ def scored_anchor(
         select: The scored locations, broadcastable to ``predicted``.
         per_selected: Divide by the number of scored entries instead of all of them.
     """
-    resid = predicted - measured
-    sq = (resid.conj() * resid).real * select.to(resid.real.dtype)
-    if not per_selected:
-        return sq.mean()
-    count = select.to(resid.real.dtype).expand_as(sq).sum()
-    return sq.sum() / count.clamp_min(1.0)
+    # The registered loss averages over real and imaginary parts, hence the 2.
+    selected = 2.0 * shared_loss("masked_kspace_l2")(predicted, measured, select)
+    if per_selected:
+        return selected
+    weight = select.to(predicted.real.dtype).expand_as(predicted)
+    return selected * weight.sum() / predicted.numel()

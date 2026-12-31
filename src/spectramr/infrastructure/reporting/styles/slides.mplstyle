@@ -2,8 +2,9 @@
 # Same column geometry as "nature" (a "double" figure fills a 16:9 content area
 # when scaled); larger relative text, heavy strokes and a light y-grid so values
 # can be read off a projector. Loaded by use_default_style("slides").
-font.family: sans-serif
-font.sans-serif: Helvetica, Arial, DejaVu Sans, Bitstream Vera Sans
+# DejaVu Sans is listed again so glyphs the first face lacks still draw.
+font.family: sans-serif, DejaVu Sans
+font.sans-serif: Arial, Helvetica, Liberation Sans, DejaVu Sans
 font.size: 8.5
 axes.labelsize: 8.5
 axes.titlesize: 9
@@ -13,7 +14,15 @@ legend.fontsize: 7.5
 figure.titlesize: 9.5
 
 axes.linewidth: 0.8
-axes.edgecolor: 222222
+axes.edgecolor: 475263
+axes.labelcolor: 18212E
+text.color: 18212E
+xtick.color: 475263
+ytick.color: 475263
+xtick.labelcolor: 18212E
+ytick.labelcolor: 18212E
+axes.titlelocation: left
+axes.axisbelow: True
 axes.spines.top: False
 axes.spines.right: False
 axes.grid: True
@@ -39,6 +48,7 @@ savefig.bbox: tight
 savefig.pad_inches: 0.03
 savefig.dpi: 300
 
-axes.prop_cycle: cycler('color', ['000000', 'E69F00', '56B4E9', '009E73', 'F0E442', '0072B2', 'D55E00', 'CC79A7'])
+# design_tokens.CATEGORICAL, pinned by test_palette.py.
+axes.prop_cycle: cycler('color', ['2a78d6', 'eb6834', '1baf7a', 'eda100', 'e87ba4', '008300', '6250d6', 'e34948'])
 
 image.cmap: viridis

@@ -51,4 +51,4 @@ def test_default_arm_plane_spec_digest_is_frozen():
 
     arm = Path(__file__).parents[4] / "experiments" / "active" / "dummy_basic.yaml"
     digest = build_plane_spec(TrainingSettings.from_yaml(arm)).digest()
-    assert digest == "2353aa655ccf43dabf613e6e1ba619e4c1b8e196e2db90c868e5b6202f9f8fe3"
+    assert digest == "61328ac687241c943c2e7fe3f2c36399366ad71c97b4bc98d428332e4429e527"

@@ -1,4 +1,4 @@
-"""Validation-attack body of AdversarialRobustnessStrategy, moved out of the class file."""
+"""Validation-attack body of AdversarialRobustnessStrategy."""
 
 from __future__ import annotations
 

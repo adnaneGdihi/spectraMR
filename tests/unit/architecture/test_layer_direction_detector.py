@@ -89,7 +89,6 @@ FORBIDDEN = [
 ALLOWED = [
     ("infrastructure", "spectramr.models.registry"),
     ("infrastructure", "spectramr.core.compute_device"),
-    ("infrastructure", "spectramr.domain.services.services"),
     ("application", "spectramr.infrastructure.di.di_container"),
     ("application", "spectramr.models.registry"),
     ("pipelines", "spectramr.application.use_cases.train_use_case"),

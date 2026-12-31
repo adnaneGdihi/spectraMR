@@ -15,6 +15,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from spectramr.infrastructure.training.loop_state import LoopState  # noqa: E402
 from spectramr.infrastructure.training.strategies.generative import (  # noqa: E402
     GenerativeTrainingStrategy,
 )
@@ -23,7 +24,10 @@ from spectramr.infrastructure.training.strategies.generative import (  # noqa: E
 def _strategy() -> GenerativeTrainingStrategy:
     # Skip __init__ (needs a full TrainingEnvironment); we only call the
     # pure loss method with an explicit model.
-    return GenerativeTrainingStrategy.__new__(GenerativeTrainingStrategy)
+    s = GenerativeTrainingStrategy.__new__(GenerativeTrainingStrategy)
+    s.loop_state = LoopState()
+    s.config = None
+    return s
 
 
 class _LogProbModel(torch.nn.Module):
@@ -95,12 +99,13 @@ def test_explicit_model_does_not_touch_env() -> None:
     assert "g_total_loss" in out
 
 
-def test_standard_normal_nll_helper() -> None:
+def test_standard_normal_likelihood_terms() -> None:
     z = torch.zeros(5, 16)
     log_det = torch.zeros(5)
-    nll = GenerativeTrainingStrategy._standard_normal_nll(z, log_det)
+    terms = GenerativeTrainingStrategy._likelihood_terms((z, log_det), 16)
     expected = 0.5 * 16 * math.log(2 * math.pi)
-    assert torch.isclose(nll, torch.tensor(expected), atol=1e-4)
+    assert torch.isclose(terms["g_total_loss"], torch.tensor(expected), atol=1e-4)
+    assert torch.isclose(terms["loss_nll"], torch.tensor(expected / (16 * math.log(2))))
 
 
 class _ConditionalLogProbModel(torch.nn.Module):
@@ -115,7 +120,8 @@ def test_conditional_log_prob_receives_the_input() -> None:
     s = _strategy()
     inp, tgt = torch.zeros(2, 1, 4, 4), torch.ones(2, 1, 4, 4)
     out = s._compute_losses_impl(inp, tgt, epoch=0, model=_ConditionalLogProbModel())
-    assert torch.isclose(out["loss_nll"], torch.tensor(16.0))
+    assert torch.isclose(out["g_total_loss"], torch.tensor(16.0))
+    assert torch.isclose(out["loss_nll"], torch.tensor(1.0 / math.log(2)))
 
 
 def test_conditional_log_prob_without_input_raises() -> None:

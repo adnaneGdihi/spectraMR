@@ -336,3 +336,21 @@ def test_a_schedule_on_the_declared_dc_key_reaches_the_dc_weight(strategy, sched
     s.loop_state = LoopState(iteration=10, epoch=0)
     s.loop_state.loss_weight_overrides = {scheduled: 2.0}
     assert s._live_weight("pinn_dc", s._enabled_weight("pinn_dc")) == 2.0
+
+
+def test_the_csm_arm_builds_its_losses_and_matches_its_coils() -> None:
+    """The arm declared three terms under ``losses.pinn``, which the loss builder refuses, and
+    one virtual coil for a network that emits four maps."""
+    from pathlib import Path
+
+    from spectramr.config.settings import TrainingSettings
+    from spectramr.infrastructure.training.builders.loss_builder import LossBuilder
+    from spectramr.infrastructure.training.strategies.pinn_strategy import (
+        ConcretePINNSensitivityStrategy,
+    )
+
+    arm = "experiments/inprogress/physics_driven/experiment_pinn_csm_estimation.yaml"
+    config = TrainingSettings.from_yaml(str(Path(__file__).resolve().parents[5] / arm))
+    LossBuilder(config, "cpu").build_reconstruction_losses().validate().build()
+    assert config.model.model_kwargs["out_features"] == 2 * config.data.coils.num_virtual_coils
+    assert ConcretePINNSensitivityStrategy.target_width_guard_deferral(config) is not None

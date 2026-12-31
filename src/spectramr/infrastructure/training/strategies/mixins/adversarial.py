@@ -11,10 +11,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 
-from spectramr.infrastructure.training.optimization_utils import (
-    AsyncMetricsReporter,
-    OptimizationMetrics,
-)
+from spectramr.infrastructure.training.optimization_utils import OptimizationMetrics
 from spectramr.infrastructure.training.strategy_helpers import (
     StrategyInitializationHelper,
 )
@@ -175,23 +172,7 @@ class AdversarialMixin:
 
         StrategyInitializationHelper.initialize_profiling_service(self, fallback_enabled=False)
 
-        self.async_metrics_reporter = AsyncMetricsReporter(batch_size=10)
         self.optimization_metrics = OptimizationMetrics(name="gan_training")
-
-        def metrics_callback(metrics: dict) -> None:
-            """Async callback for reporting aggregated metrics."""
-            # Use getattr to safely access logging_service
-            logging_service = self.logging_service
-            if logging_service is not None and logger.isEnabledFor(logging.DEBUG):
-                for key, value in metrics.items():
-                    logging_service.log_debug(
-                        "Aggregated metric: %s=%.6f",
-                        key,
-                        value,
-                        model_type=self.state.model_type,
-                    )
-
-        self.async_metrics_reporter.set_callback(metrics_callback)
 
         self._step_counter = 0
 

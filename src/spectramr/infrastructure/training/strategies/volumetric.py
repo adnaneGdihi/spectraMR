@@ -7,11 +7,11 @@ import logging
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.config.schemas.enums import LifecycleStage
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.infrastructure.training.contexts import TrainingEnvironment
-from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.strategies.mixins.metrics_mixin import (
     validation_prepared_input,
 )
@@ -20,11 +20,13 @@ from spectramr.models.losses.computers import UnifiedReconstructionLossComputer
 from spectramr.models.trellis.trellis_metrics_adapter import TrellisMetricsAdapter
 
 from .base import BaseTrainingStrategy
+from .engine import LossInputs, LossTerm, Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin, own_loss_computer
 
 logger = logging.getLogger(__name__)
 
 
-class TRELLISTrainingStrategy(BaseTrainingStrategy):
+class TRELLISTrainingStrategy(InlineObjectiveMixin, BaseTrainingStrategy):
     """TRELLIS: Regression-based Efficient 3D Asset Generation from 2D slices.
 
     Trains 3D volumetric reconstruction model to lift 2D MRI slices into complete
@@ -171,59 +173,29 @@ class TRELLISTrainingStrategy(BaseTrainingStrategy):
         self._verify_strategy_config()
         self._log_config_features(self.logging_service)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """
-        Compute losses for TRELLIS training step with AMP support.
-
-        Phase 4b-2: Enhanced with LossResult infrastructure for metrics tracking.
-        3D volumetric generation with multi-scale loss supervision.
-
-        Args:
-            input_batch: Low-resolution input tensor batch.
-            target_batch: High-resolution target tensor batch.
-            epoch: Current epoch index.
-            **kwargs: Additional optional context.
-
-        Returns:
-            Dictionary of loss tensors.
-        """
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
         if self.state.opt_g is None:
             raise RuntimeError("Generator optimizer is required for TRELLIS training")
 
-        input_batch = input_batch.to(self.device, non_blocking=True)
-        target_batch = target_batch.to(self.device, non_blocking=True)
+        input_batch = step.input_batch.to(self.device, non_blocking=True)
+        target_batch = step.target_batch.to(self.device, non_blocking=True)
+        return PreparedInputs(input_batch, batch_context={"target": target_batch})
 
-        generated_3d = self.env.generator(input_batch)
-        generated_3d = generated_3d.to(target_batch.device)
-        target_volume = self._prepare_target_volume(target_batch, generated_3d)
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        generated_3d = self.env.generator(prepared.model_input)
+        return Prediction(generated_3d.to(prepared.batch_context["target"].device))
 
-        # [FIX] Use Unified Loss Computer (SSOT)
-        env_losses = {}
-        if self.env and hasattr(self.env, "losses"):
-            env_losses = self.env.losses or {}
+    def _step_pair(
+        self, step: TrainingStepInput, prepared: PreparedInputs, prediction: Prediction
+    ) -> LossInputs:
+        pred = prediction.output
+        target_volume = self._prepare_target_volume(prepared.batch_context["target"], pred)
+        return LossInputs(pred=pred, target=target_volume)
 
-        loss_output = self.loss_computer.compute(
-            pred=generated_3d,
-            target=target_volume,
-            epoch=epoch,
-            iteration=resolve_loop_iteration(self),
-            losses_dict=env_losses,
-        )
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        return ()
 
-        total_loss = loss_output.total
-        components = loss_output.components
-
-        self._loss_dict_reuse.clear()
-        self._loss_dict_reuse.update(components)
-        self._loss_dict_reuse["g_total_loss"] = total_loss
-
-        return self._loss_dict_reuse
+    _step_computer = own_loss_computer
 
     @torch.no_grad()
     def validation_step(
@@ -250,21 +222,17 @@ class TRELLISTrainingStrategy(BaseTrainingStrategy):
         if self.metrics_adapter is not None:
             metrics = self.metrics_adapter.summarize(generated_3d, target_volume, prefix="val")
         else:  # pragma: no cover - legacy fallback
-            l1_loss = F.l1_loss(
-                generated_3d,
-                target_volume,
-            )
-            mse_loss = F.mse_loss(
-                generated_3d,
-                target_volume,
-            )
+            l1_loss = shared_metric("mae", generated_3d.device)(generated_3d, target_volume)
+            mse_loss = shared_metric("mse", generated_3d.device)(generated_3d, target_volume)
             metrics = {
                 "val_mae": l1_loss.detach(),
                 "val_mse": mse_loss.detach(),
             }
 
-        metrics["val_volume_mse"] = metrics.get("val_mse", torch.tensor(0.0, device=generated_3d.device))
-        metrics["val_volume_l1"] = F.l1_loss(generated_3d, target_volume).detach()
+        metrics["val_volume_mse"] = metrics.get(
+            "val_mse", torch.tensor(0.0, device=generated_3d.device)
+        )
+        metrics["val_volume_l1"] = shared_metric("mae", generated_3d.device)(generated_3d, target_volume).detach()
 
         return metrics
 

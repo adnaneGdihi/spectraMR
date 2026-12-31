@@ -392,3 +392,13 @@ def test_typed_sub_block_arrives_as_its_config_class() -> None:
     from spectramr.config.schemas.training.tto import TTOConfig
 
     assert TrainingStrategyConfigSchema(tto={"lambda_tv": 0.5}).tto == TTOConfig(lambda_tv=0.5)
+
+
+def test_multi_parameter_universal_is_read_into_its_schema():
+    from spectramr.config.schemas.training.base import MultiParameterTrainingConfigSchema
+
+    read = MultiParameterTrainingConfigSchema(universal={"synthesis": {"weight": 2.0}})
+    assert read.universal is not None and read.universal.synthesis is not None
+    assert read.universal.synthesis.weight == 2.0
+    assert MultiParameterTrainingConfigSchema().universal is None
+    assert MultiParameterTrainingConfigSchema().partial_truth is False

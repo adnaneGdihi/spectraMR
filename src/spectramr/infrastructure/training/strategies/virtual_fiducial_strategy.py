@@ -26,7 +26,7 @@ from typing import Any, ClassVar, NamedTuple
 import torch
 
 from spectramr.config.schemas.enums import LifecycleStage
-from spectramr.core.metrics.complex_input import PhaseBlindInputError
+from spectramr.core.metrics.registry import shared_metric
 from spectramr.core.module_utils import unwrap_model
 from spectramr.core.step0_probe import report_weighted_terms
 from spectramr.data.batch_types import read_batch_field
@@ -37,6 +37,9 @@ from spectramr.infrastructure.physics.fft_ops import _to_complex, ifft2c
 from spectramr.infrastructure.physics.spin_history import SpinHistoryStage
 from spectramr.infrastructure.training.loop_state import resolve_loop_iteration
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
+from spectramr.infrastructure.training.strategies.engine.inline_objective import (
+    InlineObjectiveMixin,
+)
 from spectramr.infrastructure.training.strategies.listed_loss_build import build_listed_losses
 from spectramr.infrastructure.training.strategies.loss_folding import fold_skip_set
 from spectramr.infrastructure.training.strategies.mixins.conditioning_mixin import (
@@ -61,10 +64,20 @@ from spectramr.infrastructure.training.strategies.simulator_builder import (
 from spectramr.infrastructure.training.strategies.validation_rng import fixed_validation_draws
 from spectramr.infrastructure.training.strategies.vf_null_space import NullSpaceErasureHook
 from spectramr.infrastructure.training.strategies.vf_phase_stego import PhaseStegoHook
+from spectramr.infrastructure.training.strategies.virtual_fiducial_steps import (
+    own_terms,
+    step_computer,
+    step_inputs,
+    step_pair,
+    step_prediction,
+    step_reporters,
+)
 from spectramr.infrastructure.training.utils.domain_inference import loss_inverts_kspace_target
+from spectramr.infrastructure.training.utils.metric_data_range import registered_psnr
 from spectramr.infrastructure.training.utils.metric_views import MetricViews
 from spectramr.models.capabilities import StrategyCapabilities
 from spectramr.models.conditioning import AdaptiveConditioner, ConditioningContext
+from spectramr.models.generators.vf_layout import block_to_complex
 from spectramr.models.losses.build_set import declared_build_set
 from spectramr.models.losses.vf_losses import declared_vf_weight
 from spectramr.models.losses.weights import canonical_loss_name
@@ -166,7 +179,9 @@ class _Reconstruction(NamedTuple):
     pred: torch.Tensor  # complex64, in the model's output domain
 
 
-class ConcreteVirtualFiducialStrategy(TwinSeverityLevels, BaseTrainingStrategy):
+class ConcreteVirtualFiducialStrategy(
+    InlineObjectiveMixin, TwinSeverityLevels, BaseTrainingStrategy
+):
     """Unified training strategy for marker-guided reconstruction.
 
     Works natively in the `torch.complex64` domain. Does not separate
@@ -564,8 +579,11 @@ class ConcreteVirtualFiducialStrategy(TwinSeverityLevels, BaseTrainingStrategy):
         else:
             out = gen(corrupted_real, **physics_kwargs)
 
-        # ── Convert output back to complex64 ──
-        return _to_complex(out)
+        # The model reads [re..., im...] blocks, so it answers in blocks; ``_to_complex``
+        # pairs neighbouring channels, which mixes coils as soon as there is more than one.
+        if torch.is_complex(out) or out.shape[1] % 2:
+            return _to_complex(out)
+        return block_to_complex(out)
 
     def _twin_input(self, target_complex: torch.Tensor) -> torch.Tensor:
         """Anatomy the twin corrupts: the clean target, carrying the phase marker when enabled."""
@@ -807,97 +825,13 @@ class ConcreteVirtualFiducialStrategy(TwinSeverityLevels, BaseTrainingStrategy):
             _to_complex(pred),
         )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: torch.Tensor,
-        target_batch: torch.Tensor,
-        epoch: int,
-        *,
-        reconstruction: _Reconstruction | None = None,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute dynamically-configured mathematical objective.
-
-        Evaluates the tensor natively utilizing `torch.complex64` throughout
-        the entire autograd pipeline. The magnitude normalization mitigates
-        overflows.
-
-        Args:
-            input_batch: Unused (we corrupt target_batch internally).
-            target_batch: Clean ground truth multi-contrast anatomy.
-            epoch: Current epoch.
-            reconstruction: A pass already run on this batch; validation hands over the one it scores.
-            **kwargs: Additional kwargs.
-
-        Returns:
-            Loss dict with ``g_total_loss`` and individually computed components.
-        """
-        if reconstruction is None:
-            reconstruction = self._reconstruct(
-                twin_image_target(self.config, target_batch), None, kwargs.get("batch")
-            )
-        clean_norm, marker_prior_norm = reconstruction.clean_norm, reconstruction.marker_prior
-        pred = reconstruction.pred
-
-        # 3a-bis. Marker-mechanism visibility snapshot (pitfall #16 facade guard).
-        # The base "first_steps" auto-snapshot captures the PRE-twin input — so
-        # input_raw == input_prepared == target and the markers are invisible.
-        # Snapshot the simulator's OUTPUTS so the mechanism is verifiable.
-        self._snapshot_twin_outputs(
-            step=int(kwargs.get("iteration", 0) or 0),
-            epoch=epoch,
-            clean_norm=clean_norm,
-            corrupted_norm=reconstruction.corrupted_norm,
-            marker_residual=reconstruction.marker_residual,
-            marker_prior_norm=marker_prior_norm,
-        )
-
-        # 5. Iteratively evaluate the strict domain objectives dictated by SSOT.
-        #
-        # Each loss is routed to the tensor domain it was declared under:
-        #   image   → MAGNITUDE (|complex|): standard L1/L2/SSIM/perceptual are
-        #             NOT complex-aware; feeding them complex collapses gradients
-        #             on non-marker voxels (network emits marker-only signal).
-        #   complex → native complex64: phase-bearing losses
-        #             (phase_smoothness_complex, …) MUST see the imaginary part,
-        #             otherwise phase supervision is silently zeroed.
-        #   kspace  → fft2c(complex): k-space-domain objectives.
-        # The complex-aware MarkerCorruptionLoss (step 6) always receives complex.
-        # A field-deforming generator (neural_advection) caches its STN velocity
-        # field; route it as an intermediate so the hyperelastic-Jacobian loss
-        # regularises the DEFORMATION FIELD, not the reconstructed image.
-        _deform = getattr(unwrap_model(self.generator_model), "last_deformation_field", None)
-        g_total_loss, loss_dict = self._apply_domain_losses(
-            self._weighted_loss_specs(),
-            pred,
-            clean_norm,
-            self.device,
-            intermediate_outputs=[_deform] if _deform is not None else None,
-            marker_inputs={
-                "marker_mask": self.simulator.marker_mask.to(self.device),
-                "marker_prior": marker_prior_norm,
-            },
-        )
-
-        # 6. Default marker anchoring (Transferability constraint component)
-        # MarkerCorruptionLoss is complex-aware — receives native complex64.
-        marker_mask = self.simulator.marker_mask.to(self.device)
-        loss_marker = self.loss_marker(
-            pred,
-            clean_norm,
-            marker_mask=marker_mask,
-            ideal_marker=marker_prior_norm,
-        )
-
-        lambda_marker = self._live_or_static_weight("marker_corruption", self._lambda_marker)
-        report_weighted_terms({"loss_marker": (loss_marker, lambda_marker)})
-        g_total_loss = g_total_loss + lambda_marker * loss_marker
-        loss_dict["loss_marker"] = loss_marker.detach()
-        loss_dict["g_total_loss"] = g_total_loss
-        if self.generator_model.training:  # validation_step reuses this impl in eval mode
-            loss_dict.update(self._train_metrics(pred, clean_norm))
-
-        return loss_dict
+    # The engine step: each declared loss on its domain, then the marker term (virtual_fiducial_steps).
+    _step_inputs = step_inputs
+    _step_prediction = step_prediction
+    _step_pair = step_pair
+    _step_computer = step_computer
+    _own_terms = own_terms
+    _step_reporters = step_reporters
 
     def _train_metrics(self, pred: torch.Tensor, clean_norm: torch.Tensor) -> dict[str, float]:
         """``train_*`` metrics on the magnitude pair validation scores (#183)."""
@@ -1115,18 +1049,14 @@ class ConcreteVirtualFiducialStrategy(TwinSeverityLevels, BaseTrainingStrategy):
             unerased = pred.abs()
             pred = self._null_space_hook.erase(pred, marker_prior_norm)
             null_space_scores = self._null_space_hook.scores(pred, clean_norm, marker_prior_norm)
-            mse_u = torch.nn.functional.mse_loss(unerased, clean_norm.abs())
-            rng = clean_norm.abs().max() - clean_norm.abs().min() + 1e-8
             null_space_scores["val_psnr_unerased"] = float(
-                10.0 * torch.log10(rng**2 / (mse_u + 1e-10))
+                registered_psnr(self.config, unerased, clean_norm.abs(), default_range=1.0)
             )
 
         # PSNR on magnitude images (standard MRI metric)
         pred_mag = pred.abs()
         target_mag = clean_norm.abs()
-        mse = torch.nn.functional.mse_loss(pred_mag, target_mag)
-        data_range = target_mag.max() - target_mag.min() + 1e-8
-        psnr = 10.0 * torch.log10(data_range**2 / (mse + 1e-10))
+        psnr = registered_psnr(self.config, pred_mag, target_mag, default_range=1.0)
 
         if cache_visuals:
             # Cache image-domain magnitude visuals for the pipeline's image
@@ -1139,7 +1069,9 @@ class ConcreteVirtualFiducialStrategy(TwinSeverityLevels, BaseTrainingStrategy):
         scores: dict[str, float] = {"val_psnr": float(psnr)}
         scores.update(null_space_scores)
         if self._spin_history is not None:
-            scores["val_spin_history_gain_std"] = float(self._last_spin_gain.std())
+            gain = self._last_spin_gain
+            std = shared_metric("value_standard_deviation", gain.device)(gain, gain)
+            scores["val_spin_history_gain_std"] = float(std)
         if self._phase_stego_hook is not None:
             scores.update(self._phase_stego_hook.scores(target_complex))
             displacement = getattr(self.simulator, "last_elastic_displacement_px", None)
@@ -1149,36 +1081,17 @@ class ConcreteVirtualFiducialStrategy(TwinSeverityLevels, BaseTrainingStrategy):
                         corrupted_image, joint_clean, displacement
                     )
                 )
-        # Emit the YAML-configured ``validation.metrics`` so early-stopping /
-        # best-metric monitors (e.g. ``val_hfen``, ``val_robust_mri_psnr``)
-        # resolve. Without this the strategy only returned ``val_psnr`` and
-        # every monitor silently never fired -> runs burned full walltime
-        # (dispatch 6944227, 2026-05-25). compute() guards each metric
-        # individually, so a single bad metric is skipped, not fatal; we still
-        # surface failures as a warning rather than swallowing them silently
-        # (CLAUDE.md #9/#10).
+        # Emits validation.metrics so best-metric monitors resolve; a failure raises. The
+        # complex pair lets phase metrics score phase (#867).
         computer = getattr(self, "validation_metrics_computer", None)
         if computer is not None:
-            # The complex pair goes with the magnitudes so phase metrics are
-            # scored on phase (#867). A PhaseBlindInputError is a wiring
-            # defect and propagates; the warning below is for metric failures.
             views = MetricViews(
                 pred_mag,
                 target_mag,
                 pred if torch.is_complex(pred) else None,
                 clean_norm if torch.is_complex(clean_norm) else None,
             )
-            try:
-                computed = views.compute(computer)
-                scores.update({k: float(v) for k, v in computed.items()})
-            except PhaseBlindInputError:
-                raise
-            except Exception as exc:
-                logger.warning(
-                    "[VirtualFiducialStrategy] validation_metrics_computer "
-                    "failed; only val_psnr is available this step: %s",
-                    exc,
-                )
+            scores.update({k: float(v) for k, v in views.compute(computer).items()})
         return scores
 
     def _score_field(self, real_reference: bool = False) -> dict[str, float]:
@@ -1206,40 +1119,38 @@ class ConcreteVirtualFiducialStrategy(TwinSeverityLevels, BaseTrainingStrategy):
             # geometric PE shift; grade their field estimate against the REAL B0's
             # spatial structure instead (unit-safe — see _score_field_structure).
             return self._score_field_structure(real_reference)
-        try:
-            h_px = int(twin_shift.shape[-2])
-            # twin field is in pixels; the marker-NCC estimate is normalised to
-            # [-1, 1] grid units (shift_idx-H/2)/H*2 — invert with H/2 to pixels.
-            twin_char = twin_shift.abs().flatten(1).mean(dim=1)  # [B] px
-            model_char = est.reshape(-1).float().abs() * (h_px / 2.0)  # [B] px
-            n = min(int(twin_char.shape[0]), int(model_char.shape[0]))
-            diff = model_char[:n] - twin_char[:n]
-            out = {
-                "val_field_shift_mae": float(diff.abs().mean()),
-                "val_field_shift_bias": float(diff.mean()),
-                "val_twin_pe_shift_px": float(twin_char[:n].mean()),
-                "val_pred_pe_shift_px": float(model_char[:n].mean()),
-                # 1.0 when the twin's applied field was a REAL B0 map from the
-                # batch (real-reference grading); 0.0 = self-consistency on a
-                # synthetic field. Lets a reader tell the two regimes apart.
-                "val_field_reference_real": 1.0 if real_reference else 0.0,
-            }
-            # Full qMRI agreement battery (ICC(3,1) / Bland-Altman LoA / CoV) on
-            # the per-sample shift estimates vs the twin's reference shift.
-            from spectramr.core.metrics.quantitative.qmri_agreement import (
-                qmri_agreement_metrics,
-            )
+        h_px = int(twin_shift.shape[-2])
+        # twin field is in pixels; the marker-NCC estimate is normalised to
+        # [-1, 1] grid units (shift_idx-H/2)/H*2 — invert with H/2 to pixels.
+        twin_char = twin_shift.abs().flatten(1).mean(dim=1)  # [B] px
+        model_char = est.reshape(-1).float().abs() * (h_px / 2.0)  # [B] px
+        n = min(int(twin_char.shape[0]), int(model_char.shape[0]))
+        model_n, twin_n = model_char[:n], twin_char[:n]
+        out = {
+            "val_field_shift_mae": float(shared_metric("mae", model_n.device)(model_n, twin_n)),
+            "val_field_shift_bias": float(
+                shared_metric("mean_signed_error", model_n.device)(model_n, twin_n)
+            ),
+            "val_twin_pe_shift_px": float(twin_char[:n].mean()),
+            "val_pred_pe_shift_px": float(model_char[:n].mean()),
+            # 1.0 when the twin's applied field was a REAL B0 map from the
+            # batch (real-reference grading); 0.0 = self-consistency on a
+            # synthetic field. Lets a reader tell the two regimes apart.
+            "val_field_reference_real": 1.0 if real_reference else 0.0,
+        }
+        # Full qMRI agreement battery (ICC(3,1) / Bland-Altman LoA / CoV) on
+        # the per-sample shift estimates vs the twin's reference shift.
+        from spectramr.core.metrics.quantitative.qmri_agreement import (
+            qmri_agreement_metrics,
+        )
 
-            out.update(
-                {
-                    f"val_field_{k}": v
-                    for k, v in qmri_agreement_metrics(model_char[:n], twin_char[:n]).items()
-                }
-            )
-            return out
-        except Exception as exc:  # diagnostics must never break validation
-            logger.debug("[VirtualFiducialStrategy] field scoring skipped: %s", exc)
-            return {}
+        out.update(
+            {
+                f"val_field_{k}": v
+                for k, v in qmri_agreement_metrics(model_char[:n], twin_char[:n]).items()
+            }
+        )
+        return out
 
     def _score_field_structure(self, real_reference: bool) -> dict[str, float]:
         """Grade a model field estimate against the REAL B0's spatial structure.
@@ -1256,35 +1167,31 @@ class ConcreteVirtualFiducialStrategy(TwinSeverityLevels, BaseTrainingStrategy):
         est = getattr(unwrap_model(self.generator_model), "last_field_estimate", None)
         if not real_reference or b0 is None or est is None:
             return {}
-        try:
-            from torch.nn.functional import interpolate
+        from torch.nn.functional import interpolate
 
-            ref = b0.float()
-            ref = ref.unsqueeze(1) if ref.dim() == 3 else ref
-            e = est.float()
-            e = e.unsqueeze(1) if e.dim() == 3 else e
-            if e.dim() >= 4 and e.shape[1] > 1:
-                e = e.abs().mean(dim=1, keepdim=True)
-            if ref.dim() >= 4 and ref.shape[1] > 1:
-                ref = ref.abs().mean(dim=1, keepdim=True)
-            if e.shape[-2:] != ref.shape[-2:]:
-                e = interpolate(e, size=ref.shape[-2:], mode="bilinear", align_corners=False)
-            n = min(int(e.shape[0]), int(ref.shape[0]))
-            ed = e[:n].reshape(n, -1)
-            rd = ref[:n].reshape(n, -1)
-            ed = ed - ed.mean(dim=1, keepdim=True)
-            rd = rd - rd.mean(dim=1, keepdim=True)
-            corr = (ed * rd).sum(1) / (ed.norm(dim=1) * rd.norm(dim=1) + 1e-8)
-            scale = (ed * rd).sum(1, keepdim=True) / (ed.pow(2).sum(1, keepdim=True) + 1e-8)
-            nrmse = (scale * ed - rd).norm(dim=1) / (rd.norm(dim=1) + 1e-8)
-            return {
-                "val_field_b0_corr": float(corr.mean()),
-                "val_field_b0_nrmse": float(nrmse.mean()),
-                "val_field_reference_real": 1.0,
-            }
-        except Exception as exc:  # diagnostics must never break validation
-            logger.debug("[VirtualFiducialStrategy] field-structure scoring skipped: %s", exc)
-            return {}
+        ref = b0.float()
+        ref = ref.unsqueeze(1) if ref.dim() == 3 else ref
+        e = est.float()
+        e = e.unsqueeze(1) if e.dim() == 3 else e
+        if e.dim() >= 4 and e.shape[1] > 1:
+            e = e.abs().mean(dim=1, keepdim=True)
+        if ref.dim() >= 4 and ref.shape[1] > 1:
+            ref = ref.abs().mean(dim=1, keepdim=True)
+        if e.shape[-2:] != ref.shape[-2:]:
+            e = interpolate(e, size=ref.shape[-2:], mode="bilinear", align_corners=False)
+        n = min(int(e.shape[0]), int(ref.shape[0]))
+        ed = e[:n].reshape(n, -1)
+        rd = ref[:n].reshape(n, -1)
+        ed = ed - ed.mean(dim=1, keepdim=True)
+        rd = rd - rd.mean(dim=1, keepdim=True)
+        corr = (ed * rd).sum(1) / (ed.norm(dim=1) * rd.norm(dim=1) + 1e-8)
+        scale = (ed * rd).sum(1, keepdim=True) / (ed.pow(2).sum(1, keepdim=True) + 1e-8)
+        nrmse = (scale * ed - rd).norm(dim=1) / (rd.norm(dim=1) + 1e-8)
+        return {
+            "val_field_b0_corr": float(corr.mean()),
+            "val_field_b0_nrmse": float(nrmse.mean()),
+            "val_field_reference_real": 1.0,
+        }
 
 
 __all__ = ["ConcreteVirtualFiducialStrategy"]

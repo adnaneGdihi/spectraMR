@@ -224,12 +224,14 @@ def test_a_resample_that_would_change_the_items_keeps_the_host_chain():
 
 def test_the_resample_hook_says_what_its_walk_does():
     keeps = project._ResampleToReferenceTransform()._plane_keeps
-    near, far = np.eye(4), np.eye(4)
-    far[0, 3] = 11.0
+    near = np.diag([1.0, 1.5, 2.0, 1.0])
+    far = near.copy()
+    far[0, 3] = 1.0
     grid = ((2, 8, 8, 1), near)
     assert keeps({"kspace": grid}) and keeps({"kspace": grid, "input": grid})
     assert not keeps({"kspace": ((2, 9, 8, 1), near), "input": grid})
     assert not keeps({"kspace": ((2, 8, 8, 1), far), "input": grid})
+    assert keeps({"kspace": ((2, 8, 8, 1), np.eye(4)), "input": grid})  # no position: by voxel
 
 
 def test_a_device_pass_without_a_seed_root_is_refused():

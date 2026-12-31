@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from spectramr.infrastructure.reporting.hub.design import arm_diff, designs, flatten, reference
+from spectramr.infrastructure.reporting.hub.design import (
+    arm_diff,
+    by_interest,
+    designs,
+    flatten,
+    reference,
+)
 from spectramr.infrastructure.reporting.hub.harvest import harvest
 
 
@@ -61,3 +67,45 @@ def test_acquisition_cell_outranks_setting_count() -> None:
     }
     cells = {"bound_r4": (4, "poisson"), "bound_r16": (16, "poisson"), "ei_r16": (16, "poisson")}
     assert reference(values, ["bound_r4", "bound_r16"], cells)["ei_r16"] == "bound_r16"
+
+
+def test_a_baseline_is_its_own_reference() -> None:
+    # Two baselines with equal settings: the second one is not an arm of the first.
+    values = {"b1": {"lr": 1}, "b2": {"lr": 1}, "arm": {"lr": 2}}
+    assert reference(values, ["b1", "b2"]) == {"b1": "b1", "b2": "b2", "arm": "b1"}
+
+
+def test_shown_settings_say_what_an_arm_changes(campaigns: Path, tmp_path: Path) -> None:
+    out = tmp_path / "hub"
+    camp = designs(campaigns, harvest(campaigns, out, lambda *_: None)["runs"], out)["camp_a"]
+    key = "data.processing.transforms"
+    assert camp["shown"]["arm_r4"][key] == "mask"
+    assert camp["shown"]["arm_r8"][key] == "mask: acceleration 4 → 8, pattern equispaced → not set"
+    assert camp["setting_labels"][key] == "transforms"
+    assert camp["short"]["arm_r8"] == "r8"
+
+
+def test_a_kwarg_only_some_arms_write_is_a_factor() -> None:
+    # ``attention_type`` is the factor of an attention study, and the control does not set it.
+    configs = {
+        "none": ("none", {"model": {"model_kwargs": {"width": 8}}, "old": 1}),
+        "self": ("self", {"model": {"model_kwargs": {"width": 8, "attention_type": "self"}}}),
+    }
+    varied, values, drift = arm_diff(configs)
+    assert varied == ["model.model_kwargs.attention_type"]
+    assert values["none"] == {"model.model_kwargs.attention_type": None}
+    assert drift == 1
+
+
+def test_settings_read_model_first_then_most_varied() -> None:
+    values = {
+        "a": {"checkpoint.every": 1, "model.dc": 1, "model.attention": 1, "data.batch": 1},
+        "b": {"checkpoint.every": 2, "model.dc": 1, "model.attention": 2, "data.batch": 2},
+        "c": {"checkpoint.every": 3, "model.dc": 2, "model.attention": 3, "data.batch": 3},
+    }
+    assert by_interest(sorted(values["a"]), values) == [
+        "model.attention",
+        "model.dc",
+        "data.batch",
+        "checkpoint.every",
+    ]

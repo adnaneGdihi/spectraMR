@@ -2,7 +2,7 @@
    Up = tested (height = test score), down = crashed, faint = finished untested, hollow = never written. */
 (function () {
   "use strict";
-  var X = window.X, V = window.XV;
+  var X = window.X, IX = window.XINDEX, V = window.XV;
   var SLOT = 16, ROW = 60, AXIS = 42, UP = 38, DOWN = 14;
 
   function scoreScale(tests, m) {
@@ -37,6 +37,14 @@
     return X.better(m) === "lower" ? d : -d;
   }
 
+  // How the arms came out against their baselines, from the paired test.
+  function tally(c, m) {
+    var by = ((IX.campaigns || {})[c] || {}).tally || {}, t = (by[X.folder(by)] || {})[m];
+    if (X.page.campaign) return "";
+    return "<span class='x-tally'>" + (t ? ["better", "worse", "unclear"].map(function (o) {
+      return "<span class='x-" + o + "'>" + X.MARK[o] + " " + t[o] + " " + o + "</span>"; }).join("") : "<span class='meta'>no paired result</span>") + "</span>";
+  }
+
   V.strip = function () {
     var host = document.getElementById("x-strip"), m = X.state.metric;
     var runs = X.runsShown(), tests = X.testsShown(), scale = scoreScale(tests, m), tBy = bestTest(tests);
@@ -62,12 +70,12 @@
       }).join("");
       var href = X.page.campaign ? null : X.campaignHref(c);
       var title = href ? "<a href='" + X.esc(href) + "'>" + X.esc(c) + "</a>" : X.esc(c);
-      return "<div class='x-strip-row'><div class='x-strip-name'><b>" + title + "</b><span>" + X.esc(meta) + "</span></div>" +
-        "<svg class='x-strip-svg' width='" + w + "' height='" + ROW + "' viewBox='0 0 " + w + " " + ROW + "' aria-label='" + X.esc(c + ": " + meta) + "'>" +
+      return "<div class='x-strip-row'><div class='x-strip-name'><b>" + title + "</b><span>" + X.esc(meta) + "</span></div>" + tally(c, m) +
+        "<svg class='x-strip-svg' width='" + w + "' height='" + ROW + "' viewBox='0 0 " + w + " " + ROW + "' role='img' aria-label='" + X.esc(c + ": " + meta) + "'>" +
         "<line class='x-axis' x1='0' x2='" + w + "' y1='" + AXIS + "' y2='" + AXIS + "'/>" + svg + "</svg></div>";
     }).join("");
-    host.innerHTML = rows + "<p class='x-strip-key'>Each line is one run. Taller lines scored better on " + X.esc(X.label(m)) +
-      ". Lines below the axis crashed, faint lines finished without a test score, and hollow dots are arms the campaign lists but never wrote." +
+    host.innerHTML = rows + "<p class='x-strip-key'>Each line is one run. " + (m ? "Taller lines scored better on " + X.esc(X.label(m)) + ". " : "") +
+      "Lines below the axis crashed, faint lines finished without a test score, and hollow dots are arms the campaign lists but never wrote." +
       " Click a run to overlay its training curves.</p>";
     host.querySelectorAll("g[data-run]").forEach(function (g) {
       var go = function () { var id = g.dataset.run; X.togglePick(id, X.state.picked.indexOf(id) < 0); };

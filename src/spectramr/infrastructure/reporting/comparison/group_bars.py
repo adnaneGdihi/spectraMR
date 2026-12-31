@@ -55,9 +55,9 @@ def _draw(chunk, table, arms, groups, baseline, phase):
     )
     fig.suptitle(
         f"{phase}: bars start at zero; dotted line = {baseline}; {note}",
-        fontsize="x-small",
+        fontsize="small",
     )
-    fig.tight_layout(rect=(0, 0, 1, 0.93))
+    fig.tight_layout()
     return fig
 
 

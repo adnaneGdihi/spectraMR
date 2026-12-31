@@ -18,6 +18,7 @@ from typing import Any
 from spectramr.core.module_utils import unwrap_model
 
 __all__ = [
+    "class_is_parameter_free",
     "declares_parameter_free",
     "require_no_optimizer_model",
     "require_parameter_free_run",
@@ -28,6 +29,11 @@ __all__ = [
 def _numel(p: Any) -> int:
     """The parameter's full size: ZeRO-3 empties the tensor and keeps the size in ``ds_numel``."""
     return int(getattr(p, "ds_numel", p.numel()))
+
+
+def class_is_parameter_free(model_cls: Any) -> bool:
+    """``True`` iff the model class declares ``parameter_free = True``; asked before a model exists."""
+    return getattr(model_cls, "parameter_free", False) is True
 
 
 def strategy_builds_no_optimizer(strategy_cls: Any) -> bool:
@@ -66,12 +72,12 @@ def declares_parameter_free(model: Any) -> bool:
     if not isinstance(module, nn.Module):
         return False
     # Read from the class, and only a literal True: a mock answers any attribute.
-    declared = getattr(type(module), "parameter_free", False) is True
+    declared = class_is_parameter_free(type(module))
     # A wrapper names the attribute holding its solver; it is parameter-free when that is.
     via = getattr(type(module), "parameter_free_via", None)
     if not declared and isinstance(via, str):
         inner = getattr(module, via, None)
-        declared = inner is not None and getattr(type(inner), "parameter_free", False) is True
+        declared = inner is not None and class_is_parameter_free(type(inner))
     count = sum(_numel(p) for p in module.parameters())
     name = type(module).__name__
     if declared and count:

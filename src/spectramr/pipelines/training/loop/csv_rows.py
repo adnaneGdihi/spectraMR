@@ -4,39 +4,11 @@ from __future__ import annotations
 
 import csv
 import os
-from collections.abc import Iterable
 from typing import Any
 
 import torch
 
 from spectramr.core.metrics.scalar_transfer import fuse_to_host
-
-# Keys the STEP EXECUTOR mints, not the strategy: ``execute_step`` records every
-# step config's loss as ``f"{name}_loss"`` (``step_executor.py``) using the
-# config's own ``name``, and 17 sites name theirs ``generator`` or
-# ``discriminator`` (the single-step default is in ``base.py``). That dict is
-# what SEEDS ``result``, before ``get_last_metrics()`` merges the
-# strategy's own keys on top.
-#
-# Each of these is an EXACT alias of a total the strategy already stamps --
-# ``generator_loss`` is the same tensor as ``g_total_loss`` (the g-closure
-# returns ``g_total``), ``discriminator_loss`` the same as ``d_total_loss``.
-# Verified numerically on ``experiment_11_attention_none``: equal at all nine
-# logged points.
-#
-# They are deliberately given NO column. A column would entrench a duplicate
-# rather than fix it, and nothing is lost -- the identical value lands in the
-# strategy-stamped name. Electing the single owner between the executor's
-# ``{name}_loss`` and the strategy's ``{g,d}_total_loss`` is non-negotiable 17
-# work with adversarial-wide blast radius, tracked in #1687; it is not this
-# module's to make unilaterally. Until then the discard check below reports
-# them as KNOWN aliases rather than as an unexplained resolver disagreement.
-#
-# When #1687 lands, DELETE this set and the classification branch that reads
-# it -- they exist only to make the deferral legible, and an exclusion set that
-# outlives its reason is how an allowlist is born.
-_EXECUTOR_ALIAS_KEYS = frozenset({"generator_loss", "discriminator_loss"})
-
 
 def read_scheduler_lr(sched: Any) -> tuple[float | None, str | None]:
     """One scheduler's current LR as ``(lr, reason_it_is_missing)`` (#1682).
@@ -68,22 +40,6 @@ def read_scheduler_lr(sched: Any) -> tuple[float | None, str | None]:
         return float(values[0]), None
     except (IndexError, TypeError, ValueError, KeyError) as exc:
         return None, f"get_last_lr() returned {values!r} ({type(exc).__name__})"
-
-
-def classify_discarded_keys(discarded: Iterable[str]) -> tuple[list[str], list[str]]:
-    """Split discarded CSV keys into KNOWN executor aliases and unexplained ones.
-
-    This does not suppress anything -- both halves are reported. The split
-    exists so a reader can tell a decision from a defect: a known alias costs
-    nothing (its value reaches the CSV under the strategy-stamped name), while
-    an unexplained key is unrecoverable data loss and a real disagreement
-    between the header resolver and the loop.
-
-    Returns:
-        ``(known_aliases, unexplained)``, each sorted.
-    """
-    keys = set(discarded)
-    return sorted(keys & _EXECUTOR_ALIAS_KEYS), sorted(keys - _EXECUTOR_ALIAS_KEYS)
 
 
 def host_logged_scalars(

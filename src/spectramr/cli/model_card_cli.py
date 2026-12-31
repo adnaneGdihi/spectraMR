@@ -6,18 +6,21 @@ import argparse
 from pathlib import Path
 
 
+def checkpoint_from_args(args: argparse.Namespace) -> Path:
+    """The checkpoint file that ``checkpoint`` (a file, or a run directory) and ``--select`` name."""
+    from spectramr.infrastructure.checkpointing.ref import resolve
+
+    if not args.checkpoint.is_dir():
+        return resolve(args.checkpoint)
+    return resolve({"run_dir": str(args.checkpoint), "select": args.select})
+
+
 def run_model_card(args: argparse.Namespace) -> int:
     from spectramr.application.release_model_card import model_card_from_manifest
     from spectramr.infrastructure.checkpointing import codecs
     from spectramr.infrastructure.checkpointing.manifest import require_manifest
-    from spectramr.infrastructure.checkpointing.ref import resolve
 
-    ref = (
-        {"run_dir": str(args.checkpoint), "select": args.select}
-        if args.checkpoint.is_dir()
-        else args.checkpoint
-    )
-    state = codecs.read(resolve(ref))
+    state = codecs.read(checkpoint_from_args(args))
     manifest = require_manifest(state["meta"], context="infer")
     if "legacy" in manifest:
         print(f"model-card: {manifest['reason']}; convert the checkpoint first")

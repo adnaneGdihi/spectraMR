@@ -31,8 +31,13 @@ CANONICAL_DATASET_TYPES: tuple[str, ...] = (
     "m4raw_triplet",
     "flow_synthetic",
     "noncartesian_samples",
+    "solver_items",
+    "scanner_twin",
 )
 
+
+#: DICOM files and folders; the records say which volumes, and which of them are pairs.
+DICOM_DATASET_TYPE = "dicom"
 
 #: Dataset types served by the paired manifest route (``ManifestLoader.load_index``): the one
 #: set the loader, the pipeline director and the health checks test against.

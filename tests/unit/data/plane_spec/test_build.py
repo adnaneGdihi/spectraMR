@@ -1,20 +1,17 @@
 """Each section of the plan comes from its owner, and a changed knob changes its section."""
 
 import dataclasses
-import os
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 import torch
 
+from spectramr.data.chain.chain_config_reader import chain_config_from_settings
 from spectramr.data.plane_spec import build
 from spectramr.data.plane_spec.coil_plan import plan_without_chain
 from spectramr.data.plane_spec.rules import PLANE_RULES
 from spectramr.data.plane_spec.spec import build_plane_spec
 from spectramr.data.plane_spec.validate import validate_plane_spec
-from spectramr.data.chain.chain_config_reader import chain_config_from_settings
 from tests.unit.data.plane_spec._settings import make_settings
 
 SECTIONS = ("datasets", "chain", "patches", "collate", "loader", "precision", "seeds", "writers")
@@ -29,7 +26,7 @@ def base():
     ("section", "edit"),
     [
         ("datasets", {"data__slice_cache_size": 7}),
-        ("chain", {"undersampling__acceleration": 4}),
+        ("chain", {"undersampling__base_acceleration": 4}),
         ("patches", {"data__sampling__patch_size": [64, 64, 1]}),
         ("collate", {"data__collation__padding_mode": "reflect"}),
         ("loader", {"data__loader__num_workers": 1}),
@@ -299,7 +296,7 @@ def test_no_declared_writer_is_an_empty_section(base):
     assert base.writers == ()
 
 
-PINNED_DIGEST = "097b4924cf795a7c7f5a7cc612b4a7ba4ec37c5cb768cac3e62053af77ba254c"
+PINNED_DIGEST = "c2976af933eacc457cfa0b53fbae9924afe2c2aeb505937c1e96c9e000591651"
 
 
 def test_the_dataset_section_carries_the_derived_options_not_the_raw_settings(base):
@@ -470,3 +467,16 @@ def test_build_keeps_the_dataset_normalization_owner_import():
     from spectramr.data.chain import normalization_plan
 
     assert build.dataset_normalization_options is normalization_plan.dataset_normalization_options
+
+
+def test_only_the_simulator_route_carries_the_simulator_block(base):
+    assert all("scanner_twin" not in item["declared"] for item in base.datasets)
+
+
+def test_a_fact_only_checked_against_stays_out_of_the_plan():
+    from spectramr.data.chain.chain_config import TransformChainConfig
+    from spectramr.data.plane_spec.canonical import CHECKED_FACTS, plain_plan
+
+    assert set(TransformChainConfig.__dataclass_fields__) >= CHECKED_FACTS
+    config = TransformChainConfig(served_contrasts=("t1",), reads_measurement=True)
+    assert not CHECKED_FACTS & set(plain_plan(config, "chain"))

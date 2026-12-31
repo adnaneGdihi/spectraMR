@@ -58,7 +58,9 @@ def _strategy(tmp_path: Path, kwargs: dict | None = None, **overrides: object) -
         losses=SimpleNamespace(
             image_losses=[SimpleNamespace(name="per_pair_consistency_residual", weight=1.0, kwargs=kwargs or {})]
         ),
-        data=SimpleNamespace(sampling=SimpleNamespace(patch_size=[8, 8, 1])),
+        data=SimpleNamespace(
+            sampling=SimpleNamespace(patch_size=[8, 8, 1]), loader=SimpleNamespace(batch_size=2)
+        ),
     )
     strategy = object.__new__(PairedSynthesisStrategy)
     strategy.config = config

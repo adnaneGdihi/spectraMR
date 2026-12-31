@@ -28,6 +28,7 @@ from spectramr.infrastructure.training.strategies.mrf_acquisition_strategies imp
 )
 from spectramr.models.generators.mrf_pulse_design import MRFPulseDesign
 from tests.utils.amp_helper_stub import amp_off_helper
+from tests.utils.weight_table_stub import declared, weight_table
 
 _ARM = (
     Path(__file__).resolve().parents[5]
@@ -45,6 +46,7 @@ def _strategy(
     strategy.loop_state = LoopState()
     strategy.amp_helper = amp_off_helper()
     strategy.config = SimpleNamespace(
+        losses=declared(relative_crlb=1.0),
         validation=ValidationConfigSchema(scoring={"compute": compute, "primary": "crlb_objective"})
     )
     strategy.lambda_beltrami = 1e-3
@@ -149,13 +151,13 @@ def test_arm_resolves_and_its_design_lowers_the_crlb(monkeypatch: pytest.MonkeyP
     """Reachability: YAML -> strategy factory -> model registry -> CRLB falls."""
     from spectramr.config.settings import TrainingSettings
     from spectramr.infrastructure.training.strategy_factory import TrainingStrategyFactory
-    from spectramr.models.factories.model_factory import get_model_factory
+    from spectramr.models.construction.construct import construct_generator
 
     config = TrainingSettings.from_yaml(str(_ARM))
     strategy_cls = TrainingStrategyFactory().get_strategy_class(config)
     assert strategy_cls is CRLBMRFPulseDesignStrategy
     kwargs = {**config.model.model_kwargs, "n_tr": 24}  # the arm's model, shortened for CPU
-    generator = get_model_factory().create_generator(config.model.model_type, **kwargs)
+    generator = construct_generator(config.model.model_type, **kwargs)
     assert isinstance(generator, MRFPulseDesign)
 
     def _light_init(self, env, **_):
@@ -243,7 +245,9 @@ def _conformal(fp_len: int):
     model = ConformalFPEmbedding(fingerprint_length=fp_len, embedding_dim=5, hidden=16, num_blocks=1)
     strategy = object.__new__(ConformalMRFDictlessReconStrategy)
     strategy.env = SimpleNamespace(generator=model)
-    strategy.lambda_c = 0.0
+    strategy.lambda_c, strategy.config = 0.0, None
+    strategy.loop_state, strategy.device = LoopState(), torch.device("cpu")
+    strategy._loss_weight_table = weight_table({"cosine_agreement": 1.0})
     return strategy
 
 

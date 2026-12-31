@@ -50,9 +50,13 @@ def wrap_with_distributed_sampler(
     from torch.utils.data import DataLoader as _DataLoader
     from torch.utils.data import RandomSampler, SequentialSampler
 
-    plane = sys.modules.get("spectramr.data.plane.loader")  # a plane loader implies the import
+    # A plane loader implies the import.
+    mixed = sys.modules.get("spectramr.data.plane.mixed_loader")
+    plane = sys.modules.get("spectramr.data.plane.loader")
     plane_queue = sys.modules.get("spectramr.data.plane.queue")
-    if plane is not None and isinstance(loader, plane.SubjectsLoader):
+    if (plane is not None and isinstance(loader, plane.SubjectsLoader)) or (
+        mixed is not None and isinstance(loader, mixed.MixedLoader)
+    ):
         import torch.distributed as dist
 
         # Its own order is split, so ``shuffle`` and ``seed`` are not read: N ranks serve the

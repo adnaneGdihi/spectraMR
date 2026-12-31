@@ -41,8 +41,7 @@ from spectramr.infrastructure.training.strategies.score_field_tomography_strateg
     ScoreFieldTomographyStrategy,
 )
 from spectramr.models.losses.registry import create_loss
-from tests.utils.weight_table_stub import weight_table
-
+from tests.utils.weight_table_stub import declare, weight_table
 
 # --------------------------------------------------------------------- #
 # Helpers
@@ -201,6 +200,7 @@ def test_ib_active_acquisition_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     strat.beta = 1.0
     strat.mode = "linear_gaussian"
+    strat.env.generator, strat.loop_state = model, LoopState()
     monkeypatch.setattr(
         type(strat), "generator_model", property(lambda s: s.env.models["generator"]), raising=False
     )
@@ -249,6 +249,7 @@ def test_score_field_tomography_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
     strat.sigma_max = 0.5
     strat.cond_dim = 5
     strat._dim_x = None
+    declare(strat, score_matching=1.0, conditional_score_matching=1.0)
     monkeypatch.setattr(
         type(strat), "generator_model", property(lambda s: s.env.models["generator"]), raising=False
     )
@@ -357,6 +358,7 @@ def test_riemannian_bloch_diffusion_smoke(monkeypatch: pytest.MonkeyPatch) -> No
     strat.metric_refresh_interval = 50
     strat.manifold = BlochRelaxationManifold(cache_resolution=0)
     strat._last_refresh_epoch = -1
+    declare(strat, fisher_quadratic_foreground=1.0)
     monkeypatch.setattr(
         type(strat), "generator_model", property(lambda s: s.env.models["generator"]), raising=False
     )

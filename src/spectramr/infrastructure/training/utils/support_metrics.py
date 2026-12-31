@@ -1,6 +1,6 @@
 """Metrics over part of the grid: a coil support, or the voxels a fit and its reference share.
 
-First the ``eval_keep_reference: full`` rows.
+First the ``eval_keep_reference: full`` rows and ``validation.scoring.coil_support_metrics``.
 
 A full-coil-reference row is scored only where the kept coils' coverage reaches the floor.
 Zeroing both images outside that support and handing them to the ordinary computer would
@@ -12,7 +12,7 @@ coils would not be comparable. Here every metric is normalised over the support 
 * ``nmse`` = the same sum / sum over the support of ``|t|^2``;
 * ``psnr`` = ``10 log10(data_range^2 / mse)``, with the caller's ``data_range`` (the rule
   the ordinary pass uses);
-* ``ssim`` = the Gaussian SSIM map (11 x 11, sigma 1.5, K1 = 0.01, K2 = 0.03), averaged
+* ``ssim`` = the Gaussian SSIM map of ``compute_ssim_map`` (11 x 11, sigma 1.5), averaged
   over the support eroded by the window radius, so no window reads the zeroed outside.
 
 Each is a per-sample value averaged over the batch. Configured image metrics outside
@@ -29,6 +29,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from spectramr.core.metrics.evaluation_metrics import compute_ssim_map
+from spectramr.core.metrics.evaluation_metrics.ssim_core import gaussian_kernel
 from spectramr.core.metrics.sample_scores import KnownSampleMean
 
 __all__ = [
@@ -44,6 +46,7 @@ __all__ = [
     "ValidVoxelViews",
     "known_sample_means",
     "support_metrics",
+    "support_samples",
 ]
 
 #: The image metrics a full-coil-reference row scores, each normalised over the support.
@@ -74,14 +77,7 @@ FAILED_SHARE = "failed_voxel_share"
 REFERENCE_VOXELS = "reference_voxels_per_item"
 #: What describes a fit's pass rather than its error.
 FIT_COUNTS: tuple[str, ...] = (FAILED_SHARE, REFERENCE_VOXELS)
-_WINDOW, _SIGMA, _K1, _K2 = 11, 1.5, 0.01, 0.03
-
-
-def _gaussian_window(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    x = torch.arange(_WINDOW, device=device, dtype=dtype) - (_WINDOW - 1) / 2
-    g = torch.exp(-(x**2) / (2 * _SIGMA**2))
-    g = g / g.sum()
-    return (g[:, None] * g[None, :]).view(1, 1, _WINDOW, _WINDOW)
+_WINDOW, _SIGMA = 11, 1.5
 
 
 def _masked_mean(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -91,31 +87,16 @@ def _masked_mean(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     return torch.where(count > 0, total / count.clamp_min(1), torch.full_like(total, float("nan")))
 
 
-def _ssim_map(p: torch.Tensor, t: torch.Tensor, data_range: float) -> torch.Tensor:
-    w = _gaussian_window(p.device, p.dtype)
-    pad = _WINDOW // 2
-    mu_p, mu_t = F.conv2d(p, w, padding=pad), F.conv2d(t, w, padding=pad)
-    s_pp = F.conv2d(p * p, w, padding=pad) - mu_p**2
-    s_tt = F.conv2d(t * t, w, padding=pad) - mu_t**2
-    s_pt = F.conv2d(p * t, w, padding=pad) - mu_p * mu_t
-    c1, c2 = (_K1 * data_range) ** 2, (_K2 * data_range) ** 2
-    return ((2 * mu_p * mu_t + c1) * (2 * s_pt + c2)) / (
-        (mu_p**2 + mu_t**2 + c1) * (s_pp + s_tt + c2)
-    )
-
-
-def support_metrics(
+def support_samples(
     pred: torch.Tensor,
     target: torch.Tensor,
     support: torch.Tensor,
     *,
     data_range: float,
     names: Collection[str],
-) -> dict[str, float]:
-    """The ``names`` of :data:`SUPPORT_EXACT_METRICS` for magnitude ``[N, 1, H, W]`` images.
-
-    One host transfer for the whole set.
-    """
+) -> dict[str, torch.Tensor]:
+    """The ``names`` of :data:`SUPPORT_EXACT_METRICS` per sample, ``(N,)`` on the device, for
+    magnitude ``[N, 1, H, W]`` images."""
     mask = support.to(pred.dtype)
     p, t = pred.abs().to(mask.dtype), target.abs().to(mask.dtype)
     sq = (p - t) ** 2
@@ -131,8 +112,22 @@ def support_metrics(
         out["psnr"] = 10 * torch.log10(float(data_range) ** 2 / mse)
     if "ssim" in names:
         # A window centred within the radius of the boundary reads the zeroed outside.
+        window = gaussian_kernel(_WINDOW, _SIGMA, p.device).to(p.dtype)
         eroded = 1 - F.max_pool2d(1 - mask, _WINDOW, stride=1, padding=_WINDOW // 2)
-        out["ssim"] = _masked_mean(_ssim_map(p, t, float(data_range)), eroded)
+        out["ssim"] = _masked_mean(compute_ssim_map(p, t, window, float(data_range)), eroded)
+    return out
+
+
+def support_metrics(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    support: torch.Tensor,
+    *,
+    data_range: float,
+    names: Collection[str],
+) -> dict[str, float]:
+    """The batch means of :func:`support_samples`, with one host transfer for the whole set."""
+    out = support_samples(pred, target, support, data_range=data_range, names=names)
     keys = list(out)
     values = torch.stack([torch.nanmean(out[k]) for k in keys]).tolist() if keys else []
     return dict(zip(keys, values, strict=True))

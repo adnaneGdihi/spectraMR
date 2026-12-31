@@ -54,7 +54,7 @@ F6_REFACTORED = [
     "coord_kspace_gen_strategy.py",
     # Round 6 — 13 remaining legacy strategies refactored in bulk
     "bloch_bottleneck_strategy.py",
-    "low_rank_sparse_strategy.py",
+    # low_rank_sparse left: it reads the reconstruction seam, not the batch dict.
     "stochastic_interpolants_strategy.py",
     "noise_adaptive_score_strategy.py",
     "field_probe_coupled_strategy.py",
@@ -133,12 +133,11 @@ def test_resolve_legacy_batch_can_return_tensor_for_legacy_callers() -> None:
 
 @pytest.mark.parametrize("filename", F6_REFACTORED)
 def test_f6_refactored_strategy_uses_canonical_signature(filename: str) -> None:
-    """Each F6-refactored strategy declares ``_compute_losses_impl`` with the canonical signature."""
+    """Each reads the batch in the canonical step, or in a hook that step calls."""
     src = (STRATEGIES_DIR / filename).read_text()
-    assert "def _compute_losses_impl(" in src, (
-        f"{filename}: missing _compute_losses_impl"
-    )
-    assert "input_batch:" in src and "target_batch:" in src and "epoch:" in src, (
+    planned = "def _plan_step(" in src or "def _step_inputs(" in src
+    assert planned or "def _compute_losses_impl(" in src, f"{filename}: missing its step"
+    assert planned or all(a in src for a in ("input_batch:", "target_batch:", "epoch:")), (
         f"F6 regression: {filename} reverted to the legacy "
         f"``def _compute_losses_impl(self, batch, *args, **kwargs)`` "
         f"signature. The canonical signature is "
@@ -168,9 +167,9 @@ def test_f6_refactored_strategy_does_not_use_legacy_batch_positional(filename: s
 
 
 def test_f6_round_6_queue_resolved() -> None:
-    """Round 6 is resolved: scas left the list when it stopped reading a legacy batch."""
-    assert len(F6_REFACTORED) == 13, (
-        f"Expected 13 refactored strategies (2 round-5 + 11 round-6), "
+    """Round 6 is resolved: scas and low_rank_sparse left the list; neither reads a legacy batch."""
+    assert len(F6_REFACTORED) == 12, (
+        f"Expected 12 refactored strategies (2 round-5 + 10 round-6), "
         f"got {len(F6_REFACTORED)}. Update F6_REFACTORED."
     )
     assert "jepa_strategy.py" in F6_QUEUED_FOR_ROUND_7_PLUS, (

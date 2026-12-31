@@ -326,8 +326,9 @@ def test_the_first_completed_epoch_enforces_the_declared_budget_once(monkeypatch
     seen: list[tuple] = []
     monkeypatch.setattr(lifecycle, "enforce_after_epoch0", lambda gb, dev: seen.append((gb, dev)))
     spy = _SpyStrategy()
-    spy.device = "cpu"
-    spy.capabilities = SimpleNamespace(compute_budget=SimpleNamespace(peak_memory_gb=8.0))
+    memory = SimpleNamespace(peak_budget_gb=8.0)
+    config = SimpleNamespace(optimization=SimpleNamespace(memory=memory))
+    vars(spy).update(device="cpu", config=config)
     driver = StrategyEpochHookDriver(spy)
     _drive(driver, steps=12, loader_len=4)
     assert seen == [(8.0, "cpu")]

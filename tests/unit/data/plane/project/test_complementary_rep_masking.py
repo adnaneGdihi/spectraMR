@@ -6,6 +6,7 @@ mode relations, fixed across passes and modes; refusals and history."""
 from __future__ import annotations
 
 import pickle
+from typing import Any, cast
 
 import pytest
 import torch
@@ -86,7 +87,7 @@ def _run(entries, slices=(0, 1), **kw):
     args = {k: kw[k] for k in ("acceleration", "center_fraction", "mode", "seed")}
     draws = _draws(entries, slices, **args, out=None if lines else want)
     got = native.plane_stage_apply(
-        P.ComplementaryRepMasking(**kw),
+        P.ComplementaryRepMasking(**kw),  # ty: ignore[invalid-argument-type]
         build(T, entries),
         None,
         {"ComplementaryRepMasking": {"draws": draws}},
@@ -136,7 +137,7 @@ def test_a_slice_record_draws_with_its_slice_index():
 def _native(entries, pass_index=0, **kw):
     kw = {"acceleration": 4.0, "center_fraction": 0.125} | kw
     with T.draw_scope("s", pass_index=pass_index, seed=1):
-        return P.ComplementaryRepMasking(**kw)(build(T, entries))
+        return P.ComplementaryRepMasking(**kw)(build(T, entries))  # ty: ignore[invalid-argument-type]
 
 
 def test_native_lines_keep_the_budget_and_acs_and_are_fixed_across_passes_and_modes():
@@ -216,12 +217,80 @@ def test_equispaced_refuses_what_it_cannot_sample():
         _native(e, mode="same", pattern="equispaced")
 
 
+_PF: dict[str, Any] = {"mode": "same", "acceleration": 1.0, "center_fraction": 0.094}
+
+
+def _block(fraction=0.75, side="positive"):
+    return {"name": "partial_fourier", "fraction": fraction, "side": side}
+
+
+@pytest.mark.parametrize(
+    ("side", "fraction", "lines"),
+    [("positive", 0.75, range(79, 225)), ("negative", 0.75, range(30, 176)),
+     ("positive", 0.625, range(103, 225))],
+)  # fmt: skip
+def test_partial_fourier_keeps_one_run_of_the_acquired_lines(side, fraction, lines):
+    e = _entries(h=8, w=256, depth=1)
+    window = range(30, 225)  # M4Raw T1/T2, centre line 128
+    e["input"][1][:, :, [c for c in range(256) if c not in window]] = 0
+    out = _native(e, **_PF, pattern=_block(fraction, side))
+    mask = out["mask"].data[0, :, :, 0]
+    assert torch.equal(mask, mask[:1].expand_as(mask))
+    assert mask[0].nonzero().flatten().tolist() == list(lines)
+    assert out["realised_acceleration"].item() == pytest.approx(195 / len(lines))
+    assert torch.equal(out["input"].data, e["input"][1] * out["mask"].data)
+
+
+def test_partial_fourier_masks_the_measured_repetition_and_not_its_reference():
+    e = _entries(h=8, w=256, depth=1)
+    e["input"][1][..., :30, :] = 0
+    e["input"][1][..., 225:, :] = 0
+    reference = torch.ones_like(e["input"][1])  # M4Raw's repetition average, on every line
+    e["kspace"] = ("scalar", reference.clone())
+    e["measured_kspace"] = ("scalar", e["input"][1].clone())
+    out = _native(e, **_PF, pattern=_block())
+    assert out["mask"].data[0, 0, :, 0].nonzero().flatten().tolist() == list(range(79, 225))
+    assert torch.equal(out["input"].data, e["input"][1] * out["mask"].data)
+    assert torch.equal(out["measured_kspace"].data, out["input"].data)
+    assert torch.equal(out["kspace"].data, reference)
+
+
+def test_partial_fourier_refuses_what_it_cannot_sample():
+    for kw, said in (
+        ({"pattern": "partial_fourier"}, "the block"),
+        ({"pattern": {"name": "partial_fourier", "fraction": 0.75}}, "side"),
+        ({"pattern": {**_block(), "name": "equispaced"}}, "only partial_fourier takes a block"),
+        ({"pattern": _block(0.4)}, "0.5"),
+        ({"pattern": _block(1.0)}, "leaves no line out"),
+        ({"pattern": _block(side="left")}, "left"),
+        ({"pattern": _block(), "acceleration": 2.0}, "acceleration 1"),
+        ({"pattern": _block(), "mode": "independent"}, "no second draw"),
+    ):
+        with pytest.raises(ValueError, match=said):
+            P.ComplementaryRepMasking(**cast(dict[str, Any], {**_PF, **kw}))
+
+
+def test_a_library_that_does_not_read_the_block_is_refused_by_name(monkeypatch):
+    """Planted: an older build takes any block in its check and fails on it in the loader."""
+    from types import SimpleNamespace
+
+    from spectramr.core.native_extension import installed_solvers
+    from spectramr.data.plane.project import complementary_rep_masking as module
+
+    older = SimpleNamespace(plane_project_check=lambda *_: None)
+    monkeypatch.setattr(module, "native", older)
+    with pytest.raises(ValueError, match=r"partial_fourier.*needs a newer build") as refused:
+        P.ComplementaryRepMasking(**_PF, pattern=_block())
+    assert installed_solvers() in str(refused.value)
+    P.ComplementaryRepMasking(**_PF, pattern="equispaced")  # a name is not asked about
+
+
 def test_refusals_are_the_owners():
     for kw in ({"mode": "x"}, {"acceleration": 0.5}, {"center_fraction": 1.0}, {"pattern": "nope"}):
         with pytest.raises((ValueError, KeyError)) as want:
             owner.ComplementaryRepMasking(**kw)
         with pytest.raises(want.type) as got:
-            P.ComplementaryRepMasking(**kw)
+            P.ComplementaryRepMasking(**kw)  # ty: ignore[invalid-argument-type]
         assert str(got.value) == str(want.value)
     no_id = _entries()
     del no_id["file_id"]

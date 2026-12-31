@@ -269,7 +269,6 @@ def settings(tmp_path) -> TrainingSettings:
         logging:
           sinks:
             dir: /tmp/logs
-          tensorboard_enabled: false
 
         data:
           dataset_type: synthetic
@@ -359,7 +358,7 @@ def test_the_digital_twin_flag_reaches_both_chains(tmp_path) -> None:
         model: {model_type: standard_unet, in_channels: 1, out_channels: 1}
         training: {training_mode: reconstruction, epochs: 1}
         optimization: {optimizer: {type: adam, learning_rate: 0.001}}
-        logging: {sinks: {dir: /tmp/logs}, tensorboard_enabled: false}
+        logging: {sinks: {dir: /tmp/logs}}
         physics:
           field_strength: 0.3
           digital_twin: {apply_as_transform: true}
@@ -476,7 +475,6 @@ def _oracle_settings(tmp_path) -> TrainingSettings:
         logging:
           sinks:
             dir: /tmp/logs
-          tensorboard_enabled: false
         data:
           dataset_type: oracle_bssfp
           oracle_bssfp: {enabled: true, b0_map: /tmp/b0.nii}
@@ -539,7 +537,7 @@ def test_validation_loader_uses_no_worker_fanout(tmp_path) -> None:
         model: {{model_type: standard_unet, in_channels: 1, out_channels: 1}}
         training: {{training_mode: reconstruction, epochs: 1}}
         optimization: {{optimizer: {{type: adam, learning_rate: 0.001}}}}
-        logging: {{sinks: {{dir: /tmp/logs}}, tensorboard_enabled: false}}
+        logging: {{sinks: {{dir: /tmp/logs}}}}
         data:
           dataset_type: nifti_paired
           source:
@@ -604,7 +602,7 @@ def test_full_sampler_bypasses_tio_queue_for_training(tmp_path) -> None:
         model: {{model_type: standard_unet, in_channels: 1, out_channels: 1}}
         training: {{training_mode: reconstruction, epochs: 1}}
         optimization: {{optimizer: {{type: adam, learning_rate: 0.001}}}}
-        logging: {{sinks: {{dir: /tmp/logs}}, tensorboard_enabled: false}}
+        logging: {{sinks: {{dir: /tmp/logs}}}}
         data:
           dataset_type: nifti_paired
           source:
@@ -1395,7 +1393,7 @@ def _build_default_loaders(
         model: {{model_type: standard_unet, in_channels: 1, out_channels: 1}}
         training: {{training_mode: reconstruction, epochs: 1}}
         optimization: {{optimizer: {{type: adam, learning_rate: 0.001}}}}
-        logging: {{sinks: {{dir: /tmp/logs}}, tensorboard_enabled: false}}
+        logging: {{sinks: {{dir: /tmp/logs}}}}
         data:
           dataset_type: nifti_paired
           source:
@@ -1578,7 +1576,7 @@ def test_train_loaders_collate_with_the_train_role(tmp_path, branch, declared) -
         model: {model_type: standard_unet, in_channels: 1, out_channels: 1}
         training: {training_mode: reconstruction, epochs: 1}
         optimization: {optimizer: {type: adam, learning_rate: 0.001}}
-        logging: {sinks: {dir: /tmp/logs}, tensorboard_enabled: false}
+        logging: {sinks: {dir: /tmp/logs}}
         data:
         """)
         + textwrap.indent(textwrap.dedent(data), "  ")
@@ -1705,7 +1703,7 @@ def test_a_one_sided_build_splits_identically_and_builds_one_side(tmp_path, flag
         model: {{model_type: standard_unet, in_channels: 1, out_channels: 1}}
         training: {{training_mode: reconstruction, epochs: 1}}
         optimization: {{optimizer: {{type: adam, learning_rate: 0.001}}}}
-        logging: {{sinks: {{dir: /tmp/logs}}, tensorboard_enabled: false}}
+        logging: {{sinks: {{dir: /tmp/logs}}}}
         data:
           dataset_type: nifti_paired
           source:

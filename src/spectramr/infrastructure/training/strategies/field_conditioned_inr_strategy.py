@@ -6,8 +6,7 @@ is resolution-free; the field FiLM-modulates the render so the same anatomy maps
 requested field. ``use_field_conditioning=False`` passes a constant (zero) field — the
 one-knob ablation isolating the value of conditioning.
 
-Pure helper :func:`compute_field_conditioned_inr_loss` holds the testable loss math;
-the strategy wires it to ``self.env.generator`` and the mrixfields batch.
+The objective is the L1 of that render against the target.
 """
 
 from __future__ import annotations
@@ -16,8 +15,11 @@ from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+
+from .engine import Prediction, PreparedInputs
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
 from .reconstruction import ReconstructionTrainingStrategy
 
 
@@ -35,30 +37,7 @@ def _render(
     return model(x, field_strength=fs, contrast_id=contrast_id)
 
 
-def compute_field_conditioned_inr_loss(
-    model: Any,
-    batch: dict[str, Any],
-    *,
-    use_field_conditioning: bool = True,
-    lambda_l1: float = 1.0,
-) -> dict[str, torch.Tensor]:
-    """L1 reconstruction of the high-field target from the source via the field-INR."""
-    x = batch["input"]
-    y = batch["target"]
-    b_t = batch["field_strength_target"]
-    pred = _render(model, x, b_t, use_field_conditioning, batch.get("contrast_id"))
-    loss_l1 = F.l1_loss(pred, y)
-    total = lambda_l1 * loss_l1
-    return {
-        "loss_total": total,
-        "loss_l1": loss_l1,
-        # Grad-carrying pair for the loss-SSOT seam (popped in _compute_losses_impl).
-        "prediction": pred,
-        "target_image": y,
-    }
-
-
-class FieldConditionedINRStrategy(ReconstructionTrainingStrategy):
+class FieldConditionedINRStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train a field-conditioned SIREN INR for cross-field SR (B-2.8)."""
 
     reads_raw_batch_target = True
@@ -67,7 +46,7 @@ class FieldConditionedINRStrategy(ReconstructionTrainingStrategy):
         ReconstructionTrainingStrategy.capabilities, paradigm="field_conditioned_inr", workflows=None
     )
 
-    #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
+    #: The step engine folds the other declared image entries.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1"})
     folds_image_losses: ClassVar[bool | None] = True
 
@@ -79,44 +58,29 @@ class FieldConditionedINRStrategy(ReconstructionTrainingStrategy):
         self._inr_use_field = (
             bool(getattr(cfg, "use_field_conditioning", True)) if cfg is not None else True
         )
-        self._inr_lambda_l1 = self._declared_inline_l1_weight()
+        lambda_l1 = self._declared_inline_l1_weight()
         if getattr(self, "logging_service", None):
             self.logging_service.log_info(
                 f"FieldConditionedINRStrategy: use_field_conditioning="
-                f"{self._inr_use_field} lambda_l1={self._inr_lambda_l1}"
+                f"{self._inr_use_field} lambda_l1={lambda_l1}"
             )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "FieldConditionedINRStrategy requires a mapping batch (dict/TrainingBatch) from the "
-                f"mrixfields dataset; got {type(batch)!r}."
-            )
-        out = compute_field_conditioned_inr_loss(
-            self.env.generator,
-            batch,
-            use_field_conditioning=getattr(self, "_inr_use_field", True),
-            lambda_l1=self._live_loss_weight("l1"),
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
+        return PreparedInputs(
+            model_input=batch["input"],
+            forward_kwargs={
+                "b_t": batch["field_strength_target"],
+                "use_field_conditioning": self._inr_use_field,
+                "contrast_id": batch.get("contrast_id"),
+            },
+            batch_context={"target": batch["target"]},
         )
-        # Loss-SSOT seam: fold declarative image losses (tv/log_spectral) onto the inline
-        # objective; the inline l1 is skipped by the seam (no double-count). Here the folded
-        # terms SUPPRESS the SIREN's over-textured stipple rather than sharpen (Regime-2).
-        pred = out.pop("prediction", None)
-        target_image = out.pop("target_image", None)
-        if pred is not None and target_image is not None:
-            aux = self._apply_builder_image_losses(pred, target_image, out)
-            if aux is not None:
-                out["loss_total"] = out["loss_total"] + aux
-            self._last_prediction = pred
-            self._last_target = target_image
-        return out
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        return Prediction(
+            output=_render(self.env.generator, prepared.model_input, **prepared.forward_kwargs)
+        )
 
     def validation_step(
         self,

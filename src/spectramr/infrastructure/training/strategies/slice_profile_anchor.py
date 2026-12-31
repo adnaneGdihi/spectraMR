@@ -10,13 +10,13 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 
 from spectramr.data.batch_types import read_batch_field
 from spectramr.data.subject_keys import (
     SLICE_PROFILE_RATIO_KEY,
     SLICE_PROFILE_Z_AXIS_KEY,
 )
+from spectramr.models.losses.elementary import shared_loss
 
 __all__ = ["SliceProfileStamp", "read_slice_profile_stamp", "replicated_stack_anchor"]
 
@@ -91,4 +91,4 @@ def replicated_stack_anchor(
         return t.gather(-1, idx.view(*view, -1).expand(*t.shape[:-1], idx.shape[-1]))
 
     pooled = take(hi, win).unflatten(-1, (n_blocks, r)).mean(-1)
-    return F.mse_loss(pooled, take(lo, starts))
+    return shared_loss("l2")(pooled, take(lo, starts))

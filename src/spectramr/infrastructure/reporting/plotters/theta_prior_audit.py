@@ -22,6 +22,7 @@ import pandas as pd
 from spectramr.config.schemas.theta_prior import ThetaPriorConfig
 from spectramr.infrastructure.physics.digital_twin.theta_log import THETA_LOG_NAME
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.palette import SECOND, SERIES
 from spectramr.infrastructure.reporting.style import column_width, save_figure, use_default_style
 
 __all__ = ["THETA_AUDIT_FIGURE", "audit_axes", "load_prior", "load_records", "make"]
@@ -113,19 +114,19 @@ def make(
         total = max(observed.sum() + body["outside"], 1.0)
         centres = 0.5 * (edges[:-1] + edges[1:])
         width = np.diff(edges)
-        ax.bar(centres, observed / total, width=width, color="#4C78A8", alpha=0.7, label="drawn")
+        ax.bar(centres, observed / total, width=width, color=SERIES, alpha=0.7, label="drawn")
         ax.step(
             edges,
             np.append(expected, expected[-1]) / total,
             where="post",
-            color="#E45756",
+            color=SECOND,
             lw=1.0,
             label="declared prior",
         )
-        ax.set_title(f"{name}: TV {body['tv']:.3f}, outside {body['outside']}", fontsize=6)
+        ax.set_title(f"{name}: TV {body['tv']:.3f}, outside {body['outside']}")
         ax.set_xlabel("multiplier")
         ax.set_ylabel("share of draws")
-        ax.legend(loc="best", fontsize=5)
+        ax.legend(loc="best")
     for ax in list(axes.flat)[len(audit) :]:
         ax.set_visible(False)
     fig.tight_layout()

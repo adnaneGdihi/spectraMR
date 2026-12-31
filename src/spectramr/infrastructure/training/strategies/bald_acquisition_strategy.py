@@ -13,6 +13,7 @@ learning-based sampling optimization" (2020).
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
@@ -21,9 +22,11 @@ from spectramr.config.schemas.enums import LifecycleStage, Regime, Task
 from spectramr.core.rank_select import topk
 from spectramr.infrastructure.builders.leaf.adapter_builders import declared_chain_domain
 from spectramr.infrastructure.physics.fft_ops import fft2c
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.utils.domain_inference import loader_serves_kspace
 from spectramr.models.capabilities import StrategyCapabilities
 
+from .engine import LossTerm
 from .line_undersampling import undersample_lines
 from .mixins.metrics_mixin import validation_prepared_input
 from .reconstruction import ReconstructionTrainingStrategy
@@ -200,20 +203,14 @@ class BALDAcquisitionStrategy(ReconstructionTrainingStrategy):
             self._acquired_mask = self._initialize_seed_mask(image.shape[-1])
         return undersample_lines(image, self._acquired_mask)
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
+    def _plan_step(
+        self, step: TrainingStepInput
+    ) -> tuple[TrainingStepInput, tuple[LossTerm, ...]]:
         # val_loss re-runs this under no_grad; acquiring there would grade another mask
         # than the metrics.
         if torch.is_grad_enabled():
-            self._maybe_acquire_lines(input_batch)
-        return super()._compute_losses_impl(
-            input_batch=self._masked(input_batch), target_batch=target_batch, epoch=epoch, **kwargs
-        )
+            self._maybe_acquire_lines(step.input_batch)
+        return super()._plan_step(replace(step, input_batch=self._masked(step.input_batch)))
 
     def _prepare_validation_data(
         self, batch: Any, input_batch: Any, target_batch: Any, batch_data: Any

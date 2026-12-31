@@ -6,7 +6,7 @@ import argparse
 import logging
 from pathlib import Path
 
-from spectramr.cli.campaign_infer import _slurm
+from spectramr.cli.commands._shared import parse_slurm_overrides
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +66,7 @@ def campaign_profile(args: argparse.Namespace) -> int:
             profile_args=profile_args,
             dry_run=args.dry_run,
             concurrency=args.concurrency,
-            slurm_overrides=_slurm(args),
+            slurm_overrides=parse_slurm_overrides(args),
         )
     except (ValueError, FileNotFoundError, OSError, RuntimeError) as exc:
         logger.error("campaign profile failed: %s", exc)

@@ -35,6 +35,13 @@ from spectramr.data.readers.native_support import (
     _record,
     _simpleitk_layout,
 )
+from spectramr.data.readers.native_vendor import (
+    read_bruker,
+    read_bruker_2dseq,
+    read_ge,
+    read_parrec,
+    read_philips,
+)
 from spectramr.data.readers.registry import RawRecord, Selector, as_tensor, reject_out
 
 #: The levels a native format may declare; the vocabulary is ``core.equivalence``'s.
@@ -53,12 +60,13 @@ def read_nifti(path: Path, selector: Selector, out: Tensor | None) -> RawRecord:
 
 
 def read_dicom(path: Path, selector: Selector, out: Tensor | None) -> RawRecord:
-    """A DICOM file or series; ``selector.float_dtype`` returns every sample in that float."""
-    native, float_dtype = _native(), selector.float_dtype
+    """A DICOM file or series; ``selector.float_dtype`` returns every sample in that float and
+    ``selector.key`` names one volume of a folder that holds several (``dicom_volumes``)."""
+    native, args = _native(), (_index(selector), selector.float_dtype, False, True, selector.key)
     if out is not None:
-        meta = _call(native.read_dicom_into, path, out.numpy(), _index(selector), float_dtype)
+        meta = _call(native.read_dicom_into, path, out.numpy(), *args)
         return _record("dicom", None, meta, out)
-    array, meta = _call(native.read_dicom, path, _index(selector), float_dtype)
+    array, meta = _call(native.read_dicom, path, *args)
     return _record("dicom", array, meta, None)
 
 
@@ -189,8 +197,9 @@ def read_pt(path: Path, selector: Selector, out: Tensor | None) -> RawRecord:
 #: probes: ``.pt`` entries, FreeSurfer, GIFTI and CIFTI surface files and the NEX shift store.
 #: ``test_every_native_call_is_declared`` scans ``src`` for a call named in no guard.
 DIRECT_SYMBOLS: tuple[str, ...] = (
-    "list_pt", "map_pt", "map_pt_dict", "read_cifti", "read_gifti", "read_morph_data",
-    "read_pt_dict", "read_pt_meta", "read_shift_groups", "write_shift_groups",
+    "list_dicom", "list_pt", "map_pt", "map_pt_dict", "read_cifti", "read_dicom_volumes",
+    "read_gifti", "read_morph_data", "read_pt_dict", "read_pt_meta", "read_shift_groups",
+    "write_shift_groups",
 )  # fmt: skip
 
 
@@ -250,6 +259,12 @@ NATIVE_FORMATS_TABLE: dict[str, NativeFormat] = {
     # A 4-D (DWI) file is (list, z, y, x) here; SimpleITK puts the list axis last.
     "nrrd": NativeFormat(read_nrrd, "bitwise", "core/nrrd.rs"),
     "gipl": NativeFormat(read_gipl, "bitwise", "core/gipl.rs"),
+    # Raw files as stored, tested on synthetic files only: no vendor library here to compare with.
+    "bruker": NativeFormat(read_bruker, "differs", "core/bruker.rs"),
+    "bruker_2dseq": NativeFormat(read_bruker_2dseq, "differs", "core/bruker_image.rs"),
+    "philips": NativeFormat(read_philips, "differs", "core/philips.rs"),
+    "parrec": NativeFormat(read_parrec, "differs", "core/parrec.rs"),
+    "ge": NativeFormat(read_ge, "differs", "core/ge.rs"),
 }
 
 #: Reader name -> native adapter, derived from the table.

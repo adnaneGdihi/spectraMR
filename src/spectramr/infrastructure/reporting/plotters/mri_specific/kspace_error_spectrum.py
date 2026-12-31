@@ -14,9 +14,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from spectramr.infrastructure.reporting.legend import arm_palette, sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
 from spectramr.infrastructure.reporting.style import (
-    colour_for,
     column_width,
     save_figure,
     use_default_style,
@@ -61,16 +61,21 @@ def make(
         return None
     use_default_style()
     fig, ax = plt.subplots(figsize=(column_width("single"), column_width("single") * 0.75))
-    for i, case in enumerate(cases):
+    # stored cases beyond best/median/worst all carry the rank "case"
+    ranks = [str(case.get("rank", "case")) for case in cases]
+    labels = [f"case {i + 1}" if rank == "case" else rank for i, rank in enumerate(ranks)]
+    colours = arm_palette(labels)
+    for case, label in zip(cases, labels, strict=True):
         err = np.abs(_fft_mag(case["prediction"]) - _fft_mag(case["target"]))
         freq, radial = _radial_profile(err)
         ax.plot(
             freq,
             radial + 1e-8,
-            color=colour_for(case.get("rank", str(i)), i),
-            label=case.get("rank", f"case {i}"),
+            color=colours[label],
+            label=label,
         )
     ax.set_yscale("log")
+    sparse_ticks(ax)
     ax.set_xlabel("normalised spatial frequency")
     ax.set_ylabel("mean |Δ k-space|")
     if len(cases) > 1:

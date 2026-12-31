@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+from spectramr.config.schemas.early_stopping import EarlyStoppingConfigSchema
 from spectramr.infrastructure.checkpointing import store
 from spectramr.infrastructure.checkpointing.layout import CheckpointLayout
 from spectramr.infrastructure.checkpointing.resume import resume
@@ -41,7 +42,9 @@ def _strategy(
         s.multi_stages[name].requires_grad_(False)
     s._stage_optimizers = {"b": torch.optim.Adam(s.multi_stages["b"].parameters(), lr=1e-2)}
     s._finetune_epoch = 2
-    s._stage_early_stopping = {"a": SimpleNamespace(enabled=True, patience=1, metric="val_a_l1")}
+    s._stage_early_stopping = {
+        "a": EarlyStoppingConfigSchema(enabled=True, patience=1, metric="val_a_l1")
+    }
     s._es_unresolved_monitors = set()
     s._trainable_params = s._collect_trainable_params()
     s._register_global_params()

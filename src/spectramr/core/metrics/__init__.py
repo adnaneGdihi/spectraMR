@@ -19,6 +19,8 @@ import logging
 import pkgutil
 import sys
 
+from spectramr.core.gc_pause import gc_paused
+
 logger = logging.getLogger(__name__)
 
 #: Walked metric modules that were skipped because a *third-party* optional
@@ -87,6 +89,7 @@ def _on_walk_package_error(package_name: str) -> None:
     _record_or_raise_walk_import_error(package_name, exc)
 
 
+@gc_paused()
 def _discover_and_import_metric_modules() -> None:
     """Import every metric submodule so each ``@register_metric`` fires.
 

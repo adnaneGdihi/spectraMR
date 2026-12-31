@@ -231,6 +231,7 @@ class TrainingStrategyFactory:
         "masked": "spectramr.infrastructure.training.strategies.masked_strategy.MaskedPretrainingStrategy",
         "padnet": "spectramr.infrastructure.training.strategies.padnet_strategy.PaDNetTrainingStrategy",
         "graph_cold_diffusion": "spectramr.infrastructure.training.strategies.graph_cold_diffusion_strategy.GraphColdDiffusionStrategy",
+        "segmentation": "spectramr.infrastructure.training.strategies.segmentation_strategy.SegmentationStrategy",
         "b0_mapping": "spectramr.infrastructure.training.strategies.b0_mapping_strategy.B0MappingStrategy",
         # [Proposal 1] Lie-algebraic BCH effective-generator identification of
         # the composite degradation operator. See docs/strategies_reference.rst.
@@ -242,6 +243,7 @@ class TrainingStrategyFactory:
         # M4 DL-BAE — dispersion-latent Bloch autoencoder.
         "dispersion_bloch_ae": "spectramr.infrastructure.training.strategies.dispersion_bloch_ae_strategy.DispersionBlochAEStrategy",
         "rectified_flow": "spectramr.infrastructure.training.strategies.rectified_flow_strategy.RectifiedFlowStrategy",
+        "slice_to_volume_flow": "spectramr.infrastructure.training.strategies.slice_to_volume_flow_strategy.SliceToVolumeFlowStrategy",
         "flow_matching": "spectramr.infrastructure.training.strategies.flow_matching_strategy.FlowMatchingStrategy",
         # Phase-3 (2026-05-22) re-implemented deleted models:
         # `generative` drives maximum-likelihood training for the
@@ -364,6 +366,7 @@ class TrainingStrategyFactory:
         "loupe": "spectramr.infrastructure.training.strategies.loupe_strategy.LOUPEStrategy",
         "pilot": "spectramr.infrastructure.training.strategies.pilot_strategy.PILOTStrategy",
         "bald": "spectramr.infrastructure.training.strategies.bald_acquisition_strategy.BALDAcquisitionStrategy",
+        "scan_world": "spectramr.infrastructure.training.strategies.scan_world_strategy.ScanWorldStrategy",
         "multi_param_mapping": "spectramr.infrastructure.training.strategies.multi_param_mapping_strategy.OneShotMultiParameterStrategy",
         "multi_contrast_contrastive": "spectramr.infrastructure.training.strategies.multi_contrast_contrastive_strategy.MultiContrastContrastiveStrategy",
         "edm": "spectramr.infrastructure.training.strategies.edm_training_strategy.EDMTrainingStrategy",
@@ -393,6 +396,7 @@ class TrainingStrategyFactory:
         "phase_contrast_flow": "spectramr.infrastructure.training.strategies.phase_contrast_flow_strategy.PhaseContrastFlowStrategy",
         "phase_contrast_recon": "spectramr.infrastructure.training.strategies.phase_contrast_recon_strategy.PhaseContrastReconStrategy",
         "noncartesian_recon": "spectramr.infrastructure.training.strategies.noncartesian_recon_strategy.NonCartesianReconStrategy",
+        "solver_items": "spectramr.infrastructure.training.strategies.solver_items_strategy.SolverItemsStrategy",
         "perfusion_kinetic": "spectramr.infrastructure.training.strategies.perfusion_kinetic_strategy.PerfusionKineticMappingStrategy",
         "mrs_quantification": "spectramr.infrastructure.training.strategies.mrs_quantification_strategy.MRSQuantificationStrategy",
         "qsm_pipeline": "spectramr.infrastructure.training.strategies.qsm_pipeline_strategy.QSMPipelineStrategy",

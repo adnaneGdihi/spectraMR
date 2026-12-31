@@ -172,8 +172,8 @@ def test_a_complex_nifti_is_refused_by_name_not_cast_to_its_real_part(tmp_path):
 @pytest.mark.differential
 @pytest.mark.parametrize("mode", MODES)
 def test_dicom_directories_are_read_as_dicom_series_reads_them(tmp_path, monkeypatch, mode):
-    """The maps are ``dicom_series``' read; that is the owner's native route except a rescaled
-    series under ``header``, which ``dicom_series`` holds float64 (declared move, M9b)."""
+    """The maps are ``dicom_series``' read, (1, x, y, z); a rescaled series under ``header`` is
+    float64, as ``dicom_series`` holds it."""
     require_pydicom()
     from spectramr_io.testing.dicom import ds, write_series
 
@@ -186,12 +186,15 @@ def test_dicom_directories_are_read_as_dicom_series_reads_them(tmp_path, monkeyp
     configure_precision(PrecisionPlan(mode=mode))
     try:
         want, got = _pair(index, _config(maps=("t1",)))
+        owned = want[0]
         if mode != "header":
-            _same(want, got, 0)
+            # The owner served (1, slice, row, column); the plane serves (1, x, y, z).
+            for key in ("input", "t1"):
+                assert torch.equal(got[0][key].data, owned[key].data.permute(0, 3, 2, 1)), key
         t1 = got[0]["t1"].data
         assert torch.equal(t1, _native_image("dicom", str(dirs[2])))
         if mode == "header":
-            assert (t1.dtype, want[0]["t1"].data.dtype) == (torch.float64, torch.float32)
+            assert (t1.dtype, owned["t1"].data.dtype) == (torch.float64, torch.float32)
     finally:
         configure_precision(PrecisionPlan())
 

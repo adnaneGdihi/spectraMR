@@ -596,6 +596,9 @@ class DiffusionSRGenerator(nn.Module):
     conditioned on low-resolution inputs.
     """
 
+    #: ``generate`` skips the encoder and upsampler that ``forward`` trains, and reads x0 as noise.
+    needs_pixel_chain = True
+
     def __init__(
         self,
         in_channels: int = 3,
@@ -614,8 +617,9 @@ class DiffusionSRGenerator(nn.Module):
         self.num_inference_steps = 50
 
         # U-Net for diffusion
+        # It denoises the upsampler's output, which has the output's channels.
         unet = DiffusionUNet(
-            in_channels=in_channels,
+            in_channels=out_channels,
             out_channels=out_channels,
             base_channels=base_channels,
             time_emb_dim=time_embedding_dim,
@@ -844,26 +848,3 @@ class DiffusionSRGenerator(nn.Module):
             device = x_start.device
             t = torch.randint(0, self.diffusion.timesteps, (x_start.shape[0],), device=device)
         return self.diffusion.q_sample(x_start, t, noise)
-
-
-def create_diffusion_sr_generator(
-    in_channels: int = 3,
-    out_channels: int = 3,
-    scale_factor: int = 1,
-) -> DiffusionSRGenerator:
-    """Create a diffusion-based super-resolution generator.
-
-    Args:
-        in_channels: Number of input channels
-        out_channels: Number of output channels
-        scale_factor: Super-resolution scale factor
-
-    Returns:
-        DiffusionSRGenerator instance
-
-    """
-    return DiffusionSRGenerator(
-        in_channels=in_channels,
-        out_channels=out_channels,
-        scale_factor=scale_factor,
-    )

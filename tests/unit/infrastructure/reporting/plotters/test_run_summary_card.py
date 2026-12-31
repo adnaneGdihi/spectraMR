@@ -40,3 +40,28 @@ def test_card_returns_none_without_summary_rows(tmp_path):
 
 def test_card_total_on_empty_frame(tmp_path):
     assert run_summary_card.make(pd.DataFrame(), tmp_path / "card.pdf") is None
+
+
+def _capture(monkeypatch, module, name="save_figure"):
+    figs = []
+    real = getattr(module, name)
+    monkeypatch.setattr(module, name, lambda fig, *a, **k: (figs.append(fig), real(fig, *a, **k))[1])
+    return figs
+
+
+def test_each_arm_gets_its_own_value_column(tmp_path, monkeypatch):
+    figs = _capture(monkeypatch, run_summary_card)
+    df = pd.DataFrame(
+        {"run_id": a, "method": a, "metric": m, "value": v + i, "split": s, "step": st}
+        for i, a in enumerate(["arm_a", "arm_b"])
+        for m, v, s, st in [
+            ("params_m", 1.0, "run", None),
+            ("val_psnr", 30.0, "val", 10),
+            ("val_psnr_8x", 25.0, "val", 10),
+            ("val_loss_nonfinite", 7.0, "val", 10),
+        ]
+    )
+    run_summary_card.make(df, tmp_path / "c.pdf", formats=("pdf",), dpi=72)
+    texts = [t.get_text() for ax in figs[0].axes for t in ax.texts]
+    assert {"arm a", "arm b", "1.00", "2.00", "30", "31"} <= set(texts)
+    assert texts.count("PSNR (dB)") == 1 and not any("nonfinite" in t for t in texts)

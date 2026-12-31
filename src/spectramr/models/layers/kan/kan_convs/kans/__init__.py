@@ -10,15 +10,11 @@ from .kan import (
     ReLUKAN,
     WavKAN,
     mlp_bottleneck_kagn,
-    mlp_fastkan,
     mlp_kabn,
     mlp_kacn,
-    mlp_kagn,
     mlp_kajn,
     mlp_kaln,
-    mlp_kan,
     mlp_relukan,
-    mlp_wav_kan,
 )
 from .layers import (
     BernsteinKANLayer,
@@ -47,12 +43,8 @@ __all__ = [
     "ReLUKAN",
     "BottleNeckKAGN",
     # MLP functions
-    "mlp_kan",
-    "mlp_fastkan",
     "mlp_kacn",
-    "mlp_kagn",
     "mlp_kaln",
-    "mlp_wav_kan",
     "mlp_kajn",
     "mlp_kabn",
     "mlp_relukan",

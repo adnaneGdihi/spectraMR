@@ -171,7 +171,10 @@ class MetricsConfigSchema(BaseModel):
     )
     compute_advanced_metrics: bool = Field(
         default=True,
-        description="Compute advanced medical metrics (VIF, FSIM, GMSD, etc.)",
+        description=(
+            "Legacy switch that selects no metric: nothing is computed for it, on or off. "
+            "Name the metrics you want in metrics.compute."
+        ),
     )
 
     # ==================== QUALITY METRICS ====================
@@ -474,10 +477,7 @@ class MetricsConfigSchema(BaseModel):
         default=1000,
         ge=1,
         description=(
-            "NOT READ. 855 arms set this, and nothing consults it: the only "
-            "mention is a same-named PARAMETER of "
-            "`IterationCounterService.should_compute_metrics`, which is called "
-            "solely from tests. The throttle that actually runs is "
+            "NOT READ. 855 arms set this, and nothing consults it. The throttle that actually runs is "
             "`train_metric_interval` below. Wiring this one would change "
             "behaviour for 418 arms (141 of them would get 20x MORE metric "
             "computation), so it is an owner decision, not a fix."
@@ -542,10 +542,8 @@ class MetricsConfigSchema(BaseModel):
     )
 
     # No-reference metric battery (spec §4). ``nr.enabled_metrics`` lists the NR
-    # registry keys to compute at validation time; ``nr`` tunables/asset paths
-    # flow to each metric via MetricContext.nr_params. Read by
-    # MetricsMixin._extract_metrics_from_config and the
-    # ``nr_metric_context_wired`` audit check.
+    # registry keys for the offline battery; its other fields are not read and
+    # refuse non-default values.
     nr: NRMetricConfig = Field(
         default_factory=NRMetricConfig,
         description="No-reference (label-free) metric battery configuration.",

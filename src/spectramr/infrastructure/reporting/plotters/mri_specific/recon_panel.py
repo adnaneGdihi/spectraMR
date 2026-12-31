@@ -19,7 +19,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from spectramr.infrastructure.reporting.legend import collect_handles, sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.palette import REFERENCE, SECOND, SERIES
 from spectramr.infrastructure.reporting.plotters._mosaic import (
     ERROR_CMAP,
     draw_tile,
@@ -53,21 +55,19 @@ def _row_label(case: dict, r: int) -> str:
     return f"{rank}\n{cid}" if rank and rank != "case" else cid
 
 
-def _radial_panel(ax, case: dict, has_input: bool, has_baseline: bool, *, first: bool) -> None:
+def _radial_panel(ax, case: dict, has_input: bool, has_baseline: bool) -> None:
     ref = np.asarray(case["target"]).squeeze()
-    lines = [("prediction", "prediction", "#D55E00")]
+    lines = [("prediction", "prediction", SECOND)]
     if has_baseline:
-        lines.append(("baseline", "baseline", "#0072B2"))
+        lines.append(("baseline", "baseline", SERIES))
     if has_input:
-        lines.append(("input", "input", "#888888"))
+        lines.append(("input", "input", REFERENCE))
     for key, label, colour in lines:
         k, e = radial_error(np.asarray(case[key]).squeeze(), ref)
         ax.semilogy(k[1:], e[1:].clip(min=1e-12), color=colour, linewidth=0.9, label=label)
     ax.set_box_aspect(1)
-    ax.set_xlabel("|k|", fontsize="x-small")
-    ax.tick_params(labelsize=5)
-    if first:
-        ax.legend(frameon=False, fontsize=5, loc="upper right")
+    ax.set_xlabel("|k|", fontsize="small")
+    sparse_ticks(ax, 3)
 
 
 def make(
@@ -117,11 +117,14 @@ def make(
         for c, (img, kw) in enumerate(tiles):
             draw_tile(axes[r][c], img, **kw)
         artist = draw_tile(axes[r][k - 2], err, cmap=ERROR_CMAP, vmax=vmax, box=box)
-        _radial_panel(axes[r][k - 1], case, has_input, has_baseline, first=r == 0)
-        axes[r][0].set_ylabel(_row_label(case, r), fontsize="x-small", rotation=0,
+        _radial_panel(axes[r][k - 1], case, has_input, has_baseline)
+        axes[r][0].set_ylabel(_row_label(case, r), fontsize="small", rotation=0,
                               ha="right", va="center")
     for c, title in enumerate(titles):
-        axes[0][c].set_title(title)
+        axes[0][c].set_title(title, loc="center", fontsize="small", fontweight="normal")
+    handles, labels = collect_handles([axes[0][k - 1]])
+    if len(labels) > 1:
+        fig.legend(handles, labels, loc="outside lower right", ncol=len(labels))
     fig.colorbar(artist, ax=axes[:, k - 2].tolist(), shrink=0.8, pad=0.02,
                  label="|error| / target window")
     if metadata is not None:

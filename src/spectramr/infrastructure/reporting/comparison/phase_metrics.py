@@ -15,6 +15,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from ..legend import reserve_legend_space
 from ..metadata import RunMetadata, stamp_figure, write_sidecar
 from ..style import (
     colour_for,
@@ -55,7 +56,7 @@ def _panel(ax, rows: pd.DataFrame, arms: list[str], colours: dict[str, str]) -> 
                 label=arm if p_i == 0 else None,
             )
     ax.set_xticks(range(len(phases)))
-    ax.set_xticklabels([PHASE_NAMES[p] for p in phases], fontsize="x-small")
+    ax.set_xticklabels([PHASE_NAMES[p] for p in phases], fontsize="small")
 
 
 def _figure(chunk: list[str], table: pd.DataFrame, arms: list[str], colours: dict[str, str]):
@@ -68,7 +69,7 @@ def _figure(chunk: list[str], table: pd.DataFrame, arms: list[str], colours: dic
         ax = axes[i // cols][i % cols]
         _panel(ax, table[table["metric"] == metric], arms, colours)
         ax.set_ylabel(direction_label(metric))
-        ax.set_title(pretty_label(metric), fontsize="x-small", loc="left")
+        ax.set_title(pretty_label(metric), fontsize="small", loc="left")
         if len(chunk) > 1:
             panel_label(ax, panel_letter(i))
     for j in range(len(chunk), rows_n * cols):
@@ -79,9 +80,9 @@ def _figure(chunk: list[str], table: pd.DataFrame, arms: list[str], colours: dic
     fig.suptitle(
         "validation: one pass; training: last rows, inference: cases; bars are one standard "
         "deviation of those rows or cases",
-        fontsize="x-small",
+        fontsize="small",
     )
-    fig.tight_layout(rect=(0, 0.08, 1, 0.95))
+    fig.tight_layout(rect=(0, reserve_legend_space(fig), 1, 1))
     return fig
 
 

@@ -119,6 +119,7 @@ class MetricRoutingHealthChecks:
             unrouted_context_metrics,
             unrouted_output_transform,
         )
+        from spectramr.infrastructure.validation.twin_metric_context import unserved_by_twin
 
         strategy_cls, error = strategy_class_tolerating(config, tolerate=(ConfigurationError,))
         if error is not None:
@@ -138,8 +139,9 @@ class MetricRoutingHealthChecks:
             metrics_compute = getattr(getattr(config, "metrics", None), "compute", None)
             names = declared if from_scoring else list(metrics_compute or [])
         unrouted = sorted(unrouted_context_metrics(strategy_cls, names))
+        unserved = unserved_by_twin(config, strategy_cls, [n for n in names if n not in unrouted])
         transform = unrouted_output_transform(strategy_cls, configured_output_transform(config))
-        if not unrouted and transform is None:
+        if not unrouted and not unserved and transform is None:
             return HealthCheckResult(True, check_name, "no unrouted context metric.", "info")
         from spectramr.core.metrics.registry import MetricsRegistry
 
@@ -148,6 +150,18 @@ class MetricRoutingHealthChecks:
             if from_scoring
             else "metrics.compute (or the compute_* flag selecting it)"
         )
+        if unserved and not unrouted and transform is None:
+            listed = "; ".join(f"{name} (missing {why})" for name, why in sorted(unserved.items()))
+            return HealthCheckResult(
+                False,
+                check_name,
+                f"the items of data.scanner_twin (item: {config.data.scanner_twin.item}) do not "
+                f"serve what the metric(s) {listed} from {source} need; refused before training.",
+                "error",
+                category="metric_context_unrouted",
+                yaml_keys=[source.split(" ")[0], "data.scanner_twin.item"],
+                fix_hint=f"Remove {', '.join(sorted(unserved))} from the arm.",
+            )
         named, routes = [], []
         for name in unrouted:
             needs = ", ".join(sorted(MetricsRegistry.needs(name))) or "a context"

@@ -99,7 +99,7 @@ def test_experiment_command_does_not_use_dead_director():
     # comment is fine — we assert on the constructor call).
     assert "ExperimentDirector(" not in src
     assert ".validate().build()" not in src
-    assert "run_training_pipeline" in src
+    assert "__common_train_setup(args)" in src
 
 
 def test_experiment_command_propagates_pipeline_failure(monkeypatch):
@@ -144,3 +144,26 @@ def test_experiment_cudnn_override_is_live_at_the_pipeline(monkeypatch):
     # off is not spellable as an override (a bare off parses as a boolean), so only cuDNN is overridden.
     assert seen["state"] == (False, False)
     assert seen["provenance"] is False
+
+
+@pytest.mark.parametrize(
+    "override",
+    # The dummy arm declares training.device, which outranks run.device.
+    [["training.device=cpu"], ["training.device=null", "run.device=cpu"]],
+)
+def test_experiment_command_honours_the_declared_device(monkeypatch, override):
+    """Without --device the config's device reaches the accelerator, as under ``train``."""
+    seen = {}
+    monkeypatch.setattr(
+        main_mod, "initialize_accelerator", lambda device, *a, **k: seen.setdefault("device", device)
+    )
+    monkeypatch.setattr(
+        "spectramr.pipelines.run_training_pipeline", lambda *a, **k: {"success": True}
+    )
+    args = argparse.Namespace(
+        config="experiments/inprogress/dummy/dummy_gan.yaml",
+        experiment="exp_device", max_epochs=1, checkpoint_interval=1,
+        resume=None, device=None, seed=None, override=override,
+    )
+    main_mod.experiment_command(args)
+    assert seen["device"] == "cpu"

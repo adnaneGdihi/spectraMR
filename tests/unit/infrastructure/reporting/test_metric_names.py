@@ -3,7 +3,11 @@
 import pandas as pd
 import pytest
 
-from spectramr.infrastructure.reporting.metric_names import annotate_frame, parse_metric_name
+from spectramr.infrastructure.reporting.metric_names import (
+    annotate_frame,
+    parse_metric_name,
+    quality_metrics,
+)
 
 
 @pytest.mark.parametrize(
@@ -44,3 +48,12 @@ def test_annotate_frame_adds_the_three_columns():
 def test_annotate_frame_passes_through_frames_without_metrics():
     df = pd.DataFrame({"x": [1]})
     assert annotate_frame(df) is df
+
+
+def test_quality_metrics_lead_and_leave_bookkeeping_out():
+    logged = [
+        "acquired_bin_nrmse", "g_total_loss", "loss_nonfinite_substitutions", "zf_psnr", "ssim",
+        "t0_predc_hfen", "hfen_measmaps", "hfen_vs_zf", "cascade_complete", "robust_mri_psnr",
+    ]
+    assert quality_metrics(logged) == ["ssim", "robust_mri_psnr", "acquired_bin_nrmse"]
+    assert quality_metrics(logged, 1) == ["ssim"]

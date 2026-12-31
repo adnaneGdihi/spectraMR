@@ -10,7 +10,6 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-import torch
 import torch.nn as nn
 import torch.optim as optim
 
@@ -148,16 +147,16 @@ class TestGeneratorBuilder:
         ``target_domain`` / ``conditioning``.
         """
         from spectramr.config.schemas.model import ModelConfigSchema
-        from spectramr.models.factories import model_factory
 
         captured: dict = {}
 
-        def _stub_create_generator(_self, **kwargs):
+        def _stub_construct_generator(_model_type, **kwargs):
             captured.update(kwargs)
             return nn.Identity()
 
         monkeypatch.setattr(
-            model_factory.ModelFactory, "create_generator", _stub_create_generator
+            "spectramr.infrastructure.builders.leaf.model_builders.construct_generator",
+            _stub_construct_generator,
         )
 
         cfg = Mock(spec=TrainingSettings)
@@ -393,74 +392,3 @@ class TestGeneratorBuilderMetadataKwargFilter:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
-
-
-class TestCanonicalPathDoesNotTripTheDeprecation:
-    """The leaf builders must build without muting any warning category.
-
-    Both ``GeneratorBuilder.build`` and ``DiscriminatorBuilder.build`` used to
-    open ``warnings.catch_warnings()`` and filter ``DeprecationWarning`` away
-    just to import ``ModelFactory``, because the factory warned on *every*
-    construction -- the canonical path included. Two problems with that: a
-    blanket category filter hides any *other* deprecation raised inside the
-    ``with`` block, and it meant the promote-to-error in ``pyproject.toml``
-    could never gate this line.
-
-    The warning now sits on ``ModelFactory.create_model``, which these builders
-    do not call, so the suppression is gone. These tests fail if either comes
-    back.
-    """
-
-    def test_generator_builder_emits_no_deprecation(self) -> None:
-        import warnings
-
-        from spectramr.config.settings import TrainingSettings
-
-        config = TrainingSettings(
-            model={"model_type": "standard_unet", "in_channels": 1, "out_channels": 1},
-            data={"sampling": {"patch_size": [16, 16]}, "loader": {"batch_size": 1}},
-            optimization={},
-            logging={},
-        )
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            model = (
-                GeneratorBuilder(config, device="cpu")
-                .with_architecture("standard_unet")
-                .with_input_channels(1)
-                .with_output_channels(1)
-                .validate()
-                .build()
-            )
-        assert isinstance(model, nn.Module)
-        deprecations = [
-            str(w.message)
-            for w in caught
-            if issubclass(w.category, DeprecationWarning)
-            and "ModelFactory" in str(w.message)
-        ]
-        assert deprecations == [], (
-            "the canonical builder tripped the ModelFactory deprecation: "
-            f"{deprecations}. It must call the create_generator primitive, not "
-            "create_model -- and it must not mute the category to hide this."
-        )
-
-    def test_neither_leaf_builder_suppresses_a_warning_category(self) -> None:
-        """Structural companion: no blanket filter may return to these builds.
-
-        Deliberately narrow -- it asserts only that the *suppression* is absent,
-        which is a property of the source, while the test above asserts the
-        behaviour that makes the suppression unnecessary. Neither alone is
-        enough: the behavioural test would still pass if someone "fixed" a
-        future regression by re-muting the category.
-        """
-        import inspect
-
-        from spectramr.infrastructure.builders.leaf import model_builders
-
-        source = inspect.getsource(model_builders)
-        assert "catch_warnings" not in source, (
-            "a warning suppression reappeared in the leaf model builders; if a "
-            "DeprecationWarning fires on the canonical path again, move the "
-            "warning off that path rather than muting it here"
-        )

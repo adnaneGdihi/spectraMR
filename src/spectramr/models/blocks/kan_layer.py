@@ -18,6 +18,7 @@ import torch
 from torch import nn
 
 from spectramr.models.blocks.kan_layer_dist import _gather_samples_across_ranks
+from spectramr.models.blocks.kan_regrid import regrid
 from spectramr.models.initialization import kan_layer
 
 _logger = logging.getLogger(__name__)
@@ -76,6 +77,9 @@ class KANLayer(nn.Module):
         self.collect_samples: bool = False
         self._collected_samples: list[torch.Tensor] = []
         self._max_buffered_samples: int = 4096
+        # Counts this layer's refits; an EMA copy holds the count it has followed (-1: none yet).
+        self._grid_version: int = 0
+        self._followed_version: int = -1
 
     def b_splines(self, x: torch.Tensor) -> torch.Tensor:
         """Evaluate the B-spline basis at ``x``.
@@ -267,8 +271,17 @@ class KANLayer(nn.Module):
             return
         # Replace spline_weight in-place to preserve optimizer state.
         self.spline_weight.data.copy_(new_W)
+        self._grid_version += 1
         # Buffer was consumed; clear it so the next collection cycle is fresh.
         self._collected_samples.clear()
+
+    def ema_follow(self, live: KANLayer) -> None:
+        """Move this averaged copy onto ``live``'s knots: coefficients average only on one grid."""
+        if self._followed_version == live._grid_version:
+            return
+        if not torch.equal(self.grid, live.grid.to(self.grid.device)):
+            regrid(self, live.grid)
+        self._followed_version = live._grid_version
 
     def set_sample_collection(self, enabled: bool) -> None:
         """Toggle the input-sample buffer used by ``update_grid_from_samples``."""

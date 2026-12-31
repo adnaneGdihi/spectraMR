@@ -20,7 +20,6 @@ UNDECLARED_OWNERSHIP_BASELINE: frozenset[str] = frozenset(
         "DisentangledDiffusionStrategy",
         "DisentangledTrainingStrategy",
         "DisentangledVAETrainingStrategy",
-        "EquivariantImagingStrategy",
         "GANTrainingStrategy",
         "GuidedSuperResolutionStrategy",
         "HSSCStrategy",
@@ -31,7 +30,6 @@ UNDECLARED_OWNERSHIP_BASELINE: frozenset[str] = frozenset(
         "ProgressiveGANStrategy",
         "SE3EquivariantNavigatorStrategy",
         "SliceToVolumeStrategy",
-        "VAETrainingStrategy",
         "VQVAETrainingStrategy",
         "ValidationBadgeStrategy",
     }

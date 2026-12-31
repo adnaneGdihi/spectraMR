@@ -1,7 +1,7 @@
 r"""Bland–Altman agreement plot.
 
 Mean of (measurement, reference) on x; their difference on y; bias line +
-±1.96σ limits of agreement. Used for quantitative-map agreement against a
+±1.96 SD limits of agreement. Used for quantitative-map agreement against a
 reference measurement.
 """
 
@@ -14,8 +14,9 @@ import numpy as np
 import pandas as pd
 
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.palette import INK, REFERENCE, SERIES
+from spectramr.infrastructure.reporting.plotters._comparison_helpers import write_scores
 from spectramr.infrastructure.reporting.style import (
-    colour_for,
     column_width,
     save_figure,
     use_default_style,
@@ -48,17 +49,19 @@ def make(
     diff = meas - ref
     bias = diff.mean()
     sd = diff.std(ddof=1)
+    limits = {"lower_limit": bias - 1.96 * sd, "upper_limit": bias + 1.96 * sd}
+    write_scores(out_path, [{"n": meas.size, "bias": bias, "sd": sd, **limits}])
     use_default_style()
     fig, ax = plt.subplots(figsize=(column_width("single"), column_width("single") * 0.85))
-    ax.scatter(mean, diff, s=6, color=colour_for("ours", 1), alpha=0.7)
-    ax.axhline(bias, color="#333333", lw=0.8, label=f"bias {bias:.3g}")
+    ax.scatter(mean, diff, s=6, color=SERIES, alpha=0.7)
+    ax.axhline(bias, color=INK, lw=0.8, label="bias")
     ax.axhline(
-        bias + 1.96 * sd, color="#D55E00", lw=0.7, ls="--", label=f"+1.96σ {bias + 1.96 * sd:.3g}"
+        bias + 1.96 * sd, color=REFERENCE, lw=0.7, ls="--", label="±1.96 SD limits"
     )
-    ax.axhline(bias - 1.96 * sd, color="#D55E00", lw=0.7, ls="--")
+    ax.axhline(bias - 1.96 * sd, color=REFERENCE, lw=0.7, ls="--")
     ax.set_xlabel("mean of measurement & reference")
     ax.set_ylabel("measurement − reference")
-    ax.legend(loc="best", fontsize=5)
+    ax.legend(loc="best")
     fig.tight_layout()
     if metadata is not None:
         stamp_figure(fig, metadata)

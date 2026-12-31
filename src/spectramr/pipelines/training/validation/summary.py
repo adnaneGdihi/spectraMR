@@ -91,6 +91,7 @@ def summarise_validation(
     val_count,
     val_samples,
     batch_counts,
+    label="Validation",
 ):
     # Aggregate mean metrics — convert to Python scalars immediately to avoid
     # tensor string serialization in CSV (e.g. "tensor(0.24, device='cuda:0')")
@@ -209,7 +210,7 @@ def summarise_validation(
             )
         ][:8]
     )
-    logger.info(f"[Validation Iter {iteration}] {display}")
+    logger.info(f"[{label} Iter {iteration}] {display}")
 
     # TensorBoard validation logging
     if tb_writer:

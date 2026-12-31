@@ -14,53 +14,19 @@ from dataclasses import replace
 from typing import Any, ClassVar
 
 import torch
-import torch.nn.functional as F
 
+from spectramr.core.metrics.registry import shared_metric
+from spectramr.infrastructure.training.step_io import TrainingStepInput
+from spectramr.models.losses.registry import create_loss
 from spectramr.models.losses.scattering_besov_loss import ScatteringBesovLoss
 
+from .engine import LossTerm, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
+from .engine.terms import Term, graded_loss, shared_parts
 from .reconstruction import ReconstructionTrainingStrategy
 
 
-def compute_scattering_besov_loss(
-    model: Any,
-    batch: dict[str, Any],
-    scatter_loss: ScatteringBesovLoss,
-    *,
-    lambda_l1: float = 1.0,
-    lambda_scatter: float = 0.5,
-) -> dict[str, torch.Tensor]:
-    """L1 to the 7T target + the scattering-Besov detail prior."""
-    x = batch["input"]
-    y = batch["target"]
-    if "field_strength" not in batch:
-        # Fail loudly (not a cryptic KeyError) if the dataset does not emit the source field
-        # this field-conditioned ->7T strategy needs (pitfall #9). The mrixfields dataset emits
-        # it; the Tier-2 probe injects it (so a green --probe does NOT prove the real path works).
-        raise ValueError(
-            "ScatteringBesovStrategy requires batch['field_strength'] (the source field, Tesla). "
-            "Use data.dataset_type='mrixfields' (which emits per-sample field_strength). "
-            f"Got batch keys: {sorted(batch.keys())}."
-        )
-    b_s = batch["field_strength"].reshape(-1).float()
-    pred = model(x, field_strength=b_s, contrast_id=batch.get("contrast_id"))
-    loss_l1 = F.l1_loss(pred, y)
-    # At weight 0 the prior is only logged, so it needs no backward.
-    sb = scatter_loss.compute(pred if lambda_scatter else pred.detach(), y)
-    total = lambda_l1 * loss_l1 + lambda_scatter * sb["loss_total"]
-    return {
-        "loss_total": total,
-        "loss_l1": loss_l1,
-        "loss_scatter": sb["loss_scatter"],
-        "loss_besov": sb["loss_besov"],
-        # Grad-carrying image pair so the strategy can fold builder-composed
-        # declarative image losses (the loss-SSOT seam). Popped before the dict is
-        # returned to the trainer, so these tensors never leak into the loss log.
-        "prediction": pred,
-        "target_image": y,
-    }
-
-
-class ScatteringBesovStrategy(ReconstructionTrainingStrategy):
+class ScatteringBesovStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train the ->7T translator with the scattering-Besov detail prior (B-1.3)."""
 
     reads_raw_batch_target = True
@@ -69,7 +35,7 @@ class ScatteringBesovStrategy(ReconstructionTrainingStrategy):
         ReconstructionTrainingStrategy.capabilities, paradigm="scattering_besov", workflows=None
     )
 
-    #: Loss ownership (mrixfields review 2026-09-03): folds the builder's other declared entries (calls the fold or the parent path).
+    #: The step engine folds the other declared image entries.
     inline_losses: ClassVar[frozenset[str] | None] = frozenset({"l1", "scattering_besov"})
     folds_image_losses: ClassVar[bool | None] = True
 
@@ -83,9 +49,10 @@ class ScatteringBesovStrategy(ReconstructionTrainingStrategy):
         def _g(name: str, default: float) -> float:
             return float(getattr(cfg, name, default)) if cfg is not None else default
 
-        self._sb_lambda_l1 = self._declared_inline_l1_weight()
+        self._declared_inline_l1_weight()  # raises when losses.image_losses declares no l1
         self._sb_lambda_scatter = _g("lambda_scatter", 0.5)
-        self._scatter_loss = ScatteringBesovLoss(
+        self._scatter_loss = create_loss(
+            "scattering_besov",
             n_scales=int(_g("n_scales", 3)),
             n_orientations=int(_g("n_orientations", 4)),
             besov_s=_g("besov_s", 1.0),
@@ -101,48 +68,46 @@ class ScatteringBesovStrategy(ReconstructionTrainingStrategy):
             )
 
     def _scatter_module(self) -> ScatteringBesovLoss:
-        sl = getattr(self, "_scatter_loss", None)
-        if sl is None:
-            sl = ScatteringBesovLoss()
-            self._scatter_loss = sl
+        sl = self._scatter_loss
         gen = getattr(self.env, "generator", None)
         if gen is not None:
             sl = sl.to(next(gen.parameters()).device)
         return sl
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "ScatteringBesovStrategy requires a mapping batch (dict/TrainingBatch) from the "
-                f"mrixfields dataset; got {type(batch)!r}."
-            )
-        out = compute_scattering_besov_loss(
-            self.env.generator,
-            batch,
-            self._scatter_module(),
-            lambda_l1=self._live_loss_weight("l1"),
-            lambda_scatter=getattr(self, "_sb_lambda_scatter", 0.5),
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """L1 plus the two parts of the detail prior."""
+        module, lam = self._scatter_module(), self._sb_lambda_scatter
+
+        def prior(ctx: StepContext) -> dict[str, torch.Tensor]:
+            # At weight 0 the prior is only logged, so it needs no backward.
+            pred = ctx.graded.pred if lam else ctx.graded.pred.detach()
+            return module.compute(pred, ctx.target)
+
+        part = shared_parts(prior)
+        return (
+            Term("loss_l1", graded_loss("l1"), "l1"),
+            Term("loss_scatter", part("loss_scatter"), lam * module.scatter_weight),
+            Term("loss_besov", part("loss_besov"), lam * module.besov_weight),
         )
-        # Loss-SSOT seam: fold any builder-composed declarative image losses
-        # (losses.image_losses, e.g. hfen/ms_ssim sharpness terms) onto the inline
-        # L1+scattering objective, so the declarative block is LIVE here rather than
-        # a decoy. No-op when losses.image_losses is empty (env.losses falsy).
-        pred = out.pop("prediction", None)
-        target_image = out.pop("target_image", None)
-        if pred is not None and target_image is not None:
-            aux = self._apply_builder_image_losses(pred, target_image, out)
-            if aux is not None:
-                out["loss_total"] = out["loss_total"] + aux
-            self._last_prediction = pred
-            self._last_target = target_image
-        return out
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
+        x, y = batch["input"], batch["target"]
+        if "field_strength" not in batch:
+            # The Tier-2 probe injects this key, so a green --probe does not prove the real path.
+            raise ValueError(
+                "ScatteringBesovStrategy requires batch['field_strength'] (the source field, "
+                "Tesla). Use data.dataset_type='mrixfields' (which emits per-sample "
+                f"field_strength). Got batch keys: {sorted(batch.keys())}."
+            )
+        return PreparedInputs(
+            model_input=x,
+            forward_kwargs={
+                "field_strength": batch["field_strength"].reshape(-1).float(),
+                "contrast_id": batch.get("contrast_id"),
+            },
+            batch_context={"target": y},
+        )
 
     def validation_step(
         self,
@@ -192,7 +157,8 @@ class ScatteringBesovStrategy(ReconstructionTrainingStrategy):
             if isinstance(target_batch, torch.Tensor) and target_batch.numel() > 0:
                 e_tgt = float(sl.detail_energy(target_batch))
                 out["val_detail_energy_target"] = e_tgt
-                out["val_detail_energy_ratio"] = e_pred / (e_tgt + 1e-8)
+                ratio = shared_metric("offset_quotient", pred.device)
+                out["val_detail_energy_ratio"] = ratio(e_pred, e_tgt)
             else:
                 out["val_detail_energy_pred"] = e_pred
         return out

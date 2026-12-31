@@ -26,12 +26,14 @@
  },
  "result": {
   "best_metrics": {
-   "l1_best": 0.7320637106895447,
+   "l1_best": 0.7013323903083801,
    "loss_nonfinite_substitutions_best": 0.0,
-   "train_mae_best": 0.7320637106895447,
-   "train_mse_best": 0.5571827292442322,
-   "train_psnr_best": 8.560623168945312,
-   "train_ssim_best": 0.5667290687561035
+   "train_mae_best": 0.7013323903083801,
+   "train_mse_best": 0.515967845916748
+  },
+  "device_feed": {
+   "train": 0,
+   "val": 0
   },
   "diverged_at_iteration": 1,
   "error": "Training diverged at iteration 1: the loss became non-finite and the loop stopped to protect the weights.",
@@ -45,8 +47,8 @@
     "chain_device": "cpu",
     "device_stages": [],
     "host_stages": [
-     "EnsureSpatialConsistency",
      "_ResampleToReferenceTransform",
+     "EnsureSpatialConsistency",
      "_EnsureMinimumSpatialSize",
      "_NoOpTransform",
      "EnsureSpatialConsistency",
@@ -57,8 +59,8 @@
     "chain_device": "cpu",
     "device_stages": [],
     "host_stages": [
-     "EnsureSpatialConsistency",
      "_ResampleToReferenceTransform",
+     "EnsureSpatialConsistency",
      "_EnsureMinimumSpatialSize",
      "_NoOpTransform",
      "_ValDebugStats",
@@ -85,12 +87,10 @@
   ],
   "final_metrics": {
    "best": {
-    "l1_best": 0.7320637106895447,
+    "l1_best": 0.7013323903083801,
     "loss_nonfinite_substitutions_best": 0.0,
-    "train_mae_best": 0.7320637106895447,
-    "train_mse_best": 0.5571827292442322,
-    "train_psnr_best": 8.560623168945312,
-    "train_ssim_best": 0.5667290687561035
+    "train_mae_best": 0.7013323903083801,
+    "train_mse_best": 0.515967845916748
    },
    "best_checkpoint_error": null,
    "csv_log_file": "<RUN>/logs/training_metrics.csv",
@@ -117,6 +117,7 @@
    "checkpoints",
    "config_sha256",
    "cpu_profile",
+   "device_feed",
    "duration",
    "duration_sec",
    "effective_batch",
@@ -127,6 +128,7 @@
    "git",
    "hardware",
    "host",
+   "io_backend",
    "iterations_per_sec",
    "launch",
    "loader_wait",
@@ -138,6 +140,7 @@
    "seed",
    "seeds",
    "slurm",
+   "snapshot_write_failures",
    "started_at",
    "strategy_class",
    "success",
@@ -148,20 +151,19 @@
   ],
   "training_rows": [
    {
-    "determinism": "warn",
+    "determinism": "off",
     "epoch": 0.0,
     "g_total_loss": "nan",
     "iteration": 1.0,
-    "l1": 0.7320637106895447,
-    "loss": "nan",
+    "l1": 0.7013323903083801,
     "loss_nonfinite_substitutions": 0.0,
     "seed": 42.0,
     "seed_rule_version": "1.b5",
     "split_seed": 42.0,
-    "train_mae": 0.7320637106895447,
-    "train_mse": 0.5571827292442322,
-    "train_psnr": 8.560623168945312,
-    "train_ssim": 0.5667290687561035
+    "train_mae": 0.7013323903083801,
+    "train_mse": 0.515967845916748,
+    "train_psnr": "nan",
+    "train_ssim": "nan"
    }
   ],
   "validation_rows": []
@@ -176,16 +178,16 @@
   "build_container:enter",
   "build_container:exit",
   "director.build_environment",
-  "create_strategy:enter rng=4bcbf74bca",
-  "create_strategy:exit rng=4bcbf74bca",
-  "peek_validation_twin:enter rng=4bcbf74bca",
-  "peek_validation_twin:exit rng=4bcbf74bca",
+  "create_strategy:enter rng=dd123eb449",
+  "create_strategy:exit rng=dd123eb449",
+  "peek_validation_twin:enter rng=dd123eb449",
+  "peek_validation_twin:exit rng=dd123eb449",
   "require_parameter_free_run:enter",
   "require_parameter_free_run:exit",
   "tb.text",
-  "execute_training_loop:enter rng=4bcbf74bca",
+  "execute_training_loop:enter rng=dd123eb449",
   "lifecycle.begin_epoch x2",
-  "execute_training_loop:exit rng=51a8d4e903",
+  "execute_training_loop:exit rng=dd123eb449",
   "_run_held_out_test_pass:enter",
   "_run_held_out_test_pass:exit",
   "tb.hparams",

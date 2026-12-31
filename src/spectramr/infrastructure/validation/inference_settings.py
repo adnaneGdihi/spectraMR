@@ -97,6 +97,16 @@ def with_pe_gap_rule(settings: TrainingSettings, value: str | None) -> TrainingS
     return apply_overrides(settings, [pe_gap_rule_override(value)])
 
 
+def scored_part(config: object) -> str:
+    """The checkpoint part validation graded: the EMA shadow when the arm trains one.
+
+    A file from an EMA arm without a shadow makes ``weights`` raise, which is the
+    intended refusal: the live generator there is not the model that was selected.
+    """
+    ema = getattr(config, "ema", None)
+    return "ema" if ema is not None and ema.enabled else "generator"
+
+
 def resolve_inference_settings(
     config_path: Path | str | None,
     checkpoint_path: Path | str | None,

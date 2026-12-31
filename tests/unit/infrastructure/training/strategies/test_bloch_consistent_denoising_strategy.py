@@ -20,12 +20,14 @@ import inspect
 import pytest
 import torch
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.bloch_consistent_denoising_strategy import (
     BlochConsistentDenoisingStrategy,
 )
 from spectramr.infrastructure.training.strategies.reconstruction import (
     ReconstructionTrainingStrategy,
 )
+from tests.utils.weight_table_stub import weight_table
 
 
 def _stub_base_init(monkeypatch):
@@ -33,6 +35,7 @@ def _stub_base_init(monkeypatch):
 
     def _fake_init(self, *args, **kwargs):
         self.device = torch.device("cpu")
+        self.loop_state, self._loss_weight_table = LoopState(), weight_table({"bloch_signal_synthesis_consistency": 1.0})
 
     monkeypatch.setattr(ReconstructionTrainingStrategy, "__init__", _fake_init, raising=True)
 
@@ -156,15 +159,8 @@ class TestComputeLossesCallSite:
             ],
         }
         out = s._compute_losses_impl(batch=batch)
-        assert torch.isfinite(out["loss_total"])
+        assert torch.isfinite(out["g_total_loss"])
         assert "loss_bloch" in out
-
-    def test_source_calls_loss_with_five_args_not_two(self):
-        src = inspect.getsource(BlochConsistentDenoisingStrategy._compute_losses_impl)
-        # The old broken 2-arg call is gone; the split helper + full signature is used.
-        assert "self._bloch(denoised, observed)" not in src
-        assert "split_t1_t2_pd(pred)" in src
-        assert "observed_contrasts=observed" in src
 
 
 class _RecordingGen:
@@ -278,7 +274,7 @@ class TestObservedContrastsGuard:
 
         assert len(gen.calls) == 1
         assert gen.calls[0][0][0] is observed
-        assert torch.isfinite(out["loss_total"])
+        assert torch.isfinite(out["g_total_loss"])
 
 
 def test_it_declares_its_own_loss_ownership() -> None:

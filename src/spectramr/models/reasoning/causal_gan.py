@@ -122,7 +122,3 @@ class CausalGAN(nn.Module):
         parents = self.generator.scm.sample(batch_size)
         z = torch.randn(batch_size, self.generator.latent_dim, device=parents["age"].device)
         return self.generator(z, parents["age"], parents["pathology"])
-
-
-def create_causal_gan(**kwargs):
-    return CausalGAN(**kwargs)

@@ -26,7 +26,7 @@ from spectramr.models.registry import register_model
     name="autoencoder_kl_pretrain",
     training_mode="vae",
     supports_contrast_conditioning=True,
-    spatial_dims=(2, 3),
+    spatial_dims=(2,),
     input_domain="image",
     output_domain="image",
     accepts_complex=False,
@@ -57,7 +57,8 @@ class AutoencoderPretrainGenerator(nn.Module, IGenerator):
         base_channels: Channel base width (matches stage-2 LDM).
         num_layers: Encoder/decoder depth.
         downsample_factor: Spatial compression ratio (8 = 256→32).
-        spatial_dims: 2 or 3.
+        spatial_dims: 2; ``AutoencoderKL`` builds 2-D convolutions only.
+            Volumes: ``volume_latent_autoencoder``.
     """
 
     def __init__(
@@ -70,6 +71,11 @@ class AutoencoderPretrainGenerator(nn.Module, IGenerator):
         downsample_factor: int = 8,
         spatial_dims: int = 2,
     ) -> None:
+        if spatial_dims != 2:
+            raise ValueError(
+                f"autoencoder_kl_pretrain is 2D-only, got spatial_dims={spatial_dims}; "
+                "use model_type volume_latent_autoencoder for volumes."
+            )
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels

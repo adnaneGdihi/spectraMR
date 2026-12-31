@@ -21,6 +21,9 @@ from spectramr.models.losses.frontdoor_criterion_loss import (
 from spectramr.models.losses.registry import LossRegistry, create_loss
 
 
+_ONE = torch.zeros(1)  # one sample, one site
+
+
 def _img(mean: float, std: float, h: int = 16, w: int = 16) -> torch.Tensor:
     """Deterministic [1, 1, H, W] field with a controlled mean/std."""
     g = torch.linspace(-1.0, 1.0, h * w).reshape(1, 1, h, w)
@@ -47,19 +50,19 @@ class TestRegistration:
 class TestForwardContract:
     def test_returns_scalar_tensor(self) -> None:
         loss = FrontdoorCriterionLoss()
-        out = loss(_img(0.5, 0.3), _img(0.7, 0.4))
+        out = loss(_img(0.5, 0.3), _img(0.7, 0.4), scanner=_ONE)
         assert isinstance(out, torch.Tensor)
         assert out.ndim == 0
 
     def test_zero_when_identical(self) -> None:
         loss = FrontdoorCriterionLoss()
         x = _img(0.5, 0.3)
-        out = loss(x, x.clone())
+        out = loss(x, x.clone(), scanner=_ONE)
         assert out.item() == pytest.approx(0.0, abs=1e-5)
 
     def test_positive_when_different(self) -> None:
         loss = FrontdoorCriterionLoss()
-        out = loss(_img(0.2, 0.3), _img(0.9, 0.6))
+        out = loss(_img(0.2, 0.3), _img(0.9, 0.6), scanner=_ONE)
         assert out.item() > 0.0
 
     def test_shape_mismatch_raises(self) -> None:
@@ -74,14 +77,14 @@ class TestForwardContract:
     def test_sum_reduction_differs_from_mean(self) -> None:
         a = torch.cat([_img(0.1, 0.2), _img(0.8, 0.5)], dim=0)
         b = torch.cat([_img(0.4, 0.3), _img(0.2, 0.7)], dim=0)
-        mean_l = FrontdoorCriterionLoss(reduction="mean")(a, b)
-        sum_l = FrontdoorCriterionLoss(reduction="sum")(a, b)
+        mean_l = FrontdoorCriterionLoss(reduction="mean")(a, b, scanner=torch.tensor([0, 1]))
+        sum_l = FrontdoorCriterionLoss(reduction="sum")(a, b, scanner=torch.tensor([0, 1]))
         assert sum_l.item() > mean_l.item()
 
     def test_is_differentiable(self) -> None:
         loss = FrontdoorCriterionLoss()
         pred = _img(0.3, 0.4).requires_grad_(True)
-        out = loss(pred, _img(0.7, 0.2))
+        out = loss(pred, _img(0.7, 0.2), scanner=_ONE)
         out.backward()
         assert pred.grad is not None
         assert torch.isfinite(pred.grad).all()
@@ -104,7 +107,7 @@ class TestFrontdoorCriterion:
             return real(*args, **kwargs)
 
         monkeypatch.setattr(mod, "frontdoor_adjusted_prediction", spy)
-        FrontdoorCriterionLoss()(_img(0.2, 0.3), _img(0.6, 0.5))
+        FrontdoorCriterionLoss()(_img(0.2, 0.3), _img(0.6, 0.5), scanner=_ONE)
         assert calls["n"] > 0
 
     def test_mi_primitive_is_exercised(
@@ -121,7 +124,7 @@ class TestFrontdoorCriterion:
             return real(*args, **kwargs)
 
         monkeypatch.setattr(mod, "donsker_varadhan_mi", spy)
-        FrontdoorCriterionLoss()(_img(0.2, 0.3), _img(0.6, 0.5))
+        FrontdoorCriterionLoss()(_img(0.2, 0.3), _img(0.6, 0.5), scanner=_ONE)
         assert calls["n"] > 0
 
     def test_scanner_kwarg_changes_loss(self) -> None:
@@ -150,11 +153,20 @@ class TestFrontdoorCriterion:
         pred = torch.cat([_img(0.2, 0.3), _img(0.7, 0.5), _img(0.4, 0.2)], dim=0)
         target = torch.cat([_img(0.7, 0.6), _img(0.3, 0.4), _img(0.9, 0.3)], dim=0)
         plain_mse = (pred - target).pow(2).mean().item()
-        out = loss(pred, target).item()
+        out = loss(pred, target, scanner=torch.tensor([0, 1, 1])).item()
         assert out != pytest.approx(plain_mse, rel=1e-4)
 
     def test_scales_with_residual_gap(self) -> None:
         loss = FrontdoorCriterionLoss()
-        near = loss(_img(0.5, 0.3), _img(0.55, 0.32)).item()
-        far = loss(_img(0.5, 0.3), _img(0.95, 0.70)).item()
+        near = loss(_img(0.5, 0.3), _img(0.55, 0.32), scanner=_ONE).item()
+        far = loss(_img(0.5, 0.3), _img(0.95, 0.70), scanner=_ONE).item()
         assert far > near
+
+
+@pytest.mark.parametrize("supplied", [{}, {"scanner": torch.zeros(3)}])
+def test_missing_or_misaligned_site_label_raises(supplied: dict[str, torch.Tensor]) -> None:
+    """Mean intensity used to stand in for the scanner label without a word."""
+    x = torch.rand(2, 1, 16, 16)
+    with pytest.raises(ValueError, match="site labels"):
+        FrontdoorCriterionLoss()(x, x, **supplied)
+    assert FrontdoorCriterionLoss(mi_weight=0.0)(x, x, **supplied) == pytest.approx(0.0, abs=1e-6)

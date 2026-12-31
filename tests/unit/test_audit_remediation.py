@@ -208,57 +208,8 @@ class TestFFTConsistencyInFixedGenerators:
         )
 
 
-# ---------------------------------------------------------------------------
-# C3: Import hierarchy - config layer must not import from models at module level
-# ---------------------------------------------------------------------------
-
-
-class TestConfigLayerImportHierarchy:
-    """The config layer must not import from spectramr.models at module load time."""
-
-    def test_config_builder_no_module_level_models_import(self):
-        """config_builder.py must not import from spectramr.models at the top level."""
-        config_builder_path = SRC_ROOT / "config" / "config_builder.py"
-        content = config_builder_path.read_text()
-
-        # Parse AST to find top-level imports only
-        tree = ast.parse(content)
-        violations = []
-        for node in ast.iter_child_nodes(tree):
-            if isinstance(node, ast.ImportFrom):
-                if node.module and node.module.startswith("spectramr.models"):
-                    violations.append(
-                        f"Line {node.lineno}: from {node.module} import ..."
-                    )
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name.startswith("spectramr.models"):
-                        violations.append(
-                            f"Line {node.lineno}: import {alias.name}"
-                        )
-
-        assert not violations, (
-            "config_builder.py has top-level imports from spectramr.models "
-            "(violates import hierarchy):\n"
-            + "\n".join(f"  - {v}" for v in violations)
-        )
-
-    def test_config_builder_importable(self):
-        """config_builder.py must be importable without errors."""
-        module = importlib.import_module("spectramr.config.config_builder")
-        assert hasattr(module, "ConfigBuilder")
-
-    def test_config_builder_instantiable(self):
-        """ConfigBuilder must be instantiable (lazy imports resolve)."""
-        from spectramr.config.config_builder import ConfigBuilder
-
-        builder = ConfigBuilder()
-        assert builder is not None
-        assert hasattr(builder, "_loss_recommender")
-
-
 # Modules that define a strategy base class, not a registrable strategy.
-_STRATEGY_BASE_FILES = {"base", "standard_strategy"}
+_STRATEGY_BASE_FILES = {"base"}
 
 
 def _registered_modules(factory_paths: dict[str, str]) -> set[str]:
@@ -549,36 +500,5 @@ class TestPMAVarNetAfterFFTFix:
         source = Path(mod.__file__).read_text()
         assert "torch.fft.fft2" not in source
         assert "torch.fft.ifft2" not in source
-"""Full test for config_builder lazy import pattern."""
-
-
-class TestConfigBuilderLazyImport:
-    """Verify the config → models import is truly lazy."""
-
-    def test_config_schemas_importable_without_models(self):
-        """Importing config.schemas should not trigger models imports."""
-        # This test verifies the import hierarchy is clean
-        # by checking that the config module can be parsed without
-        # actually importing models at the top level
-        config_builder_path = SRC_ROOT / "config" / "config_builder.py"
-        tree = ast.parse(config_builder_path.read_text())
-
-        top_level_imports = []
-        for node in ast.iter_child_nodes(tree):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                if isinstance(node, ast.ImportFrom) and node.module:
-                    top_level_imports.append(node.module)
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        top_level_imports.append(alias.name)
-
-        # None of the top-level imports should be from spectramr.models
-        models_imports = [i for i in top_level_imports if i.startswith("spectramr.models")]
-        assert not models_imports, (
-            f"Top-level imports from spectramr.models found: {models_imports}"
-        )
-
-
-
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])

@@ -106,7 +106,7 @@ def _validation_batch(subjects, patch):
         data=SimpleNamespace(sampling=SimpleNamespace(patch_size=list(patch))),
         model=SimpleNamespace(spatial_dims=2, model_type="unet"),
     )
-    _flatten_validation_fields(batch, config)
+    _flatten_validation_fields(batch, config, None)
     return batch
 
 

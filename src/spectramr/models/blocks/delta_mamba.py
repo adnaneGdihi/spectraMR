@@ -171,6 +171,9 @@ class DeltaMambaStack(GradCheckpointingMixin, nn.Module):
         self.layers = nn.ModuleList(
             DeltaMamba(d_model, d_state, d_conv, expand, backend=backend) for _ in range(num_layers)
         )
+        # Mamba's gate multiplies its input by itself, so without a norm before each layer a
+        # mostly empty slice overflows within the stack.
+        self.pre_norms = nn.ModuleList(nn.LayerNorm(d_model) for _ in range(num_layers))
         self.norm = nn.LayerNorm(d_model)
 
     def freeze_dt_bias(self) -> None:
@@ -188,9 +191,10 @@ class DeltaMambaStack(GradCheckpointingMixin, nn.Module):
         """Apply every layer; ``delta_shift`` is one tensor for all layers, or one per layer."""
         shifts = _per_layer(delta_shift, len(self.layers))
         ckpt = self._checkpointing_active()
-        for layer, shift in zip(self.layers, shifts, strict=True):
+        for norm, layer, shift in zip(self.pre_norms, self.layers, shifts, strict=True):
+            h = norm(x)
             kw = {"delta_scale": delta_scale, "delta_shift": shift}
-            x = x + (checkpoint(layer, x, use_reentrant=False, **kw) if ckpt else layer(x, **kw))
+            x = x + (checkpoint(layer, h, use_reentrant=False, **kw) if ckpt else layer(h, **kw))
         return self.norm(x)
 
 

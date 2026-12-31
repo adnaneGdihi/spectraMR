@@ -1021,3 +1021,9 @@ def test_composite_default_lpips_net_is_the_named_default(monkeypatch) -> None:
     monkeypatch.setattr(lpips_mod, "LPIPSLoss", _StubLPIPS)
     _composite(lambda_lpips=0.8)
     assert nets == [COMPOSITE_LPIPS_NET] == ["vgg"]
+
+
+def test_shared_gan_loss_returns_one_instance_per_name() -> None:
+    from spectramr.models.losses.gan_loss_library import shared_gan_loss
+
+    assert shared_gan_loss("gan_lsgan") is shared_gan_loss("gan_lsgan")

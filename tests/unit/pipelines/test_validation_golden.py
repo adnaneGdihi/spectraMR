@@ -72,7 +72,7 @@ def _pipeline(batches: list[dict], *, spatial_dims: int = 2, patch=(8, 8)) -> Si
         logging=_logging(),
         data=DataConfigStub(patch_size=patch),
         model=ModelConfigSchema(spatial_dims=spatial_dims),
-        metrics=SimpleNamespace(null_space_monitor=None),  # the pass reads the null-space alert knob
+        metrics=SimpleNamespace(null_space_monitor=None, compute=[]),  # what the pass reads
     )
     return SimpleNamespace(
         ema=None,

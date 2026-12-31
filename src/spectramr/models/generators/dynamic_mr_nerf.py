@@ -1,14 +1,16 @@
 """Dynamic MR-NeRF — Marker-Conditioned 4D Implicit Neural Representation.
 
-Represents the entire moving MRI sequence as a single continuous function
-``I = MLP(x, y, m(t))``, eliminating discrete frame binning and temporal
-blurring entirely.
+Represents the moving MRI sequence as one continuous function
+``I = MLP(x, y, m(t), E(I_corrupted)(x, y))``. One network serves every slice, so the
+query is conditioned on a local feature of the measured image (pixelNeRF, Yu et al.,
+CVPR 2021); without it all slices with one marker signal would share one output.
 
 Architecture:
     .. code-block:: text
 
         (x, y) → Positional Encoding → spatial features
         m(t)   → Temporal Encoder     → temporal features
+        image  → Conv Encoder, sampled at (x, y) → local features
                      ↓
              Concatenate → MLP → Complex intensity (Re, Im)
 
@@ -33,6 +35,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
 from spectramr.models.interfaces.models import IGenerator
@@ -103,13 +106,14 @@ class DynamicMRNeRF(nn.Module, IGenerator):
     at arbitrary spatial coordinates and time points.
 
     Args:
-        in_channels: Input spatial dimension (2 for 2-D).
+        in_channels: Channels of the measured image the encoder reads.
         out_channels: Output channels (2 for complex: Re, Im).
         marker_dim: Marker signal dimension.
         num_frequencies: Positional encoding octaves.
         hidden_dim: MLP hidden dimension.
         num_layers: Number of MLP hidden layers.
         image_size: Image size for grid-based rendering.
+        feature_dim: Channels of the local image feature given to the MLP.
     """
 
     def __init__(
@@ -121,6 +125,7 @@ class DynamicMRNeRF(nn.Module, IGenerator):
         hidden_dim: int = 256,
         num_layers: int = 6,
         image_size: tuple[int, int] = (256, 256),
+        feature_dim: int = 64,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
@@ -134,8 +139,17 @@ class DynamicMRNeRF(nn.Module, IGenerator):
         temporal_dim = 64
         self.temp_enc = _TemporalEncoder(marker_dim, temporal_dim)
 
-        # MLP: spatial_features + temporal_features → intensity
-        input_dim = self.pos_enc.output_dim + temporal_dim
+        # Dilated so the feature at a pixel sees the displaced anatomy around it.
+        encoder: list[nn.Module] = []
+        width = in_channels
+        for dilation in (1, 2, 4, 8):
+            encoder += [nn.Conv2d(width, feature_dim, 3, padding=dilation, dilation=dilation), nn.GELU()]
+            width = feature_dim
+        self.image_enc = nn.Sequential(*encoder, nn.Conv2d(feature_dim, feature_dim, 1))
+        self.feature_dim = feature_dim
+
+        # MLP: spatial + temporal + local image features → intensity
+        input_dim = self.pos_enc.output_dim + temporal_dim + feature_dim
         layers: list[nn.Module] = []
         layers.extend([nn.Linear(input_dim, hidden_dim), nn.GELU()])
 
@@ -176,12 +190,15 @@ class DynamicMRNeRF(nn.Module, IGenerator):
         self,
         coords: Tensor,
         marker_signal: Tensor,
+        image_features: Tensor | None = None,
     ) -> Tensor:
         """Query the implicit representation at given coordinates.
 
         Args:
             coords: Spatial coordinates ``[B, N, 2]``.
             marker_signal: Marker signal ``[B]`` or ``[B, D]``.
+            image_features: ``[B, feature_dim, h, w]`` map sampled at ``coords``;
+                ``None`` queries the field with a zero feature.
 
         Returns:
             Predicted intensity ``[B, N, out_channels]``.
@@ -195,8 +212,16 @@ class DynamicMRNeRF(nn.Module, IGenerator):
         temporal = self.temp_enc(marker_signal)  # [B, temporal_dim]
         temporal = temporal.unsqueeze(1).expand(-1, N, -1)  # [B, N, temporal_dim]
 
+        if image_features is None:
+            local = spatial.new_zeros(B, N, self.feature_dim)
+        else:
+            sampled = F.grid_sample(
+                image_features, coords.unsqueeze(1), mode="bilinear", align_corners=True
+            )
+            local = sampled.squeeze(2).transpose(1, 2)  # [B, N, feature_dim]
+
         # Concatenate
-        features = torch.cat([spatial, temporal], dim=-1)  # [B, N, input_dim]
+        features = torch.cat([spatial, temporal, local], dim=-1)  # [B, N, input_dim]
         skip_input = features
 
         # Forward through MLP with skip connection
@@ -214,11 +239,13 @@ class DynamicMRNeRF(nn.Module, IGenerator):
     def render_image(
         self,
         marker_signal: Tensor,
+        image_features: Tensor | None = None,
     ) -> Tensor:
         """Render a full image at the stored grid coordinates.
 
         Args:
             marker_signal: ``[B]`` or ``[B, D]``.
+            image_features: Encoded measurement, see :meth:`query`.
 
         Returns:
             Image ``[B, out_channels, H, W]``.
@@ -227,7 +254,7 @@ class DynamicMRNeRF(nn.Module, IGenerator):
         H, W = self.im_size
 
         coords = self._grid.reshape(1, H * W, 2).expand(B, -1, -1)
-        output = self.query(coords, marker_signal)  # [B, H*W, C]
+        output = self.query(coords, marker_signal, image_features)  # [B, H*W, C]
         return output.reshape(B, H, W, self.out_channels).permute(0, 3, 1, 2)
 
     def forward(
@@ -236,10 +263,10 @@ class DynamicMRNeRF(nn.Module, IGenerator):
         marker_signal: Tensor | None = None,
         **kwargs: Any,
     ) -> Tensor:
-        """Forward pass: render image conditioned on marker.
+        """Render the image conditioned on the measurement and the marker.
 
         Args:
-            x: Input tensor ``[B, C, H, W]`` (used for shape/device only).
+            x: Input tensor ``[B, C, H, W]`` (the measured, corrupted image).
             marker_signal: ``[B]`` marker signal.
 
         Returns:
@@ -249,7 +276,7 @@ class DynamicMRNeRF(nn.Module, IGenerator):
             marker_dim = self.temp_enc.net[0].in_features
             marker_signal = torch.zeros(B, marker_dim, device=x.device)
 
-        return self.render_image(marker_signal)
+        return self.render_image(marker_signal, self.image_enc(x))
 
     def generate(self, z: Tensor, **kwargs: Any) -> Tensor:
         return self.forward(z, **kwargs)

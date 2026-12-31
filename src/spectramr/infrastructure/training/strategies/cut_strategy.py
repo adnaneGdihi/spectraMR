@@ -48,7 +48,7 @@ from spectramr.config.schemas.enums import LifecycleStage
 from spectramr.core.module_utils import has_buffers_or_dropout, unwrap_model
 from spectramr.domain.exceptions import ConfigurationError
 from spectramr.infrastructure.distributed.owned_modules import OWNED_MODULE
-from spectramr.infrastructure.training.step_io import accepts_step_io
+from spectramr.infrastructure.training.step_io import TrainingStepInput, accepts_step_io
 from spectramr.infrastructure.training.strategies.base import BaseTrainingStrategy
 
 # Reuse the sibling CycleGAN baseline's pure, ``.item()``-free LSGAN helpers — the
@@ -62,7 +62,6 @@ from spectramr.infrastructure.training.strategies.cyclegan_strategy import (
 )
 from spectramr.infrastructure.training.strategies.listed_loss_build import build_listed_losses
 from spectramr.infrastructure.training.strategies.loss_folding import declared_loss_weights
-from spectramr.infrastructure.training.strategies.loss_folding_apply import unpaired_source_terms
 from spectramr.infrastructure.training.strategies.mixins.adversarial import (
     AdversarialMixin,
 )
@@ -87,12 +86,16 @@ from spectramr.models.losses.cut_contrastive_loss import CUTPatchNCELoss
 from spectramr.models.losses.static_weight import static_loss_weight
 from spectramr.models.registry import get_model_class
 
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, source_role_computer
+from .engine.terms import Term
+
 logger = logging.getLogger(__name__)
 
 _NCE = "cut_patch_nce"
 
 
-class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
+class CUTTrainingStrategy(InlineObjectiveMixin, BaseTrainingStrategy, AdversarialMixin):
     """Single-generator Contrastive Unpaired Translation (CUT).
 
     Resolves the primary ``cyclegan_generator`` / ``patch_gan`` from the training
@@ -394,41 +397,25 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
     # ------------------------------------------------------------------ #
     # Loss computation (the required extension point + mechanism-fires probe)
     # ------------------------------------------------------------------ #
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        source_pass: tuple[torch.Tensor, list[torch.Tensor]] | None = None,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        """Compute the CUT generator losses for one unpaired batch.
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """Adversarial + PatchNCE; the B-domain sample is the discriminator closure's business."""
+        return (
+            Term(
+                "adv_g",
+                lambda ctx: _lsgan_g_loss(self.forward_of("discriminator")(ctx.graded.pred)),
+                self._adv_weight(),
+            ),
+            Term("nce", self._patch_nce, self._nce_weight()),
+        )
 
-        ``y = G(x)``; ``adv_g`` (LSGAN) pushes ``D(y)`` toward real; ``nce`` is the
-        PatchNCE between the encoder features of the source ``x`` and of the output
-        ``y`` (both run through the SAME encoder). The total is
-        ``adv_g + lambda_nce * nce`` — there is deliberately NO pixel-L1 to
-        ``target`` (the unpaired contract). The discriminator loss is owned by the
-        D-closure, not returned here.
-        """
-        # Only the A-domain source is needed here; the B-domain real sample is the
-        # D-closure's business (the unpaired contract — no pixel-L1 to ``target``).
-        real_a, _real_b = self._resolve_domains(input_batch, target_batch, kwargs)
-        lambda_nce = self._nce_weight()
-
-        # feat_source is captured on the SAME forward that produces the translation
-        # ``y`` (G(x), then the encoder on y); both feat lists carry gradients
-        # so PatchNCE trains the encoder end-to-end.
-        y, feat_source = source_pass or self._forward_with_feats(real_a)
-        feat_translated = self._encode_features(y)
-
-        adv_g = _lsgan_g_loss(self.forward_of("discriminator")(y))
+    def _patch_nce(self, ctx: StepContext) -> torch.Tensor:
+        """PatchNCE between the features of the source pass and those of the translation."""
         nce = self.forward_of("nce_loss")(
-            y,
-            real_a,
+            ctx.graded.pred,
+            ctx.prepared.model_input,
             context={
-                "feat_source": feat_source,
-                "feat_translated": feat_translated,
+                "feat_source": ctx.prediction.intermediates,
+                "feat_translated": self._encode_features(ctx.graded.pred),
             },
         )
         if len(self.nce_loss.sampler.heads) != self._nce_head_count:
@@ -437,13 +424,21 @@ class CUTTrainingStrategy(BaseTrainingStrategy, AdversarialMixin):
                 "opt_g nor the DDP wrapper, so it would never train. Its encoder feature "
                 "widths must match the warm-up in _materialize_nce_heads."
             )
+        return nce
 
-        g_total = self._adv_weight() * adv_g + lambda_nce * nce
-        # Declared ``role: source`` image losses (e.g. MIND-SSC) lock structure to the input.
-        extra, components = unpaired_source_terms(self, y, real_a)
-        if extra is not None:
-            g_total = g_total + extra
-        return {"g_total_loss": g_total, "adv_g": adv_g, "nce": nce, **components}
+    _step_computer = source_role_computer
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        real_a, _ = self._resolve_domains(step.input_batch, step.target_batch, step.extras)
+        return PreparedInputs(
+            real_a, batch_context={"target": real_a, "source_pass": step.extras.get("source_pass")}
+        )
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        """The translation and its encoder features, from one pass: PatchNCE trains the encoder."""
+        source_pass = prepared.batch_context["source_pass"]
+        translation, features = source_pass or self._forward_with_feats(prepared.model_input)
+        return Prediction(translation, intermediates=features)
 
     # ------------------------------------------------------------------ #
     # Two-optimizer alternating step (D on discriminator, G on generator + NCE head)

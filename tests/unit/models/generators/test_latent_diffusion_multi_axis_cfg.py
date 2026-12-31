@@ -75,7 +75,7 @@ def test_missing_axis_lists_raise():
 
 def test_registry_resolves_the_real_class_and_the_mechanism_fires(monkeypatch):
     """Reachability: factory -> class; training drop and scheduled guidance both act."""
-    from spectramr.models.factories.model_factory import get_model_factory
+    from spectramr.models.construction.construct import construct_generator
     from spectramr.models.generators import latent_cfg
     from spectramr.models.init_registry import populate_model_registry
     from spectramr.models.registry import MODEL_REGISTRY
@@ -84,7 +84,7 @@ def test_registry_resolves_the_real_class_and_the_mechanism_fires(monkeypatch):
     assert MODEL_REGISTRY.get("latent_diffusion_multi_axis_cfg")["class"] is (
         LatentDiffusionMultiAxisCFG
     )
-    gen = get_model_factory().create_generator("latent_diffusion_multi_axis_cfg", **_tiny())
+    gen = construct_generator("latent_diffusion_multi_axis_cfg", **_tiny())
     assert isinstance(gen, LatentDiffusionMultiAxisCFG)
     assert gen.cfg_guidance_record["cfg_weights"] == {"condition": 2.0}
     assert gen.cfg_guidance_record["cfg_schedule"]["condition"]["type"] == "linear"

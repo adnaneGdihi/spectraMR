@@ -13,8 +13,10 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from spectramr.infrastructure.training.loop_state import LoopState  # noqa: E402
 from spectramr.infrastructure.training.strategies.jepa_masks import multi_block_mask  # noqa: E402
 from spectramr.infrastructure.training.strategies.jepa_targets import GEOMETRY_DIM  # noqa: E402
+from tests.utils.weight_table_stub import weight_table  # noqa: E402
 
 
 def test_multi_block_mask_contract() -> None:
@@ -53,6 +55,8 @@ def _jepa(seed: int):
     torch.manual_seed(seed)
     gen = torch.nn.Linear(5, 5)
     s = object.__new__(JEPAStrategy)
+    s.loop_state = LoopState()
+    s._loss_weight_table = weight_table({"embedding_prediction": 1.0})
     s.env = SimpleNamespace(generator=gen, opt_g=torch.optim.Adam(gen.parameters()))
     s._target_encoder = None
     s._predictor = None
@@ -138,7 +142,8 @@ def _resolved_jepa():
     s.env = SimpleNamespace(generator=gen, opt_g=torch.optim.Adam(gen.parameters()))
     s._target_encoder = s._predictor = s._probe = None
     s.adapter_chains = {}
-    s.loop_state = SimpleNamespace(iteration=1, epoch=0)
+    s.loop_state = LoopState(iteration=1)
+    s._loss_weight_table = weight_table({"embedding_prediction": 1.0})
     s.config, s.device = (
         SimpleNamespace(
         parallel=None,
@@ -156,7 +161,7 @@ def _resolved_jepa():
 def test_training_mode_jepa_predicts_bottleneck_block_embeddings() -> None:
     s = _resolved_jepa()
     out = s._compute_losses_impl({"input": torch.rand(2, 1, 16, 16)})
-    out["loss_total"].backward()
+    out["g_total_loss"].backward()
     # The predictor takes the 6-channel bottleneck embedding plus the block geometry,
     # not the pooled one-channel output.
     assert s._predictor[0].in_features == 6 + GEOMETRY_DIM

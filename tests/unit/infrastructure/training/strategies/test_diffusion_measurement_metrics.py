@@ -32,6 +32,7 @@ from spectramr.core.metrics.heldout_ring_judge import HELDOUT_RING_METRICS
 from spectramr.core.metrics.heldout_sampler_judge import KINDS as SAMPLER_KINDS
 from spectramr.core.metrics.heldout_sampler_judge import SAMPLER_JUDGE_METRICS
 from spectramr.core.metrics.heldout_selector import COMPOSITES
+from spectramr.core.metrics.guide_gain import GUIDE_GAIN_METRICS
 from spectramr.core.metrics.input_noise_gain import INPUT_NOISE_GAIN_METRICS
 from spectramr.core.metrics.registry import MetricsRegistry
 from spectramr.core.metrics.types import MetricSpec, ValidationMetricsConfig
@@ -63,6 +64,8 @@ _EMPTY_BY_CONSTRUCTION = frozenset(
                 "ring_power_over_signal",
                 "ring_heldout_slope_dev",
                 "ring_power_over_signal_dev",
+                "ring_guide_gain",
+                "ring_guide_error_gap",
             )
             for ring in ("mid1", "mid2")
         ),
@@ -132,6 +135,7 @@ def _context(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> Me
         heldout_b=target,
         acquirable=acquirable_bins(target),
         pred_alt=0.5 * pred,
+        pred_null_guide=0.5 * pred,
         # A residual sampler's members: two draws around pred on the unmeasured bins.
         members=pred + 0.1 * torch.randn(2, *pred.shape, dtype=pred.dtype) * (1.0 - mask),
         mu=pred,
@@ -322,8 +326,9 @@ def test_the_seam_passes_complex_images_and_the_acquired_kspace() -> None:
     out = _host()._measurement_aware_metrics(
         _interleaved(pred), _interleaved(target), _interleaved(measured), spy, mask
     )
-    # No second forward ran, so the input-noise gain is not asked for at all.
-    assert set(out) == set(WANTED) - _JUDGE - set(INPUT_NOISE_GAIN_METRICS) - set(SAMPLER_JUDGE_METRICS)
+    # No second forward ran, so neither gain is asked for at all.
+    gains = set(INPUT_NOISE_GAIN_METRICS) | set(GUIDE_GAIN_METRICS)
+    assert set(out) == set(WANTED) - _JUDGE - gains - set(SAMPLER_JUDGE_METRICS)
     call, k_call = spy.calls
     image_wanted = tuple(n for n in WANTED if n not in DiffusionTrainingStrategy._K_SPACE_METRICS)
     assert call["only"] == image_wanted
@@ -332,7 +337,7 @@ def test_the_seam_passes_complex_images_and_the_acquired_kspace() -> None:
     assert k_call["only"] == tuple(
         n
         for n in DiffusionTrainingStrategy._K_SPACE_METRICS
-        if n not in INPUT_NOISE_GAIN_METRICS and n not in SAMPLER_JUDGE_METRICS
+        if n not in gains and n not in SAMPLER_JUDGE_METRICS
     )
     assert k_call["pred"].shape == (1, 1, 16, 16) and torch.is_complex(k_call["pred"])
     ctx = call["context"]
@@ -348,7 +353,9 @@ def test_the_seam_hands_ndcr_the_prediction_kspace_before_the_coil_combine() -> 
     # The model layout: [r0, i0, r1, i1, ...] per coil.
     stacked = torch.stack([k.real, k.imag], dim=2).flatten(1, 2)
     host = _host()
-    host._select_batch_compatible_smaps = lambda batch: torch.full((2, 4, 8, 8), 0.5, dtype=torch.complex64)
+    host._select_batch_compatible_smaps = lambda batch: torch.full(
+        (2, 4, 8, 8), 0.5, dtype=torch.complex64
+    )
     spy = _SpyComputer()
     host._measurement_aware_metrics(stacked, stacked, stacked, spy, torch.ones(2, 1, 8, 8))
     ctx = spy.calls[0]["context"]

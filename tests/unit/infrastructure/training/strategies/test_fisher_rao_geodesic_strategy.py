@@ -9,9 +9,12 @@ import torch
 from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.fisher_rao_geodesic_strategy import (
     FisherRaoGeodesicStrategy,
-    compute_fisher_rao_loss,
 )
 from spectramr.models.generators.fisher_rao_geodesic_net import FisherRaoGeodesicNet
+from tests.unit.infrastructure.training.strategies._inline_step import (
+    inline_step,
+    inline_strategy,
+)
 from tests.utils.weight_table_stub import weight_table
 
 
@@ -28,10 +31,15 @@ def _batch() -> dict:
     }
 
 
+def _losses(model, batch: dict, l1_weight: float = 1.0) -> dict:
+    strategy = inline_strategy(FisherRaoGeodesicStrategy, model, {"l1": l1_weight})
+    return inline_step(strategy, batch)
+
+
 def test_loss_keys_and_finite() -> None:
-    out = compute_fisher_rao_loss(_net(), _batch())
-    assert {"loss_total", "loss_l1"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _losses(_net(), _batch())
+    assert {"g_total_loss", "loss_l1"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_loss_reduces() -> None:
@@ -43,13 +51,13 @@ def test_loss_reduces() -> None:
     out = None
     for _ in range(60):
         opt.zero_grad(set_to_none=True)
-        out = compute_fisher_rao_loss(m, batch)
-        out["loss_total"].backward()
+        out = _losses(m, batch)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
-            first = float(out["loss_total"].detach())
+            first = float(out["g_total_loss"].detach())
     assert out is not None and first is not None
-    assert float(out["loss_total"].detach()) < first
+    assert float(out["g_total_loss"].detach()) < first
 
 
 def test_compute_losses_accepts_canonical_trainingbatch() -> None:
@@ -59,29 +67,11 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     strat = object.__new__(FisherRaoGeodesicStrategy)
     strat.loop_state = LoopState()
     strat.env = types.SimpleNamespace(generator=_net())
-    strat._fr_lambda_l1 = 1.0
-    strat._loss_weight_table = weight_table({"l1": strat._fr_lambda_l1})
+    strat._loss_weight_table = weight_table({"l1": 1.0})
     out = strat._compute_losses_impl(
         input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
     )
-    assert torch.isfinite(out["loss_total"])
-
-
-def test_compute_losses_rejects_tensor_batch() -> None:
-    import pytest
-
-    strat = object.__new__(FisherRaoGeodesicStrategy)
-    strat.loop_state = LoopState()
-    strat.env = types.SimpleNamespace(generator=_net())
-    strat._fr_lambda_l1 = 1.0
-    strat._loss_weight_table = weight_table({"l1": strat._fr_lambda_l1})
-    with pytest.raises(ValueError, match="mapping batch"):
-        strat._compute_losses_impl(
-            input_batch=torch.rand(2, 1, 16, 16),
-            target_batch=torch.rand(2, 1, 16, 16),
-            epoch=0,
-            batch=torch.rand(2, 1, 16, 16),
-        )
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_validation_forward_in_unit_range_uses_both_fields() -> None:
@@ -127,10 +117,6 @@ def test_strategy_registered_and_config_mounted() -> None:
 
 
 def test_contrast_id_threaded_to_model() -> None:
-    from spectramr.infrastructure.training.strategies.fisher_rao_geodesic_strategy import (
-        compute_fisher_rao_loss,
-    )
-
     seen: dict = {}
 
     def spy(x, *, field_strength, field_strength_target, contrast_id=None, **_):
@@ -145,25 +131,18 @@ def test_contrast_id_threaded_to_model() -> None:
         "field_strength_target": torch.tensor([7.0, 7.0]),
         "contrast_id": cid,
     }
-    compute_fisher_rao_loss(spy, batch)
+    _losses(spy, batch)
     assert seen["cid"] is cid
 
 
 def test_effective_l1_weight_is_lambda_l1_not_image_losses() -> None:
-    """Regression (b34-M1): the effective L1 weight is the training-block lambda_l1
-    threaded as ``compute_fisher_rao_loss(..., lambda_l1=...)``, NOT ``losses.image_losses``.
-
-    FisherRaoGeodesicStrategy is an inline-loss strategy that never routes ``image_losses``
-    through the LossBuilder, so ``loss_total`` must scale EXACTLY with ``lambda_l1`` while
-    ``loss_l1`` stays weight-independent. This pins the config-facade fix: the YAML
-    ``image_losses[l1].weight`` is a schema placeholder, never the gradient authority.
-    """
+    """``g_total_loss`` scales exactly with the ``l1`` table weight; ``loss_l1`` does not."""
     net = _net()
     batch = _batch()
-    one = compute_fisher_rao_loss(net, batch, lambda_l1=1.0)
-    ten = compute_fisher_rao_loss(net, batch, lambda_l1=10.0)
+    one = _losses(net, batch, l1_weight=1.0)
+    ten = _losses(net, batch, l1_weight=10.0)
     # loss_l1 is the raw reconstruction error, independent of the weight.
     assert torch.allclose(one["loss_l1"], ten["loss_l1"])
     # loss_total == lambda_l1 * loss_l1 exactly (no image_losses contribution).
-    assert torch.allclose(one["loss_total"], one["loss_l1"])
-    assert torch.allclose(ten["loss_total"], 10.0 * ten["loss_l1"])
+    assert torch.allclose(one["g_total_loss"], one["loss_l1"])
+    assert torch.allclose(ten["g_total_loss"], 10.0 * ten["loss_l1"])

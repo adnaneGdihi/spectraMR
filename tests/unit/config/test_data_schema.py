@@ -1,5 +1,7 @@
+from typing import get_args
+
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from spectramr.config.schemas.data import (
     CachingPolicy,
@@ -9,6 +11,19 @@ from spectramr.config.schemas.data import (
     ManifestRoleConfigSchema,
     PriorLoadingConfigSchema,
 )
+
+
+def _field_at(schema: type[BaseModel], path: list[str]) -> bool:
+    """Whether ``path`` leads through nested blocks of ``schema`` to a field."""
+    for i, name in enumerate(path):
+        if name not in schema.model_fields:
+            return False
+        if i + 1 < len(path):
+            kinds = get_args(schema.model_fields[name].annotation) or (
+                schema.model_fields[name].annotation,
+            )
+            schema = next(k for k in kinds if isinstance(k, type) and issubclass(k, BaseModel))
+    return True
 
 
 class TestDataConfigSchema:
@@ -230,13 +245,16 @@ class TestDataSplitSubBlock:
             # the ratchet advanced, which is the opposite of a totality claim.
             if rec.canonical.startswith("data.split.")
         }
-        assert len(moved) == 8, f"expected 8 split records, got {sorted(moved)}"
+        assert len(moved) == 9, f"expected 9 split records, got {sorted(moved)}"
         for legacy, canonical in moved.items():
-            leaf = canonical.split(".")[-1]
-            assert leaf in DataSplitConfigSchema.model_fields, (
+            assert _field_at(DataSplitConfigSchema, canonical.split(".")[2:]), (
                 f"{legacy} folds to {canonical}, which is not a field on the "
                 "sub-block -- the record points at nothing"
             )
+            if legacy.startswith("data.split."):
+                assert not _field_at(DataSplitConfigSchema, legacy.split(".")[2:]), (
+                    f"{legacy} is still a field beside {canonical}"
+                )
             assert legacy.split(".")[-1] not in DataConfigSchema.model_fields, (
                 f"{legacy} still exists FLAT as well; two spellings of one knob "
                 "is the problem this move exists to remove"
@@ -331,3 +349,10 @@ class TestDataSplitSubBlock:
             DataConfigSchema(
                 dataset_type="nifti_paired", split={"validaton_fraction": 0.2}
             )
+
+
+def test_the_training_block_copy_of_batch_size_is_refused() -> None:
+    from spectramr.config.schemas.training.base import TrainingStrategyConfigSchema
+
+    with pytest.raises(ValueError, match=r"data\.loader\.batch_size"):
+        TrainingStrategyConfigSchema(strategy_class="diffusion", batch_size=4)

@@ -10,7 +10,9 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 from spectramr.core.metrics.diagnostic_columns import TIMESTEP_SQERR_PREFIX, column_index
+from spectramr.infrastructure.reporting.legend import sparse_ticks
 from spectramr.infrastructure.reporting.metadata import RunMetadata, stamp_figure, write_sidecar
+from spectramr.infrastructure.reporting.palette import SERIES
 from spectramr.infrastructure.reporting.style import save_figure, use_default_style
 
 
@@ -34,8 +36,8 @@ def make(
     if not per_t.empty:
         rows.append((TIMESTEP_SQERR_PREFIX, "per-sample MSE", "timestep t (bin start)"))
     for m, ylabel, xlabel in (
-        (quality_vs_nfe, "PSNR", "NFE"),
-        (cfg_sweep, "PSNR", "CFG scale"),
+        (quality_vs_nfe, "PSNR (dB)", "sampling steps (NFE)"),
+        (cfg_sweep, "PSNR (dB)", "guidance scale"),
     ):
         if m in set(df["metric"].unique()):
             rows.append((m, ylabel, xlabel))
@@ -47,20 +49,22 @@ def make(
     for i, (m, ylab, xlab) in enumerate(rows):
         ax = axes[0][i]
         if m == TIMESTEP_SQERR_PREFIX:
-            ax.plot(per_t.index, per_t.values, color="#0072B2", marker="o", markersize=2)
+            ax.plot(per_t.index, per_t.values, color=SERIES, marker="o", markersize=2)
             ax.set_yscale("log")
             ax.set_xlabel(xlab)
             ax.set_ylabel(ylab)
-            ax.set_title("error vs timestep (last 25% of steps)", fontsize=8)
+            ax.set_title("Error by timestep, last quarter of training")
+            sparse_ticks(ax)
             continue
         sub = df[df["metric"] == m]
         # Use 'step' column as the abscissa (binned timestep / NFE / scale)
         med = sub.groupby("step")["value"].median()
         if not med.empty:
-            ax.plot(med.index, med.values, color="#0072B2")
+            ax.plot(med.index, med.values, color=SERIES)
         ax.set_xlabel(xlab)
         ax.set_ylabel(ylab)
-        ax.set_title(m, fontsize=8)
+        ax.set_title(f"Quality by {xlab}")
+        sparse_ticks(ax)
     fig.tight_layout()
     if metadata is not None:
         stamp_figure(fig, metadata)

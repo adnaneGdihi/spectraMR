@@ -278,3 +278,15 @@ __all__ = [
     "normalize_inference_overrides",
     "write_source",
 ]
+
+
+def inference_flag_kwargs(args: argparse.Namespace) -> dict:
+    """The flags ``infer`` and ``predict`` hand to both the preamble and the pipeline."""
+    names = (
+        "legacy_checkpoint_timesteps",
+        "pe_gap_rule",
+        "reverse_mode",
+        "reverse_observed_input",
+    )
+    flags = {name: getattr(args, name, None) for name in names}
+    return {"from_yaml": bool(getattr(args, "from_yaml", False)), **flags}

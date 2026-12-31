@@ -35,7 +35,6 @@ host strategy uses this loss as one of the objectives).
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -111,7 +110,9 @@ class BlochSignalSynthesisConsistencyLoss(nn.Module):
         - ``observed_contrasts``: ``[B, N_c, H, W]`` measured magnitudes.
         - ``acquisition_params``: list of length ``N_c`` of dicts with
           keys ``TR_ms``, ``TE_ms``, ``FA_deg``. The order must match
-          the channel order of ``observed_contrasts``.
+          the channel order of ``observed_contrasts``. Each value is a number or a
+          ``[B]`` tensor. With ``FA_deg`` 90 the equation is the ideal spin echo's.
+        - ``adc``: ``[B, 1, H, W]`` in mm^2/s, required once an entry has ``b_s_per_mm2``.
     """
 
     def __init__(self, weight: float = 1.0, eps: float = 1e-3) -> None:
@@ -130,6 +131,7 @@ class BlochSignalSynthesisConsistencyLoss(nn.Module):
         pd: torch.Tensor,
         observed_contrasts: torch.Tensor,
         acquisition_params: Sequence[Mapping[str, Any]],
+        adc: torch.Tensor | None = None,
         **_: object,
     ) -> torch.Tensor:
         if observed_contrasts.dim() != 4:
@@ -153,22 +155,29 @@ class BlochSignalSynthesisConsistencyLoss(nn.Module):
         synth_channels = []
         for params in acquisition_params:
             try:
-                tr = float(params["TR_ms"])
-                te = float(params["TE_ms"])
-                fa_deg = float(params["FA_deg"])
+                tr, te, fa_rad = (
+                    torch.as_tensor(params[key], dtype=pd.dtype, device=pd.device).view(-1, 1, 1, 1)
+                    for key in ("TR_ms", "TE_ms", "FA_deg")
+                )
             except KeyError as exc:
                 raise ValueError(
                     f"acquisition_params entry missing key {exc.args[0]!r}; "
                     "expected TR_ms, TE_ms, FA_deg."
                 ) from exc
-            fa_rad = math.radians(fa_deg)
-            sin_a = math.sin(fa_rad)
-            cos_a = math.cos(fa_rad)
+            fa_rad = torch.deg2rad(fa_rad)
+            sin_a, cos_a = torch.sin(fa_rad), torch.cos(fa_rad)
 
             e1 = torch.exp(-tr / t1_safe)
             spgr = (sin_a * (1.0 - e1)) / (1.0 - cos_a * e1).clamp_min(self.eps)
             t2_decay = torch.exp(-te / t2_safe)
             synth = pd * spgr * t2_decay  # [B, 1, H, W]
+            if "b_s_per_mm2" in params:
+                if adc is None:
+                    raise ValueError(
+                        "acquisition_params carry b_s_per_mm2, so the synthesis needs an adc map"
+                    )
+                b = torch.as_tensor(params["b_s_per_mm2"], dtype=pd.dtype, device=pd.device)
+                synth = synth * torch.exp(-b.view(-1, 1, 1, 1) * adc)
             synth_channels.append(synth)
 
         synth_stack = torch.cat(synth_channels, dim=1)  # [B, N_c, H, W]

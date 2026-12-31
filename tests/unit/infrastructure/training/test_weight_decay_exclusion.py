@@ -18,6 +18,7 @@ from spectramr.infrastructure.training.weight_decay_exclusion import (  # noqa: 
     WEIGHT_DECAY_EXCLUDE_CATEGORIES,
     apply_weight_decay_exclusion,
     classify_parameters,
+    exempt_from_weight_decay,
 )
 from spectramr.models.blocks.attention import IdentityAtInitAttention  # noqa: E402
 from spectramr.models.generators.attention_gamma_groups import (  # noqa: E402
@@ -319,3 +320,42 @@ def test_an_undeclared_category_on_a_module_class_raises() -> None:
 
     with pytest.raises(ValueError, match="weight_decay_category='embedding'"):
         classify_parameters(_Bad())
+
+
+class _Log(nn.Module):
+    never_weight_decay = frozenset({"log_mu"})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.log_mu = nn.Parameter(torch.tensor([-3.0]))
+        self.weight = nn.Parameter(torch.ones(4, 4))
+
+
+@pytest.mark.parametrize("exclude", [(), ("bias",), ("gamma",)])
+def test_a_parameter_decay_would_change_the_meaning_of_never_decays(exclude) -> None:
+    model = nn.Sequential(nn.Conv2d(2, 4, 3), _Log())
+    decay = _wd_by_param(build_optimizer_from_spec(_spec(exclude), model))
+    assert decay[id(model[1].log_mu)] == 0
+    assert decay[id(model[1].weight)] == decay[id(model[0].weight)] == WD
+    record = model.weight_decay_exclusion_record
+    assert record["never_decayed"] == ["1.log_mu"] and ("categories" in record) == bool(exclude)  # ty: ignore[invalid-argument-type, not-subscriptable, unsupported-operator]
+    assert len(decay) == len(list(model.parameters()))
+
+
+def test_a_learned_mu_is_not_pulled_towards_one() -> None:
+    from spectramr.infrastructure.physics.solver_layer import MuSpec, solver_layer
+
+    pytest.importorskip("spectramr_io.solvers")
+    layer = solver_layer("cg_sense", mu=MuSpec(0.05, learnable=True))
+    optimizer = build_optimizer_from_spec(_spec(), layer)
+    layer.log_mu.grad = torch.zeros_like(layer.log_mu)  # ty: ignore[invalid-assignment]
+    before = layer.log_mu.detach().clone()  # ty: ignore[missing-union-attribute]
+    optimizer.step()
+    assert torch.equal(layer.log_mu, before)
+
+
+def test_a_model_without_such_a_parameter_keeps_its_groups() -> None:
+    model = _Tiny()
+    params = list(model.parameters())
+    assert exempt_from_weight_decay(params, model, WD) is params
+    assert not hasattr(model, "weight_decay_exclusion_record")

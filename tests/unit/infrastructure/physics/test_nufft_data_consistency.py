@@ -17,14 +17,14 @@ from spectramr.infrastructure.physics.nufft_data_consistency import (
     align_sample_mask,
     sample_projection,
 )
-from spectramr.infrastructure.physics.trajectory_dispatch import get_trajectory
+from spectramr_io.masks import trajectory
 
 IM = (32, 32)
 
 
 @pytest.fixture(scope="module")
 def spiral():
-    return get_trajectory("spiral", im_size=IM)
+    return trajectory("spiral", IM)
 
 
 def _layer(**kw) -> NonCartesianDataConsistency:
@@ -231,6 +231,36 @@ def test_a_new_trajectory_length_is_estimated_again(spiral) -> None:
     assert len(layer._gram_norm) == 2
 
 
+def test_the_scale_of_one_trajectory_is_not_used_for_another(spiral) -> None:
+    """A grid and a spiral with as many samples differ 33-fold in ||A^H W A||: with the
+    grid's norm, ten steps on the spiral grew an image by thirteen orders of magnitude."""
+    line = torch.linspace(-torch.pi, torch.pi * (1 - 2 / IM[0]), IM[0])
+    grid = torch.stack([g.reshape(-1) for g in torch.meshgrid(line, line, indexing="ij")])
+    radius = torch.linspace(0, torch.pi, grid.shape[-1])
+    other = torch.stack([radius * torch.cos(32 * radius), radius * torch.sin(32 * radius)])
+    uniform = torch.ones(grid.shape[-1])
+    layer = _layer(mode="gradient")
+    x = torch.ones(1, 1, *IM, dtype=torch.complex64)
+    y = torch.ones(1, 1, grid.shape[-1], dtype=torch.complex64)
+    first = layer(x, y, grid, dcf=uniform)
+    assert first.isfinite().all()
+    assert layer(x, y, other, dcf=uniform).isnan().all()
+    assert layer(x, y, grid, dcf=2 * uniform).isnan().all()
+    assert torch.equal(layer(x, y, grid.clone(), dcf=uniform.clone()), first)
+
+
+def test_the_scale_covers_every_row_of_the_weights(spiral) -> None:
+    """The norm of the first row alone made a row with five times its weights diverge."""
+    traj, dcf = spiral
+    layer = _layer(mode="gradient")
+    x = torch.randn(2, 1, *IM, dtype=torch.complex64, generator=torch.Generator().manual_seed(0))
+    start = x.abs().square().sum(dim=(1, 2, 3))
+    y = torch.zeros(2, 1, traj.shape[-1], dtype=torch.complex64)
+    for _ in range(10):
+        x = layer(x, y, traj, dcf=torch.stack([dcf, 5 * dcf]))
+    assert (x.abs().square().sum(dim=(1, 2, 3)) < start).all()
+
+
 def test_a_learned_step_is_one_dimensional_for_fsdp2() -> None:
     """fully_shard shards dim 0 and raises on a 0-d parameter."""
     assert _layer(learn_step=True, step_size=0.5).step_size.shape == (1,)
@@ -402,8 +432,8 @@ _CALLER_SETTINGS = [
 
 @pytest.mark.parametrize("settings", _CALLER_SETTINGS)
 @pytest.mark.parametrize("sample_domain", [False, True])
-def test_the_folded_layer_matches_the_pre_fold_layer_bitwise(spiral, settings, sample_domain):
-    """The out-of-cohort callers' behaviour is unchanged: max |new - old| == 0."""
+def test_the_folded_layer_matches_the_pre_fold_layer_to_rounding(spiral, settings, sample_domain):
+    """The out-of-cohort callers' behaviour is unchanged; the two sum the Gram norm in another order."""
     from tests.unit.infrastructure.physics import _reference_non_cartesian_dc as old
 
     traj, dcf = spiral
@@ -416,4 +446,4 @@ def test_the_folded_layer_matches_the_pre_fold_layer_bitwise(spiral, settings, s
     kwargs = {"sample_mask": mask, "dcf": dcf, "is_sample_domain": sample_domain}
     new = NonCartesianDataConsistency(im_size=IM, **settings)(pred, y, traj, **kwargs)
     ref = old.NonCartesianDataConsistency(im_size=IM, **settings)(pred, y, traj, **kwargs)
-    assert float((new - ref).detach().abs().max()) == 0.0
+    torch.testing.assert_close(new, ref, rtol=1e-5, atol=1e-6)

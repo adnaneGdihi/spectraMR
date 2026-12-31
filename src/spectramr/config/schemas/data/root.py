@@ -4,6 +4,8 @@ from typing import Any, Literal
 
 from pydantic import ConfigDict, field_validator, model_validator
 
+from spectramr.config.schemas.strictness import DeadKeySchema
+
 from spectramr.config.schemas.data.coil_knob_rules import (
     coil_map_knobs_are_read,
     coil_subset_sees_every_coil_key,
@@ -14,6 +16,7 @@ from spectramr.config.schemas.data.data_rules import (
     migrate_legacy_sizes,
     validate_collation_consistency,
     validate_contrast_aware_requirements,
+    validate_val_whole_volume,
 )
 from spectramr.config.schemas.data.domain_rules import output_is_read_by_the_route
 from spectramr.config.schemas.data.groups import group_balanced_is_backed
@@ -22,6 +25,7 @@ from spectramr.config.schemas.data.identity_rules import (
     fold_dataset_type,
     normalise_acquisition_axes,
 )
+from spectramr.config.schemas.data.mixed import check_mixed
 from spectramr.config.schemas.data.modes import ModeConfigSchema
 from spectramr.config.schemas.data.repetition_rules import (
     emit_alternate_input_needs_a_second_repetition,
@@ -48,7 +52,7 @@ from spectramr.config.schemas.renames import (
 )
 
 
-class DataConfigSchema(_DataBlockFields, _DataRepetitionFields, _DataTargetFields, _DataCoreFields):
+class DataConfigSchema(_DataBlockFields, _DataRepetitionFields, _DataTargetFields, _DataCoreFields, DeadKeySchema):
     """The Unified Data Configuration.
 
     Design Philosophy:
@@ -65,8 +69,38 @@ class DataConfigSchema(_DataBlockFields, _DataRepetitionFields, _DataTargetField
 
     model_config = ConfigDict(
         protected_namespaces=(),
-        extra="ignore",  # CRITICAL: Ignores old keys like 'lr_volume_dir' so configs don't crash
+        extra="ignore",  # DEAD_KEYS only
         frozen=True,
+    )
+    DEAD_KEYS = frozenset(
+        {
+            "acceleration",
+            "center_fraction",
+            "channels",
+            "coil_sensitivity_source",
+            "data_path",
+            "data_type",
+            "dataset_name",
+            "enable_geometric_standardization",
+            "ground_truth_folder",
+            "input_domain",
+            "input_hr_dir",
+            "input_lr_dir",
+            "limit_samples",
+            "loader_strategy",
+            "multicoil",
+            "normalization",
+            "phase",
+            "preprocessing",
+            "shape_spec",
+            "slice_aware",
+            "synthetic_samples",
+            "target_is_complex",
+            "transform_strategy",
+            "use_complex",
+            "val_batch_size",
+            "volume_format",
+        }
     )
 
     __folded_input_keys__ = folded_input_keys("data")
@@ -74,13 +108,8 @@ class DataConfigSchema(_DataBlockFields, _DataRepetitionFields, _DataTargetField
 
     # Retired flat spellings: `reject_renamed_keys` raises on each, naming its canonical path.
     #
-    # The reject half is not optional here even while the raise set is small.
-    # This block is `extra="ignore"`, so a raise-posture record with nothing
-    # to refuse it is not "retired" -- it is SILENTLY DROPPED, which the
-    # renames module docstring calls strictly worse than leaving the fold in
-    # place: the key stops working AND stops being visible. Promoting a
-    # drained record in a block without this validator converts a working
-    # fold into exactly that.
+    # Without it a retired spelling is refused as an unknown key, and the message
+    # does not say where the setting went.
     # The factories return untyped (cls, data) callables; pydantic accepts the
     # classmethod at runtime, and its protocol types cannot describe one built here.
     _reject_renamed = model_validator(mode="before")(
@@ -122,6 +151,12 @@ class DataConfigSchema(_DataBlockFields, _DataRepetitionFields, _DataTargetField
     def _slice_level_records_is_read_by_m4raw_only(self) -> "DataConfigSchema":
         """``slice_level_records`` is consumed only by the m4raw route."""
         slice_level_records_is_read_by_m4raw_only(self)
+        return self
+
+    @model_validator(mode="after")
+    def _mixed_sides_are_served_together(self) -> "DataConfigSchema":
+        """``data.mixed`` pairs simulated scans with a real k-space route of one layout."""
+        check_mixed(self)
         return self
 
     @model_validator(mode="after")
@@ -195,6 +230,12 @@ class DataConfigSchema(_DataBlockFields, _DataRepetitionFields, _DataTargetField
     def validate_collation_consistency(self) -> "DataConfigSchema":
         """Validate collation configuration consistency with other data settings."""
         validate_collation_consistency(self)
+        return self
+
+    @model_validator(mode="after")
+    def _val_whole_volume_is_read(self) -> "DataConfigSchema":
+        """``sampling.val_whole_volume`` needs the slice-window NIfTI route."""
+        validate_val_whole_volume(self)
         return self
 
     @model_validator(mode="after")

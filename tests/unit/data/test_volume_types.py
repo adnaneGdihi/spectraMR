@@ -61,7 +61,7 @@ def test_protocols_and_reused_aliases():
     from spectramr.core import types as core
 
     assert t.KSpace is core.KSpace and t.Mask is core.Mask
-    assert isinstance({"a": 1}, t.Sample) and isinstance((0,) * 6, t.PatchLocation)
+    assert isinstance({"a": 1}, t.Sample)
 
 
 def _stack_reference(x):

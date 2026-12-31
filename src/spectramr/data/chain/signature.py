@@ -27,7 +27,7 @@ Design notes:
 - **Forward-compatible.** When a new transform with new kwargs lands,
   it shows up in the signature automatically via its class name. Only
   if its behavior depends on a non-default kwarg do we need to add it
-  to ``_LOAD_BEARING_KWARGS``.
+  to ``signature_options.LOAD_BEARING_KWARGS``.
 """
 
 from __future__ import annotations
@@ -37,6 +37,8 @@ import json
 import logging
 from collections.abc import Iterable
 from typing import Any, Protocol, cast
+
+from spectramr.data.chain.signature_options import LOAD_BEARING_KWARGS
 
 logger = logging.getLogger(__name__)
 
@@ -76,24 +78,19 @@ _DATA_NEUTRAL_CLASS_NAMES: frozenset[str] = frozenset(
 )
 
 
-# Per-transform-class, the kwargs that materially change the output.
-# Any kwarg NOT listed here is dropped from the signature — keeps the
-# hash stable when an unrelated default changes between TorchIO versions.
-_LOAD_BEARING_KWARGS: dict[str, tuple[str, ...]] = {
-    "Resample": ("target", "image_interpolation", "label_interpolation"),
-    "CropOrPad": ("target_shape", "padding_mode", "mask_name"),
-    "RescaleIntensity": ("out_min_max", "percentiles"),
-    "ZNormalization": ("masking_method", "zero_std", "eps"),
-    "ToCanonical": (),
-    "EnsureShapeMultiple": ("target_multiple",),
-    "_ResampleToReferenceTransform": ("target_shape",),
-    "_EnsureMinimumSpatialSize": ("min_size",),
-    "CoilCombineTransform": ("method",),
-    "KSpaceTruncation": ("size", "kspace_dataset"),
-    "CoilSubset": ("kept_coils", "reference"),
-    "NoiseGateTransform": ("keys", "threshold_percentile", "mask_value"),
-    "Compose": (),  # Composite — children handled by recursion.
-}
+#: What a checkpoint holds for ``_ResampleToReferenceTransform`` and the affine reset, which now
+#: follows it. The network's input is the reference of that step, so the order leaves it as it was.
+_RESET, _TO_REFERENCE = "EnsureSpatialConsistency", "_ResampleToReferenceTransform"
+
+
+def _as_recorded(chain: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``chain`` with the reset ahead of the geometry steps, where checkpoints have it."""
+    names = [entry["cls"] for entry in chain]
+    if [_TO_REFERENCE, _RESET] not in [names[i : i + 2] for i in range(len(names))]:
+        return chain
+    at = names.index(_TO_REFERENCE)
+    first = at - 1 if at and names[at - 1] == "BundleMultiEcho" else at
+    return [*chain[:first], chain[at + 1], *chain[first : at + 1], *chain[at + 2 :]]
 
 
 def _classname(obj: Any) -> str:
@@ -112,7 +109,7 @@ def _serialize_kwargs(transform: Any) -> dict[str, Any]:
     their class name alone goes into the signature.
     """
     cls = _classname(transform)
-    keys = _LOAD_BEARING_KWARGS.get(cls)
+    keys = LOAD_BEARING_KWARGS.get(cls, getattr(transform, "signature_options", None))
     if keys is None:
         return {}
     out: dict[str, Any] = {}
@@ -186,7 +183,7 @@ def compute_transform_signature(
                 "kwargs": _serialize_kwargs(t),
             }
         )
-    blob = json.dumps(chain, sort_keys=True).encode("utf-8")
+    blob = json.dumps(_as_recorded(chain), sort_keys=True).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
 
 

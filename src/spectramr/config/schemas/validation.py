@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .change_probe import ChangeProbeConfigSchema
 from .data.loader import DEFAULT_DEVICE_PREFETCH, validate_device_prefetch
 from .enums import SelectionRule, TwinSeverityAxis
 from .held_out import HeldOutTwinConfigSchema
@@ -103,9 +104,7 @@ class ValidationScheduleConfigSchema(BaseModel):
         default=1,
         ge=1,
         description=(
-            "Run validation every N epochs. Only consulted in epoch-based mode; "
-            "`IterationCounterService.should_validate` takes it as its "
-            "`frequency_epochs` argument."
+            "Run validation every N epochs. Only consulted in epoch-based mode."
         ),
     )
 
@@ -301,6 +300,17 @@ class TestTimeOptimizationConfigSchema(BaseModel):
     )
 
 
+class DownstreamSegmentationConfigSchema(BaseModel):
+    """A trained segmenter that scores predictions; absent means off, there is no default model."""
+
+    model_config = _VAL_SUBBLOCK
+
+    checkpoint: str = Field(description="Checkpoint of a SegmentationStrategy run.")
+    config: str | None = Field(
+        None, description="Its training YAML, when no resolved_config.json sits beside it."
+    )
+
+
 class ValidationScoringConfigSchema(BaseModel):
     """*What* validation measures.
 
@@ -388,6 +398,15 @@ class ValidationScoringConfigSchema(BaseModel):
             "ModelValidationMixin.validation_step."
         ),
     )
+    coil_support_metrics: bool = Field(
+        default=False,
+        description=(
+            "Also score mse, nmse, psnr and ssim (those the arm computes) inside the support of the "
+            "batch's coil maps, as `val_support_<m>`, and the zero-filled input as "
+            "`val_zf_support_<m>`. The support is `coil_support` of the maps and reads no model "
+            "output. Raises without coil maps or a data range. Read by ModelValidationMixin."
+        ),
+    )
     measurement_maps: Literal["off", "metrics"] = Field(
         default="off",
         description=(
@@ -426,6 +445,19 @@ class ValidationScoringConfigSchema(BaseModel):
             "recorruptions of each validation input, the estimator the R2R objective "
             "defines, instead of the model on the raw repetition. `pred_alt` is formed "
             "the same way, and the average is taken before coil_manifold_projection."
+        ),
+    )
+    downstream_segmentation: DownstreamSegmentationConfigSchema | None = Field(
+        None,
+        description="Adds val_downstream_segmentation_dice (test pass included): foreground "
+        "Dice of the segmenter on the prediction against the segmenter on the target.",
+    )
+    change_probe: ChangeProbeConfigSchema | None = Field(
+        default=None,
+        description=(
+            "Inject a known change into the second repetition of each validation slice and "
+            "score how small a change the arm can show (the `change_*` and `pair_*` metrics). "
+            "Needs data.emit_alternate_input and data.emit_heldout_repetitions."
         ),
     )
 

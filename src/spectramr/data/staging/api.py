@@ -9,7 +9,6 @@ never removes a leased set.
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -21,13 +20,12 @@ from typing import Any
 from . import room
 from .evict import evict_lru, remove_stale_partials
 from .layout import (
-    VERSION_PREFIX,
     StagingNoSpaceError,
     dest_path,
     file_key,
-    set_key,
     set_key_of,
     stage_dir,
+    tree_path,
 )
 from .locks import acquire_set_lease, copy_region, exclusive
 from .report import StageReport, record
@@ -228,12 +226,11 @@ def stage_tree(cfg: Any, root: str | Path, rel_paths: Iterable[str]) -> str:
     files = [root / r for r in rels]
     _require_files(files)
     stats = {f: f.stat() for f in files}
-    digest = set_key([(r, stats[root / r]) for r in rels])
-    tree_rel = Path(str(root.resolve()).lstrip(os.sep))
+    tree_rel = tree_path(root, [(r, stats[root / r]) for r in rels])
     rel_of = dict(zip(files, rels, strict=True))
 
     def dest_of(stage: Path, src: Path) -> Path:
-        return stage / tree_rel / f"{VERSION_PREFIX}{digest}" / rel_of[src]
+        return stage / tree_rel / rel_of[src]
 
     dests, _ = _stage(cfg, files, stats, dest_of)
     tree = dests[files[0]]

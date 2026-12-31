@@ -31,20 +31,9 @@ from spectramr.models.blocks.contrast_conditioning import (
     build_contrast_sequence,
     contrast_sequence_dim,
 )
+from spectramr.models.blocks.double_conv import gn_double_conv
 from spectramr.models.blocks.fisher_rao_sphere import fisher_rao_geodesic_step
 from spectramr.models.registry import register_model
-
-
-def _conv_block(cin: int, cout: int) -> nn.Sequential:
-    g = min(8, cout)
-    return nn.Sequential(
-        nn.Conv2d(cin, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-        nn.Conv2d(cout, cout, 3, padding=1),
-        nn.GroupNorm(g, cout),
-        nn.SiLU(),
-    )
 
 
 @register_model(name="fisher_rao_geodesic_net", training_mode="fisher_rao_geodesic")
@@ -54,7 +43,7 @@ class FisherRaoGeodesicNet(nn.Module):
     # delta=0 at init -> identity (near-identity start); the identity-collapse probe heuristic
     # would false-positive, so suppress it (the input-invariance #20 check stays active —
     # the map is genuinely input-dependent). dead_loss is also suppressed: the real objective
-    # is computed by FisherRaoGeodesicStrategy (compute_fisher_rao_loss), NOT the configured
+    # is computed by FisherRaoGeodesicStrategy, NOT the configured
     # placeholder image_losses, and the near-identity init drives that placeholder l1 to ~0 on
     # the probe's phantom — a false dead-loss verdict for an arm that trains on the cluster.
     synthetic_forward_probe_skip: ClassVar[set[str]] = {"identity_collapse", "dead_loss"}
@@ -82,7 +71,7 @@ class FisherRaoGeodesicNet(nn.Module):
         self.num_contrasts = int(num_contrasts)
         self.width = int(width)
         self.lift = nn.Conv2d(1, width, 3, padding=1)
-        self.blocks = nn.ModuleList(_conv_block(width, width) for _ in range(num_blocks))
+        self.blocks = nn.ModuleList(gn_double_conv(width, width) for _ in range(num_blocks))
         # Per-block FiLM (gamma, beta) from (log10 b_s, log10 b_t) [dim 2], plus a contrast
         # one-hot appended when conditioning is on; zero-init -> identity FiLM.
         cond_in = contrast_sequence_dim(2, self.num_contrasts, self.use_contrast_conditioning)

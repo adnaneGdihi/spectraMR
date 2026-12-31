@@ -8,11 +8,11 @@ the symmetry of voxel-level reconstruction.
 
 Per-token modulation::
 
-    (γ_in, β_in, γ_out, β_out) = MLP(contrast_embedding)
-    x_mod  = (1 + γ_in) * x + β_in
+    (gamma_in, β_in, gamma_out, β_out) = MLP(contrast_embedding)
+    x_mod  = (1 + gamma_in) * LayerNorm(x) + β_in
     h_fwd  = Mamba_fwd(x_mod)
     h_bwd  = flip(Mamba_bwd(flip(x_mod)))
-    y      = (1 + γ_out) * proj([h_fwd, h_bwd]) + β_out
+    y      = (1 + gamma_out) * proj([h_fwd, h_bwd]) + β_out
 
 The MLP shape mirrors :class:`FiLMConditioner` in
 :mod:`spectramr.infrastructure.physics.fno_epg`. Reuses the
@@ -60,6 +60,9 @@ class FiLMMambaBlock(nn.Module):
         self.d_model = d_model
         self.contrast_dim = contrast_dim
 
+        # Mamba's gate multiplies its input by itself, so un-normalised tokens grow from block to
+        # block and overflow on a bright patch.
+        self.norm = nn.LayerNorm(d_model)
         self.mamba_fwd = MambaBlock(d_model=d_model, d_state=d_state, d_conv=d_conv, expand=expand)
         self.mamba_bwd = MambaBlock(d_model=d_model, d_state=d_state, d_conv=d_conv, expand=expand)
 
@@ -108,7 +111,7 @@ class FiLMMambaBlock(nn.Module):
         gamma_out = gamma_out.unsqueeze(1)
         beta_out = beta_out.unsqueeze(1)
 
-        x_mod = (1.0 + gamma_in) * x + beta_in
+        x_mod = (1.0 + gamma_in) * self.norm(x) + beta_in
         h_fwd = self.mamba_fwd(x_mod)
         h_bwd = self.mamba_bwd(torch.flip(x_mod, dims=(1,))).flip(dims=(1,))
         h = self.bidir_proj(torch.cat([h_fwd, h_bwd], dim=-1))

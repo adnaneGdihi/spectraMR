@@ -136,10 +136,9 @@ def test_schema_is_frozen() -> None:
         cfg.base_acceleration = 99.0
 
 
-def test_extra_fields_silently_ignored() -> None:
-    """Unknown fields don't raise (``extra='ignore'``)."""
-    cfg = AccelerationConfigSchema(legacy_alias=42)
-    assert cfg.base_acceleration == 4.0
+def test_a_misspelled_key_is_refused_with_the_closest_name() -> None:
+    with pytest.raises(ValidationError, match="did you mean 'min_center_fraction'"):
+        AccelerationConfigSchema(min_centre_fraction=0.02)
 
 
 # ---------------------------------------------------------------------------

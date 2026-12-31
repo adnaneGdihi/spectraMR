@@ -1,19 +1,18 @@
 """Regression: the low-rank + sparse (RPCA) decomposition must actually run.
 
-2026-05-31 audit — :class:`LowRankSparseStrategy._compute_losses_impl` keyed
+2026-05-31 audit — :class:`LowRankSparseStrategy` keyed
 the entire RPCA splitting on ``batch.get("prediction")``, a key the parent
 :class:`ReconstructionTrainingStrategy` never writes. The lookup therefore
 always returned ``None`` and the strategy silently degraded to a plain
 reconstruction loss — the L+S decomposition (the whole paradigm) never ran.
 
-The fix re-runs the generator (``self.env.generator``) on the resolved input
-to obtain the temporal stack X, then performs ``X = L + S`` and adds the
-nuclear / sparse / consistency terms onto the base recon loss.
+The strategy decomposes the prediction the reconstruction step just graded
+as ``X = L + S``: it declares the nuclear / sparse / consistency terms for the
+step engine.
 
 These tests construct the strategy via ``object.__new__`` (bypassing the heavy
 ``ReconstructionTrainingStrategy.__init__``) and set only the attributes the
-tested method touches. ``super()._compute_losses_impl`` is patched to return a
-controlled base dict so the test isolates the decomposition behavior.
+terms touch, and compute the terms on a prediction as the engine does.
 """
 
 from __future__ import annotations
@@ -47,7 +46,7 @@ class _StubGenerator(torch.nn.Module):
 
 
 def _make_strategy(generator):
-    """A strategy with only the attrs ``_compute_losses_impl`` touches."""
+    """A strategy with only the attrs the terms touch."""
     s = object.__new__(LowRankSparseStrategy)
     s.env = types.SimpleNamespace(generator=generator)
     s.device = torch.device("cpu")
@@ -60,88 +59,53 @@ def _make_strategy(generator):
     return s
 
 
-def _base_dict():
-    # Mimic the parent's return: a recon loss bound to its own graph.
-    total = (torch.zeros(1, requires_grad=True) + 1.0).squeeze(0)
-    return {"loss_total": total, "g_total_loss": total}
+def _terms(strategy, prediction):
+    """The declared terms, computed on ``prediction`` as the step engine does."""
+    ctx = types.SimpleNamespace(graded=types.SimpleNamespace(pred=prediction))
+    return {term.name: term.compute(ctx) for term in strategy._plan_step(None)[1]}
 
 
 class TestLowRankSparseDecompose:
-    def test_decomposition_runs_and_terms_in_loss_dict(self):
-        gen = _StubGenerator()
-        s = _make_strategy(gen)
-        frames = torch.randn(2, 4, 8, 8)  # (B, T, H, W) temporal stack
+    def test_declares_the_three_terms(self):
+        s = _make_strategy(_StubGenerator())
+        out = _terms(s, s.env.generator(torch.randn(2, 4, 8, 8)))
 
-        with patch.object(
-            ReconstructionTrainingStrategy,
-            "_compute_losses_impl",
-            return_value=_base_dict(),
-        ):
-            out = s._compute_losses_impl(input_batch={"input": frames}, epoch=0)
-
-        # The fix: the RPCA terms are present (decomposition actually executed).
-        assert "loss_nuclear" in out
-        assert "loss_sparse" in out
-        assert "loss_ls_consistency" in out
+        assert list(out) == ["loss_nuclear", "loss_sparse", "loss_ls_consistency"]
         # Nuclear term is the reliable witness that the decomposition ran (the
         # sparse term can legitimately be 0 when the residual is fully below the
-        # soft-threshold tau, so it is not a robust "ran" signal).
+        # soft-threshold tau).
         assert out["loss_nuclear"].item() > 0.0
-        # The total absorbed the extra terms.
-        assert out["loss_total"].item() > 1.0
 
     def test_nuclear_sparse_terms_flow_gradient_to_generator(self):
         gen = _StubGenerator()
         s = _make_strategy(gen)
-        frames = torch.randn(2, 4, 8, 8)
-
-        with patch.object(
-            ReconstructionTrainingStrategy,
-            "_compute_losses_impl",
-            return_value=_base_dict(),
-        ):
-            out = s._compute_losses_impl(input_batch={"input": frames}, epoch=0)
-
-        # The decomposition was driven by gen(input), so backprop through the
-        # L+S terms must reach the generator's learnable scale.
-        rpca = out["loss_nuclear"] + out["loss_sparse"] + out["loss_ls_consistency"]
-        rpca.backward()
+        sum(_terms(s, gen(torch.randn(2, 4, 8, 8))).values()).backward()
         assert gen.scale.grad is not None
         assert torch.any(gen.scale.grad != 0)
 
-    def test_missing_generator_raises(self):
-        # Paradigm contract: no generator -> fail loudly, never silent no-op.
-        s = _make_strategy(generator=None)
-        with patch.object(
-            ReconstructionTrainingStrategy,
-            "_compute_losses_impl",
-            return_value=_base_dict(),
-        ):
-            try:
-                s._compute_losses_impl(
-                    input_batch={"input": torch.randn(2, 4, 8, 8)}, epoch=0
-                )
-            except RuntimeError as exc:
-                assert "generator" in str(exc)
-            else:
-                raise AssertionError("expected RuntimeError when generator is absent")
 
-    def test_tensor_input_path_decomposes(self):
-        # When the batch is a plain tensor (not a dict), the generator runs on
-        # input_batch directly.
-        gen = _StubGenerator()
-        s = _make_strategy(gen)
-        frames = torch.randn(2, 4, 8, 8)
+def test_one_svd_serves_the_three_terms_and_no_forward_is_run():
+    gen = _StubGenerator()
+    s = _make_strategy(gen)
+    frames = torch.randn(2, 4, 8, 8)
+    calls = []
+    gen.register_forward_hook(lambda *a: calls.append("forward"))
+    with patch.object(s, "_svt", wraps=s._svt) as svt:
+        _terms(s, frames)
+    assert svt.call_count == 1
+    assert calls == []
 
-        with patch.object(
-            ReconstructionTrainingStrategy,
-            "_compute_losses_impl",
-            return_value=_base_dict(),
-        ):
-            out = s._compute_losses_impl(input_batch=frames, epoch=0)
 
-        assert "loss_nuclear" in out
-        assert "loss_sparse" in out
+def test_a_failed_svd_is_raised():
+    s = _make_strategy(_StubGenerator())
+    with pytest.raises(RuntimeError):
+        s._svt(torch.full((1, 4, 16), float("nan")), 0.05)
+
+
+def test_a_prediction_without_a_frame_axis_is_refused():
+    s = _make_strategy(_StubGenerator())
+    with pytest.raises(ValueError, match="prediction stack"):
+        _terms(s, torch.randn(2, 8, 8))
 
 
 def _config_with_block(block):
@@ -230,3 +194,9 @@ class TestLowRankSparseKnobWiring:
         # The decomposition path reads these instance attrs, so they must match.
         assert s.tau_low_rank == 0.11
         assert s.lambda_consistency == 0.55
+
+
+def test_a_single_frame_prediction_is_refused() -> None:
+    """[B, 1, H, W] has no second frame to share a low-rank part with."""
+    with pytest.raises(ValueError, match="T >= 2"):
+        _terms(_make_strategy(_StubGenerator()), torch.rand(2, 1, 16, 16))

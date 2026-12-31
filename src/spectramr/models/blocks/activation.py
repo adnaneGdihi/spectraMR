@@ -54,6 +54,30 @@ class Mish(nn.Module):
         return mish_jit(x)
 
 
+class _NonPositive(torch.autograd.Function):
+    """``min(b, 0)`` whose gradient still reaches a ``b`` sitting on or above the bound.
+
+    ``clamp(max=0)`` has zero gradient at ``b = 0``, the initial value, so the bias would stay
+    there and ModReLU would stay the identity.
+    """
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(bias: torch.Tensor) -> torch.Tensor:
+        return bias.clamp(max=0.0)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output) -> None:
+        ctx.save_for_backward(inputs[0])
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor) -> torch.Tensor:  # ty: ignore[incompatible-method-override]
+        (bias,) = ctx.saved_tensors
+        # Above the bound only a step back towards it passes, so the bias cannot wind up.
+        return grad * ((bias <= 0) | (grad > 0))
+
+
 class ComplexActivation(nn.Module):
     """Complex-aware activation function (ModReLU).
 
@@ -85,7 +109,7 @@ class ComplexActivation(nn.Module):
 
         # b > 0 adds a phase-coherent floor of magnitude b at every bin; on k-space that is a
         # Dirac at the image centre (the crosshair), so only the dead-zone side is allowed.
-        return complex_mod_relu_jit(real, imag, self.bias.clamp(max=0.0))
+        return complex_mod_relu_jit(real, imag, _NonPositive.apply(self.bias))
 
 
 __all__ = ["ComplexActivation", "Mish", "Swish"]

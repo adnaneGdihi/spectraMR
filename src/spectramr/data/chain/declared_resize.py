@@ -9,8 +9,10 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from spectramr.data.chain.declared_spatial import check_needs_image, holds_complex_kspace
+from spectramr.data.chain.declared_target_scanner import check_target_scanner
+from spectramr.data.chain.declared_volume import VOLUME_CHECKS
 from spectramr.data.plane_spec.spatial_names import parse_interpolation
-from spectramr.data.signal_domain import is_complex_kspace_input
 
 #: The options a declared resize takes; ``p``, ``include`` and the rest are not served.
 RESIZE_OPTIONS = frozenset({"target_shape", "image_interpolation", "label_interpolation"})
@@ -51,13 +53,7 @@ def check_resize(kwargs: Mapping[str, Any], config: Any) -> None:
                 parse_interpolation(kwargs[key])
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"resize [unknown_interpolation]: {key}: {exc}") from None
-    plan = config.coil_plan
-    if is_complex_kspace_input(
-        config.dataset_type,
-        plan.mode,
-        coil_combine_pending=plan.combine_after_mask,
-        declared_output=config.output_domain,
-    ):
+    if holds_complex_kspace(config):
         raise ValueError(
             "resize [complex_kspace_input]: interpolating complex k-space destroys its phase."
         )
@@ -66,6 +62,12 @@ def check_resize(kwargs: Mapping[str, Any], config: Any) -> None:
 
 
 #: Declared name -> check of its kwargs; run before the transform is built.
-DECLARED_CHECKS: dict[str, Callable[[Mapping[str, Any], Any], None]] = {"resize": check_resize}
+DECLARED_CHECKS: dict[str, Callable[[Mapping[str, Any], Any], None]] = {
+    "brain_extraction": check_needs_image("brain_extraction"),
+    "register_to_reference": check_needs_image("register_to_reference"),
+    "resize": check_resize,
+    "target_scanner": check_target_scanner,
+    **VOLUME_CHECKS,
+}
 
 __all__ = ["DECLARED_CHECKS", "RESIZE_OPTIONS", "check_resize"]

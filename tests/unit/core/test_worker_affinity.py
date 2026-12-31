@@ -94,4 +94,4 @@ def test_every_main_bootstrap_arms_it_after_the_accelerator():
         for n in ast.walk(ast.parse(MAIN.read_text()))
         if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "arm_worker_affinity"
     ]
-    assert len(calls) == 3
+    assert len(calls) == 2  # training (experiment included) and inference

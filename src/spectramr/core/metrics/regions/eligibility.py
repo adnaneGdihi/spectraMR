@@ -659,9 +659,15 @@ def _build_policy_table() -> dict[str, RoiPolicy]:
             "image-space ROI cannot restrict a k-space measurement."
         ),
     )
+    strategy_policy = RoiPolicy(
+        support=RoiSupport.NOT_RESTRICTABLE,
+        justification="strategy-only: its arguments are not an image pair to restrict.",
+    )
     for key in list_available():
         if MetricsRegistry.needs_context(key):
             table[key] = context_policy
+        elif MetricsRegistry.is_strategy_only(key):
+            table[key] = strategy_policy
 
     return table
 

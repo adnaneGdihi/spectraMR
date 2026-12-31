@@ -26,7 +26,9 @@ import pytest
 import torch
 import torch.nn as nn
 
+from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.jepa_strategy import JEPAStrategy
+from tests.utils.weight_table_stub import weight_table
 
 
 def _make_jepa_strategy(generator: nn.Module | None) -> JEPAStrategy:
@@ -44,6 +46,8 @@ def _make_jepa_strategy(generator: nn.Module | None) -> JEPAStrategy:
     (7 hits in 2026-05-16 smoke).
     """
     s = JEPAStrategy.__new__(JEPAStrategy)
+    s.loop_state = LoopState()
+    s._loss_weight_table = weight_table({})
     s._target_encoder = None
     s._predictor = None
     s.momentum = 0.996

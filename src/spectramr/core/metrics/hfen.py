@@ -12,8 +12,8 @@ microtrabecular bone) is geometrically preserved by the reconstruction.
 
 per slice :math:`i`; the batch value is the mean over slices, so a slice's score does
 not depend on its batch-mates. ``pred = c * target`` scores :math:`|c - 1|` and a zero
-prediction 1.0. A slice whose target has no LoG energy (all zeros) is NaN and drops out
-of the mean; a batch of only such slices is NaN.
+prediction 1.0. A slice whose target has no LoG energy (air: zeros or interpolation residue) is NaN
+and drops out of the mean; a batch of only such slices is NaN.
 
 Higher HFEN indicates worse edge preservation (lower is better).
 
@@ -61,6 +61,10 @@ def _log_kernel(size: int = 15, sigma: float = 1.5) -> Tensor:
     log = log / (log.norm() + 1e-8)
 
     return log.unsqueeze(0).unsqueeze(0)  # (1, 1, size, size)
+
+
+#: Mean ``|LoG|`` per pixel at or below which a slice is air; well under the faintest real slice (2e-6).
+_NO_EDGES = 1e-8
 
 
 @register_metric("hfen")
@@ -176,7 +180,9 @@ class HFENMetric:
         numerator = (pred_log - tgt_log).abs().sum(dim=1)
         denom = tgt_log.abs().sum(dim=1)
         # A slice whose target has no LoG energy has no edges to preserve: NaN, not a huge ratio.
-        per_slice = torch.where(denom > 0, numerator / denom.clamp_min(1e-30), float("nan"))
+        per_slice = torch.where(
+            denom > _NO_EDGES * tgt_log.shape[1], numerator / denom, float("nan")
+        )
         return torch.nanmean(per_slice)
 
     @staticmethod

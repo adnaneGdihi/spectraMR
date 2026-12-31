@@ -33,7 +33,7 @@ from spectramr.data.m4raw.constants import (
     TARGET_ALT_KEY,
     TARGET_ALT_PRESENT_KEY,
 )
-from spectramr.data.m4raw.nex import _average_reps, _in_input_frame
+from spectramr.data.nex_averaging import reduce_reps as _average_reps
 from spectramr.data.m4raw.reads import _load_reps_or_skip, _read_kspace_shape
 from spectramr.data.plane.datasets.m4raw import M4RawRepetitionDataset
 from spectramr.data.plane_spec import m4raw_modes
@@ -45,6 +45,12 @@ from tests.utils.nex_oracle import phase_align
 # M4Raw reps are separate acquisitions with global phase drift, so plain complex
 # k-space averaging CANCELS signal (SNR falls below a single rep). Aligning each
 # rep's global phase to rep0 before averaging recovers the coherent sqrt(N) gain.
+
+
+def _in_input_frame(reps, k, j, shifts):
+    """Repetition ``j`` registered and phase-aligned onto ``reps[k]``."""
+    pair = None if shifts is None else [shifts[k], shifts[j]]
+    return _average_reps([reps[k], reps[j]], "rep_pair", 0, pair, 0)
 
 
 def test_valid_target_modes_is_the_advertised_set() -> None:

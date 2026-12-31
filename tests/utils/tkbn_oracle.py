@@ -1,6 +1,9 @@
 """The one place the tests reach torchkbnufft: the transition oracle the native NUFFT is compared with."""
 
+from unittest import mock
+
 import pytest
+import torch
 
 _REASON = (
     "torchkbnufft is not importable here; the tests that compare with it as the oracle need it"
@@ -16,7 +19,10 @@ def _is_known_torchscript_break(err: RuntimeError) -> bool:
 def _import_tkbn():
     """The module, or None when absent or broken in the one known way; any other failure propagates."""
     try:
-        import torchkbnufft
+        # It compiles itself on import, and the index_select torch_geometric installs does not compile.
+        own = torch._C._VariableFunctions.index_select
+        with mock.patch.object(torch, "index_select", own):
+            import torchkbnufft
     except ImportError:
         return None
     except RuntimeError as err:

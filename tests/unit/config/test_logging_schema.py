@@ -40,9 +40,8 @@ class TestLoggingConfigSchema:
             LoggingConfigSchema(intervals={"log": 0})
 
     def test_extra_fields(self):
-        # extra="ignore"
-        schema = LoggingConfigSchema(extra_field="value")
-        assert not hasattr(schema, "extra_field")
+        with pytest.raises(ValidationError, match="no setting 'extra_field'"):
+            LoggingConfigSchema(extra_field="value")
 
 
 class TestTrackingServiceIsClosed:

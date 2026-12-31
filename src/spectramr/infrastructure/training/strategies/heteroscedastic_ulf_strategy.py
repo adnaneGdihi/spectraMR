@@ -6,7 +6,7 @@ calibrated ULF noise level :math:`\\sigma(B_0)` (Hoult, per-sample from the batc
 source field). Validation returns the MEAN channel so the image metrics score the
 restored image (not the 2-channel raw output — avoiding a metric/shape mismatch).
 
-Pure helper :func:`compute_heteroscedastic_ulf_losses` holds the testable math.
+The math is :func:`~spectramr.models.losses.heteroscedastic_losses.heteroscedastic_ulf_loss`.
 """
 
 from __future__ import annotations
@@ -16,9 +16,13 @@ from typing import Any, ClassVar
 
 import torch
 
+from spectramr.infrastructure.training.step_io import TrainingStepInput
 from spectramr.infrastructure.training.utils.metric_views import MetricViews
 from spectramr.models.losses.heteroscedastic_losses import heteroscedastic_ulf_loss
 
+from .engine import LossTerm, Prediction, PreparedInputs, StepContext
+from .engine.inline_objective import InlineObjectiveMixin, mapping_batch
+from .engine.terms import Term, ValueTerm, shared_parts
 from .reconstruction import ReconstructionTrainingStrategy
 from .validation_windowing import chunk_size_of, chunked_forward
 
@@ -66,38 +70,7 @@ def _as_mean_logvar(pred: Any) -> tuple[torch.Tensor, torch.Tensor]:
     return pred[:, 0:1], pred[:, 1:2]
 
 
-def compute_heteroscedastic_ulf_losses(
-    generator: Any,
-    batch: dict[str, Any],
-    sigma_floor: float = 0.05,
-    lambda_var_prior: float = 0.1,
-    max_sigma: float = 0.2,
-    lambda_mean: float = 0.0,
-    logvar_min: float = -10.0,
-    logvar_max: float = 2.0,
-    source_field: float | None = None,
-) -> dict[str, torch.Tensor]:
-    """Gaussian NLL + Hoult variance prior over the 2-channel prediction, plus the
-    anti-degeneracy mean-anchor + logvar-clamp guards (#20)."""
-    x = batch["input"]
-    y = batch["target"]
-    mean, logvar = _as_mean_logvar(generator(x))
-    sigma_t = _hoult_sigma_per_sample(
-        batch.get("field_strength"), sigma_floor, max_sigma, source_field=source_field, device=y.device
-    )
-    return heteroscedastic_ulf_loss(
-        mean,
-        logvar,
-        y,
-        sigma_t,
-        lambda_var_prior=lambda_var_prior,
-        lambda_mean=lambda_mean,
-        logvar_min=logvar_min,
-        logvar_max=logvar_max,
-    )
-
-
-class HeteroscedasticULFStrategy(ReconstructionTrainingStrategy):
+class HeteroscedasticULFStrategy(InlineObjectiveMixin, ReconstructionTrainingStrategy):
     """Train a mean+variance ULF restorer with a Hoult-anchored NLL (B-2.9)."""
 
     reads_raw_batch_target = True
@@ -147,35 +120,49 @@ class HeteroscedasticULFStrategy(ReconstructionTrainingStrategy):
                 f"logvar_clamp=[{self._het_logvar_min}, {self._het_logvar_max}]"
             )
 
-    def _compute_losses_impl(
-        self,
-        input_batch: Any = None,
-        target_batch: Any = None,
-        epoch: int = 0,
-        **kwargs: Any,
-    ) -> dict[str, torch.Tensor]:
-        batch = self._resolve_legacy_batch(input_batch, kwargs)
-        if batch is None or not hasattr(batch, "get"):  # dict OR TrainingBatch (canonical pipeline)
-            raise ValueError(
-                "HeteroscedasticULFStrategy requires a mapping batch (dict/TrainingBatch) from the mrixfields "
-                f"dataset; got {type(batch)!r}."
-            )
-        out = compute_heteroscedastic_ulf_losses(
-            self.env.generator,
-            batch,
-            sigma_floor=getattr(self, "_het_sigma_floor", 0.05),
-            lambda_var_prior=getattr(self, "_het_lambda", 0.1),
-            max_sigma=getattr(self, "_het_max_sigma", 0.2),
-            lambda_mean=getattr(self, "_het_lambda_mean", 0.0),
-            logvar_min=getattr(self, "_het_logvar_min", -10.0),
-            logvar_max=getattr(self, "_het_logvar_max", 2.0),
-            source_field=getattr(self, "_het_source_field", None),
+    def _own_terms(self) -> tuple[LossTerm, ...]:
+        """Gaussian NLL, Hoult variance prior and, when on, the mean anchor (#20).
+
+        The declared weight scales the NLL; the other two carry their training.* weights.
+        """
+        part = shared_parts(self._ulf_loss)
+        own: list[LossTerm] = [
+            Term("loss_nll", part("loss_nll"), "heteroscedastic_ulf"),
+            ValueTerm("loss_var_prior", part("loss_var_prior")),
+        ]
+        if self._het_lambda_mean > 0.0:
+            own.append(ValueTerm("loss_mean_anchor", part("loss_mean_anchor")))
+        return tuple(own)
+
+    def _ulf_loss(self, ctx: StepContext) -> dict[str, torch.Tensor]:
+        return heteroscedastic_ulf_loss(
+            ctx.graded.pred,
+            ctx.prediction.intermediates[0],
+            ctx.target,
+            ctx.prepared.batch_context["sigma_target"],
+            lambda_var_prior=self._het_lambda,
+            lambda_mean=self._het_lambda_mean,
+            logvar_min=self._het_logvar_min,
+            logvar_max=self._het_logvar_max,
         )
-        # The declared weight scales the NLL; the prior keeps its training.* owner.
-        out["loss_total"] = out["loss_total"] + (
-            self._live_loss_weight("heteroscedastic_ulf") - 1.0
-        ) * out["loss_nll"]
-        return out
+
+    def _step_inputs(self, step: TrainingStepInput) -> PreparedInputs:
+        batch = mapping_batch(self, step)
+        y = batch["target"]
+        sigma_t = _hoult_sigma_per_sample(
+            batch.get("field_strength"),
+            self._het_sigma_floor,
+            self._het_max_sigma,
+            source_field=self._het_source_field,
+            device=y.device,
+        )
+        return PreparedInputs(
+            model_input=batch["input"], batch_context={"target": y, "sigma_target": sigma_t}
+        )
+
+    def _step_prediction(self, prepared: PreparedInputs) -> Prediction:
+        mean, logvar = _as_mean_logvar(self.env.generator(prepared.model_input))
+        return Prediction(output=mean, intermediates=[logvar])
 
     def _validation_forward(
         self, input_batch: Any, batch_context: dict[str, Any], **_: Any

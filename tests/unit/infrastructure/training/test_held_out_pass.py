@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -37,6 +38,7 @@ class _Stub(BaseTrainingStrategy):
     """Draws from the global RNG; a level scales the draw by ``s`` (or not, when inert)."""
 
     validation_metrics_computer = None
+    _test_session_writer: Any = None
 
     def __init__(self, grid, *, inert: bool = False, fail_at: float | None = None) -> None:
         self.config = _config(grid)
@@ -110,9 +112,11 @@ def test_side_channels_and_flag_are_restored_even_when_a_level_raises() -> None:
     sink, recorder, session = object(), object(), object()
     stub._per_case_metric_sink, stub._report_case_recorder = sink, recorder
     stub.snapshot_session = session
+    stub._test_session_writer = writer = object()
     seen: dict = {}
 
     def step():
+        seen["writer"] = stub._test_session_writer
         seen["sinks"] = (stub._per_case_metric_sink, stub.snapshot_session)
         seen["active"] = held_out_active()
         return stub.validation_step()
@@ -124,7 +128,8 @@ def test_side_channels_and_flag_are_restored_even_when_a_level_raises() -> None:
     visual = stub._last_visual_pred
     with pytest.raises(RuntimeError, match="planted level failure"):
         runner.run(step, ident, id_rng)
-    assert seen == {"sinks": (None, None), "active": True}
+    assert seen == {"sinks": (None, None), "active": True, "writer": None}
+    assert stub._test_session_writer is writer
     assert stub._per_case_metric_sink is sink and stub._report_case_recorder is recorder
     assert stub.snapshot_session is session and stub._last_visual_pred is visual
     assert held_out_active() is False and torch.equal(torch.get_rng_state(), after_id)

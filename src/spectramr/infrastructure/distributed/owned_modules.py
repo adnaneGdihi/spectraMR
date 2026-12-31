@@ -6,15 +6,20 @@ owner of the answer to "may a strategy-built parameter run on backend X": the ru
 helpers (:func:`wrap_owned_module`, ``add_owned_param_group``) and the static gate
 (``strategy_compat``) both call :func:`owned_verdict`.
 
-Four mechanisms exist. A ``MODULE`` is registered with ``register_owned_module`` and is
-DDP-wrapped under ``ddp``. A ``PARAM_GROUP`` is bare parameters added to the generator
-optimizer, which DDP never reduces, so ``ddp`` refuses it. A ``CALL`` is a non-forward
-method a strategy calls on a wrapped ``env`` model, which skips the reducer, so every
-multi-process backend refuses it. ``BUFFERS`` are state a strategy adds to a wrapped
-``env`` model in place (PnP's spectral-norm vectors): DDP broadcasts only the buffers it saw
-at construction, so under ``ddp`` they are broadcast from rank 0 once, when added. Under ``fsdp`` and every ``deepspeed`` stage all three
-are refused, because the optimizer is initialised before the module exists and ZeRO never
-sees its parameters. The ZeRO stage does not change the answer, so it is not an input.
+Six mechanisms exist. A ``MODULE`` is registered with ``register_owned_module`` and is
+DDP-wrapped under ``ddp``. An ``OPTIMIZED_MODULE`` has an optimizer that holds nothing else,
+so every multi-process backend replicates it with DDP beside the ``env`` models; its step
+config says ``own_optimizer``, so no engine steps it. A ``REDUCED`` module is one whose
+strategy averages the gradients itself (``StageReplicas``), which ``ddp`` runs bare. A
+``PARAM_GROUP`` is bare parameters added to the generator optimizer, which DDP never
+reduces, so ``ddp`` refuses it. A ``CALL`` is a non-forward method a strategy calls on a
+wrapped ``env`` model, which skips the reducer, so every multi-process backend refuses it.
+``BUFFERS`` are state a strategy adds to a wrapped ``env`` model in place (PnP's
+spectral-norm vectors): DDP broadcasts only the buffers it saw at construction, so under
+``ddp`` they are broadcast from rank 0 once, when added. Under ``fsdp`` and every
+``deepspeed`` stage all but the optimized module are refused, because the optimizer is
+initialised before the module exists and ZeRO never sees its parameters. The ZeRO stage
+does not change the answer, so it is not an input.
 
 A strategy may declare a ``MODULE`` only if every rank reaches its construction, and every
 gradient-carrying call, at the same step whatever its batch holds: in ``__init__``, or on
@@ -33,12 +38,17 @@ import torch
 import torch.nn as nn
 
 from spectramr.domain.exceptions import ConfigurationError
+from spectramr.infrastructure.distributed.tensor_broadcast import broadcast_tensors
 
 OWNED_MODULE = "module"
+OWNED_OPTIMIZED_MODULE = "optimized_module"
+OWNED_REDUCED = "reduced"
 OWNED_PARAM_GROUP = "param_group"
 OWNED_CALL = "call"
 OWNED_BUFFERS = "buffers"
-OwnedMechanism = Literal["module", "param_group", "call", "buffers"]
+OwnedMechanism = Literal[
+    "module", "optimized_module", "reduced", "param_group", "call", "buffers"
+]
 
 Verdict = Literal["wrap", "bare", "refuse"]
 
@@ -69,13 +79,27 @@ def owned_verdict(mechanism: OwnedMechanism, backend: str) -> Verdict:
     Raises:
         ConfigurationError: ``backend`` is not a known ``parallel.strategy``.
     """
+    if mechanism == OWNED_REDUCED and backend in ("dp", "ddp"):
+        return "bare" if backend == "ddp" else "refuse"
     if backend in ("none", "dp"):
         return "bare"
+    if mechanism == OWNED_OPTIMIZED_MODULE and backend in ("ddp", "fsdp", "deepspeed"):
+        return "wrap"
     if backend == "ddp":
         return "wrap" if mechanism in (OWNED_MODULE, OWNED_BUFFERS) else "refuse"
     if backend in ("fsdp", "deepspeed"):
         return "refuse"
     raise ConfigurationError(f"unknown parallel.strategy {backend!r} for an owned module")
+
+
+#: Why a backend cannot take over a module or a parameter built after its wrap.
+_BUILT_LATE = {
+    "dp": "DataParallel splits only the env models, so the other devices would stand idle",
+    "ddp": "DDP never reduces a bare parameter group, so each rank would train its own copy",
+    "fsdp": "FSDP shards parameters and this module is built after the sharding wrap",
+    "deepspeed": "DeepSpeed initialises the optimizer before this module exists, so ZeRO "
+    "never sees its parameters",
+}
 
 
 def refusal_reason(mechanism: OwnedMechanism, backend: str) -> str:
@@ -90,14 +114,7 @@ def refusal_reason(mechanism: OwnedMechanism, backend: str) -> str:
             "it reparameterises the wrapped model's weights in place after the engine took "
             "them over, which the engine does not see"
         )
-    if backend == "fsdp":
-        return "FSDP shards parameters and this module is built after the sharding wrap"
-    if backend == "deepspeed":
-        return (
-            "DeepSpeed initialises the optimizer before this module exists, so ZeRO "
-            "never sees its parameters"
-        )
-    return "DDP never reduces a bare parameter group, so each rank would train its own copy"
+    return _BUILT_LATE[backend]
 
 
 def refuse_outside_forward_call(parallel: Any, *, owner: str, name: str) -> None:
@@ -134,10 +151,7 @@ def sync_owned_buffers(
             "ddp, or turn the feature off."
         )
     if verdict == "wrap":
-        import torch.distributed as dist
-
-        for buf in buffers:
-            dist.broadcast(buf, src=0)
+        broadcast_tensors(buffers)
 
 
 def sync_frozen_module(module: nn.Module) -> None:
@@ -153,12 +167,17 @@ def sync_frozen_module(module: nn.Module) -> None:
     if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() < 2:
         return
     with torch.no_grad():
-        for tensor in [*module.parameters(), *module.buffers()]:
-            dist.broadcast(tensor.data, src=0)
+        broadcast_tensors([*module.parameters(), *module.buffers()])
 
 
 def wrap_owned_module(
-    module: nn.Module, *, owner: str, name: str, parallel: Any, device: Any
+    module: nn.Module,
+    *,
+    owner: str,
+    name: str,
+    parallel: Any,
+    device: Any,
+    mechanism: OwnedMechanism = OWNED_MODULE,
 ) -> nn.Module | None:
     """Return the DDP wrapper for ``module``, ``None`` if it runs unwrapped, or raise.
 
@@ -168,12 +187,13 @@ def wrap_owned_module(
         name: The attribute the module is registered under.
         parallel: ``config.parallel``, or ``None`` for a single-process run.
         device: The strategy's device.
+        mechanism: ``OWNED_MODULE``, or ``OWNED_OPTIMIZED_MODULE`` for one with its own optimizer.
 
     Raises:
-        ConfigurationError: ``parallel.strategy`` is fsdp or deepspeed, or unknown.
+        ConfigurationError: ``parallel.strategy`` refuses ``mechanism``, or is unknown.
     """
     backend = backend_of(parallel)
-    verdict = owned_verdict(OWNED_MODULE, backend)
+    verdict = owned_verdict(mechanism, backend)
     if verdict == "bare":
         return None
     if verdict == "wrap":
@@ -182,7 +202,8 @@ def wrap_owned_module(
         return wrap_with_ddp(module, parallel, device)
     raise ConfigurationError(
         f"{owner} builds {name!r} itself, outside env.models, after the parallel wrap "
-        f"({refusal_reason(OWNED_MODULE, backend)}). parallel.strategy={backend!r} would leave it unsynced or sharded. "
+        f"({refusal_reason(mechanism, backend)}). parallel.strategy={backend!r} would leave it "
+        "unsynced or sharded. "
         "Use parallel.strategy: ddp or none, or turn the feature off."
     )
 

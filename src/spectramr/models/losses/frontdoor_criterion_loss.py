@@ -58,9 +58,9 @@ class FrontdoorCriterionLoss(nn.Module):
     r"""Front-door-adjusted, scanner-confounder-robust reconstruction loss.
 
     The loss expects the model output as ``prediction`` and the ground truth
-    as ``target`` (``[B, C, H, W]``). An optional integer scanner/site label
-    per batch element is read from ``kwargs["scanner"]``; when absent it is
-    derived from each sample's global mean intensity (a coarse site proxy).
+    as ``target`` (``[B, C, H, W]``). The scanner/site label of each batch
+    element comes from ``kwargs["scanner"]`` and is required while
+    ``mi_weight > 0``: no statistic of the image stands in for it.
 
     Args:
         mi_weight: Coefficient :math:`\lambda\ge 0` on the mediator-scanner
@@ -159,11 +159,15 @@ class FrontdoorCriterionLoss(nn.Module):
         energy = spec.abs().pow(2).flatten(1).mean(dim=1)  # (B,)
         return torch.log1p(energy)
 
-    def _scanner(self, x: torch.Tensor, supplied: object) -> torch.Tensor:
-        if isinstance(supplied, torch.Tensor):
-            return supplied.reshape(-1).to(torch.float32)
-        # Derive a coarse site proxy from per-sample mean intensity.
-        return x.flatten(1).mean(dim=1).detach()
+    @staticmethod
+    def _scanner(supplied: object, batch: int) -> torch.Tensor:
+        if not isinstance(supplied, torch.Tensor) or supplied.numel() != batch:
+            raise ValueError(
+                "frontdoor_criterion penalises the mutual information between the mediator and "
+                f"the scanner, so it needs scanner= with one label per sample ({batch}); got "
+                f"{supplied!r}. The batch must carry real site labels, or set mi_weight: 0."
+            )
+        return supplied.reshape(-1).to(torch.float32)
 
     def forward(
         self,
@@ -200,8 +204,12 @@ class FrontdoorCriterionLoss(nn.Module):
         fd_tgt = self._frontdoor_estimate(tgt_anatomy, tgt_med, tgt_image)
         frontdoor_residual = (fd_pred - fd_tgt).pow(2).mean()
 
+        total = recon + self.frontdoor_weight * frontdoor_residual
+        if self.mi_weight == 0:
+            return total
+
         # Mediator-scanner MI penalty (site-invariance of the mediator).
-        scanner = self._scanner(prediction, kwargs.get("scanner"))
+        scanner = self._scanner(kwargs.get("scanner"), prediction.shape[0])
         scanner = self._normalise(scanner)
         # Joint scores T(M_i, S_i) and product-marginal scores T(M_i, S_j)
         # via a simple bilinear critic; rolling S decorrelates the marginal.
@@ -210,4 +218,4 @@ class FrontdoorCriterionLoss(nn.Module):
         marginal_scores = med_n * torch.roll(scanner, shifts=1, dims=0)
         mi_estimate = donsker_varadhan_mi(joint_scores, marginal_scores).clamp_min(0.0)
 
-        return recon + self.frontdoor_weight * frontdoor_residual + self.mi_weight * mi_estimate
+        return total + self.mi_weight * mi_estimate

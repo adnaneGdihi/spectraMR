@@ -7,16 +7,32 @@ Split out of ``validation_context``: :func:`compute_context_metrics` builds each
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import torch
 
+from spectramr.core.metrics.change_sensitivity import change_sum_columns
 from spectramr.core.metrics.context import MetricContext
 from spectramr.core.metrics.registry import MetricsRegistry
 from spectramr.core.metrics.sense_image_metrics import SENSE_METRIC_NAMES
 
-from .validation_context import alternate_input, fold_depth, sampling_mask
-from .validation_measurement import coil_maps, measured_kspace, measurement_operands
+from .validation_bold import bold_fields
+from .validation_change import change_sums, wants_change
+from .validation_context import (
+    alternate_input,
+    earlier_visit,
+    fold_depth,
+    sampling_mask,
+    unread_repetition,
+)
+from .validation_measurement import (
+    coil_maps,
+    measured_kspace,
+    measurement_operands,
+    simulated_kspace,
+)
+from .validation_saturation import saturation_fields
 
 __all__ = ["CERTIFICATE_METRICS", "compute_context_metrics"]
 
@@ -45,6 +61,9 @@ def compute_context_metrics(
     image_prediction: torch.Tensor | None = None,
     noise_cov: torch.Tensor | None = None,
     loaded_input: torch.Tensor | None = None,
+    change_probe: Any = None,
+    reads_kspace: bool = False,
+    simulated_scan: bool = False,
 ) -> dict[str, float]:
     """The context-needing metrics as ``val_<name>``.
 
@@ -62,6 +81,8 @@ def compute_context_metrics(
     ``validation_noise.validation_noise_covariance``, in the scored tensors' units.
     ``input_batch`` is what the model received; ``loaded_input`` (default: the same tensor) is the
     batch as the loader delivered it, the layout the measurement and the repetitions are read in.
+    ``reads_kspace`` states that this layout is coil k-space, which the change probe adds to.
+    ``simulated_scan`` states that the batch holds one simulated measurement per image.
     """
     loaded = input_batch if loaded_input is None else loaded_input
     # The batch's own coil maps: the noise term, the NEX floor and the certificate
@@ -70,6 +91,8 @@ def compute_context_metrics(
     maps, _ = coil_maps(batch_data, prediction)
     if model_config.input_type == "kspace":
         y_kspace = measured_kspace(loaded)
+    elif simulated_scan and kept is None:
+        y_kspace = simulated_kspace(batch_data, prediction)
     else:
         # An image-input arm has y only where data.coils.keep_measurement kept it.
         y_kspace = None if kept is None else kept.y_kspace
@@ -88,12 +111,26 @@ def compute_context_metrics(
             f"{wants_noise} need the noise covariance in the scored units, and the caller "
             "supplied none (validation_noise.validation_noise_covariance)."
         )
+    changes = wants_change(names)
+    if changes and (change_probe is None or not reads_kspace or signal_domain != "kspace"):
+        raise ValueError(
+            "the change metrics need validation.scoring.change_probe on an arm that reads k-space "
+            f"and whose graded output is k-space; got reads_kspace {reads_kspace}, graded domain "
+            f"{signal_domain!r}, change_probe {'set' if change_probe else 'not set'}."
+        )
     pred_alt = None
-    if any("pred_alt" in MetricsRegistry.needs(name) for name in names):
+    # A probe against the fully sampled earlier visit has no second reconstruction to read.
+    earlier_scans = change_probe.earlier_scans if changes else 0
+    reads_alt = [
+        n
+        for n in names
+        if "pred_alt" in MetricsRegistry.needs(n) and not (earlier_scans and wants_change((n,)))
+    ]
+    if reads_alt:
         alt = alternate_input(batch_data, loaded)
         if alt is None:
             raise ValueError(
-                f"{[n for n in names if 'pred_alt' in MetricsRegistry.needs(n)]} need the "
+                f"{reads_alt} need the "
                 "model's output on a second repetition, and the validation batch carries "
                 "no `input_alt`. Set data.emit_alternate_input: true."
             )
@@ -123,6 +160,9 @@ def compute_context_metrics(
                 f"arm whose input_type is 'kspace' (got {model_config.input_type!r})."
             )
         alt_kspace = measured_kspace(alt)
+    heldout_a = None
+    if any("heldout_a" in MetricsRegistry.needs(name) for name in names):
+        heldout_a = measured_kspace(unread_repetition(batch_data, loaded))
     certificate = tuple(n for n in names if n in CERTIFICATE_METRICS)
     sense = tuple(n for n in names if n in SENSE_METRIC_NAMES)
     graded = tuple(n for n in names if n not in CERTIFICATE_METRICS and n not in SENSE_METRIC_NAMES)
@@ -133,6 +173,7 @@ def compute_context_metrics(
             y_kspace=y_kspace,
             pred_alt=pred_alt,
             alt_kspace=alt_kspace,
+            heldout_a=heldout_a,
             mask=mask,
             signal_domain=signal_domain,
         )
@@ -142,6 +183,27 @@ def compute_context_metrics(
             prediction = projected(prediction)
             if pred_alt is not None:
                 pred_alt = projected(pred_alt)
+        sums = None
+        if changes:
+
+            def graded_forward(x: torch.Tensor) -> torch.Tensor:
+                out = fold_depth(forward(x))[0]
+                return out if projected is None else projected(out)
+
+            if earlier_scans:
+                full = measured_kspace(earlier_visit(batch_data, loaded, earlier_scans))
+                visits, outputs = (full, loaded), (full, prediction)
+            else:
+                visits, outputs = (loaded, alt), (prediction, pred_alt)
+            sums = change_sums(
+                names,
+                change_probe,
+                graded_forward,
+                visits=visits,
+                outputs=outputs,  # ty: ignore[invalid-argument-type]
+                unread=heldout_a,  # ty: ignore[invalid-argument-type]
+                maps=maps,
+            )
         needed = {need for name in graded for need in MetricsRegistry.needs(name)}
         reruns = "model_input" in needed
         if reruns and model_config.input_type != "image":
@@ -154,13 +216,31 @@ def compute_context_metrics(
             y_kspace=y_kspace,
             pred_alt=pred_alt,
             alt_kspace=alt_kspace,
+            heldout_a=heldout_a,
             mask=mask,
             signal_domain=signal_domain,
             reconstructor=forward if "reconstructor" in needed else None,
             model_input=input_batch if reruns else None,
             noise_cov=noise_cov,
+            change_sums=sums,
+            **bold_fields(graded, batch_data, prediction),
+            **saturation_fields(graded, batch_data, target, maps),
         )
-        computed.update(computer.compute(prediction, target, only=graded, context=context))
+        # A metric that compares its own reruns with pred_alt needs the same projection on them.
+        paired = tuple(
+            n
+            for n in graded
+            if projected is not None
+            and {"reconstructor", "pred_alt"} <= set(MetricsRegistry.needs(n))
+        )
+        alone = tuple(n for n in graded if n not in paired)
+        if alone:
+            computed.update(computer.compute(prediction, target, only=alone, context=context))
+        if paired:
+            context = replace(context, reconstructor=lambda x: projected(forward(x)))
+            computed.update(computer.compute(prediction, target, only=paired, context=context))
+        if sums is not None:
+            computed.update(change_sum_columns(names, sums, prediction.shape[0]))
     if sense:
         # The projected output when the arm projects, as for every graded metric,
         # combined with the batch's maps. An image network's output is already one

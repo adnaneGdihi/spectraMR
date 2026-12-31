@@ -45,7 +45,10 @@ def visual_capture_inputs(
     context = hook(input_batch, target_batch, val_batch) if callable(hook) else None
     if context is None:
         context = {"use_dc": False, "measured_kspace": None}
-        if hasattr(strategy, "_prepare_validation_data"):
+        generator = getattr(getattr(strategy, "env", None), "generator", None)
+        # A volume model reads the 5-D batch as it is; the preparation folds depth into the batch.
+        takes_volumes = getattr(getattr(generator, "module", generator), "takes_volumes", False) is True
+        if hasattr(strategy, "_prepare_validation_data") and not takes_volumes:
             prep = strategy._prepare_validation_data(
                 val_batch, input_batch, target_batch, val_batch
             )

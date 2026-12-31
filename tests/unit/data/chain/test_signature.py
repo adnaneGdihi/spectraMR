@@ -11,8 +11,11 @@ the signature primitives.
 
 from __future__ import annotations
 
+import pytest
+
 from spectramr.data.chain.signature import (
     compute_infer_signature,
+    compute_transform_signature,
     diff_signatures,
 )
 
@@ -122,3 +125,21 @@ def test_the_gated_keys_change_the_signature() -> None:
     assert compute_transform_signature([NoiseGateTransform(("input",))]) != (
         compute_transform_signature([NoiseGateTransform(("target",))])
     )
+
+
+def _chain(*names):
+    return [type(name, (), {})() for name in names]
+
+
+@pytest.mark.parametrize("between", [(), ("BundleMultiEcho",)])
+def test_reading_positions_before_the_reset_keeps_the_signature_of_a_checkpoint(between) -> None:
+    reset, lay = "EnsureSpatialConsistency", "_ResampleToReferenceTransform"
+    trained = compute_transform_signature(_chain("CoilWhitening", reset, *between, lay, "CropOrPad", reset))
+    now = compute_transform_signature(_chain("CoilWhitening", *between, lay, reset, "CropOrPad", reset))
+    assert now == trained
+
+
+def test_a_resample_that_changes_the_input_gets_a_signature_of_its_own() -> None:
+    reset = "EnsureSpatialConsistency"
+    before = compute_transform_signature(_chain(reset, "Resample"))
+    assert compute_transform_signature(_chain("Resample", reset)) != before

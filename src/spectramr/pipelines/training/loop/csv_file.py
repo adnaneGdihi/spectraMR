@@ -53,7 +53,7 @@ def init_metrics_csv(ctx: LoopContext) -> None:
 
             # Add all configured loss fieldnames from config upfront
             # This prevents dynamic header rewrites that can cause duplication
-            expected_loss_keys = {"g_total_loss", "loss"}
+            expected_loss_keys = {"g_total_loss"}
 
             # [SSOT] Get expected keys from strategy itself
             if hasattr(strategy, "loss_weights"):
@@ -145,8 +145,7 @@ def init_metrics_csv(ctx: LoopContext) -> None:
             # made three measured values vanish every step on
             # ``experiment_11_attention_none``. The sources are:
             #
-            #   (a) the step executor -- ``f"{name}_loss"``. Excluded on purpose;
-            #       see ``_EXECUTOR_ALIAS_KEYS`` at module scope for why.
+            #   (a) the step executor -- the totals, or ``f"{name}_loss"``.
             #   (b) the strategy -- ``_last_step_metrics`` / ``_loss_dict_reuse``.
             #       Config-derivable EXCEPT where the producer renames between
             #       knob and metric, which only the producer can bridge, so it
@@ -222,7 +221,7 @@ def init_metrics_csv(ctx: LoopContext) -> None:
                 )
                 logging_service.log_info(
                     f"[CSV] Configured Losses in Header: "
-                    f"{', '.join([k for k in csv_fieldnames if k in expected_loss_keys and k not in ['g_total_loss', 'loss', 'diffusion']])}"
+                    f"{', '.join([k for k in csv_fieldnames if k in expected_loss_keys and k not in ['g_total_loss', 'diffusion']])}"
                 )
                 csv_initialized_once = True  # noqa: F841
             elif file_exists:

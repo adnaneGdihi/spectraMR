@@ -6,7 +6,7 @@ consumers: ``NRMetricValidationUseCase`` (CLI
 ``meta-evaluate``). ``MRFDictlessMatcher`` moved to
 ``spectramr.domain.services.mrf_dictless_matching`` (the MRF training strategies
 now import it rightward, infrastructure → domain, instead of leftward into this
-layer); ``mrf_dictless_matching_use_case`` is a re-export shim.
+layer).
 The train/infer paths run through ``pipelines/train.py`` / ``pipelines/infer.py``
 and use no use-case object.
 

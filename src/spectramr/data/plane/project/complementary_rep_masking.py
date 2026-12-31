@@ -8,10 +8,30 @@ pass), equal to the owner's CRC32/torch draws in distribution only.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
+from spectramr.core.native_extension import installed_solvers
 from spectramr.data.chain.registry import register_transform
 from spectramr.data.plane._native import native
 from spectramr.data.plane.transform import NativeStage, Transform
-from spectramr.data.rep_mask_patterns import CARTESIAN_1D, resolve_pattern
+from spectramr.data.rep_mask_patterns import CARTESIAN_1D, PARTIAL_FOURIER, resolve_pattern
+
+_STAGE = "ComplementaryRepMasking"
+
+
+def _refuse_an_unread_block(pattern: Mapping[str, object]) -> None:
+    """Raise when the installed library does not read a pattern block. An older one takes any
+    block in its check and fails on it in the loader, so it is asked to refuse a fraction of 0."""
+    nothing = {"name": PARTIAL_FOURIER, "fraction": 0.0, "side": "positive"}
+    options = {"acceleration": 1.0, "center_fraction": 0.0, "mode": "same", "pattern": nothing}
+    try:
+        native.plane_project_check(_STAGE, options)
+    except ValueError:
+        return
+    raise ValueError(
+        f"complementary_rep_masking: the installed {installed_solvers()} does not draw the pattern "
+        f"{pattern.get('name')!r}, which needs a newer build."
+    )
 
 
 @register_transform(
@@ -22,7 +42,7 @@ from spectramr.data.rep_mask_patterns import CARTESIAN_1D, resolve_pattern
     requires=("input", "file_id"),
 )
 class ComplementaryRepMasking(NativeStage, Transform):
-    _plane_stage = "ComplementaryRepMasking"
+    _plane_stage = _STAGE
 
     def __init__(
         self,
@@ -30,12 +50,15 @@ class ComplementaryRepMasking(NativeStage, Transform):
         center_fraction: float = 0.08,
         mode: str = "independent",
         seed: int = 0,
-        pattern: str = CARTESIAN_1D,
+        pattern: str | Mapping[str, object] = CARTESIAN_1D,
     ) -> None:
         super().__init__()
-        self.pattern = resolve_pattern(pattern)
+        #: A name, or the block ``{name: partial_fourier, fraction, side}``.
+        self.pattern = dict(pattern) if isinstance(pattern, Mapping) else resolve_pattern(pattern)
+        if isinstance(pattern, Mapping):
+            _refuse_an_unread_block(pattern)
         native.plane_project_check(
-            "ComplementaryRepMasking",
+            _STAGE,
             {
                 "acceleration": acceleration,
                 "center_fraction": center_fraction,

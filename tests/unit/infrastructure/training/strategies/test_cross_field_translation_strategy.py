@@ -10,9 +10,12 @@ import torch
 from spectramr.infrastructure.training.loop_state import LoopState
 from spectramr.infrastructure.training.strategies.cross_field_translation_strategy import (
     CrossFieldTranslationStrategy,
-    compute_cross_field_losses,
 )
 from spectramr.models.generators.cross_field_renderer import AnatomyFieldRenderer
+from tests.unit.infrastructure.training.strategies._inline_step import (
+    inline_step,
+    inline_strategy,
+)
 from tests.utils.weight_table_stub import weight_table
 
 
@@ -24,6 +27,22 @@ def _batch() -> dict:
         "field_strength_target": torch.tensor([7.0, 7.0]),
         "contrast_id": torch.tensor([0, 1]),
     }
+
+
+def _losses(
+    generator,
+    batch: dict,
+    lambda_latent_cycle: float = 0.1,
+    contrast_conditioning: bool = True,
+) -> dict:
+    strategy = inline_strategy(
+        CrossFieldTranslationStrategy,
+        generator,
+        {"l1": 1.0},
+        _lambda_cycle=lambda_latent_cycle,
+        _contrast_conditioning=contrast_conditioning,
+    )
+    return inline_step(strategy, batch)
 
 
 class _RecordingRenderer:
@@ -44,9 +63,9 @@ class _RecordingRenderer:
 
 def test_compute_losses_keys_and_finite() -> None:
     gen = AnatomyFieldRenderer(in_channels=1, out_channels=1, latent_channels=16)
-    out = compute_cross_field_losses(gen, _batch(), lambda_latent_cycle=0.1)
-    assert {"loss_total", "loss_recon", "loss_latent_cycle"} <= set(out)
-    assert torch.isfinite(out["loss_total"])
+    out = _losses(gen, _batch(), lambda_latent_cycle=0.1)
+    assert {"g_total_loss", "loss_recon", "loss_latent_cycle"} <= set(out)
+    assert torch.isfinite(out["g_total_loss"])
     assert float(out["loss_latent_cycle"].detach()) >= 0.0
 
 
@@ -60,6 +79,7 @@ def test_builder_image_losses_folded_via_seam() -> None:
     strat = object.__new__(CrossFieldTranslationStrategy)
     strat.loop_state = LoopState()
     strat._lambda_cycle = 0.1
+    strat._contrast_conditioning = True
     strat._loss_weight_table = weight_table({"l1": 1.0, "hfen": 0.2})
     strat.env = types.SimpleNamespace(
         generator=AnatomyFieldRenderer(in_channels=1, out_channels=1, latent_channels=16),
@@ -68,9 +88,9 @@ def test_builder_image_losses_folded_via_seam() -> None:
         image_losses=[{"name": "l1", "weight": 1.0}, {"name": "hfen", "weight": 0.2}],
         kspace_losses=[], complex_losses=[]))
 
-    out = strat._compute_losses_impl(input_batch=_batch(), target_batch=None, epoch=0)
+    out = inline_step(strat, _batch())
     assert "loss_builder_aux" in out and "loss_hfen" in out
-    assert torch.isfinite(out["loss_total"])
+    assert torch.isfinite(out["g_total_loss"])
     assert "prediction" not in out and "target_image" not in out
 
 
@@ -86,15 +106,21 @@ def test_bare_l1_placeholder_folds_nothing_via_seam() -> None:
     strat = object.__new__(CrossFieldTranslationStrategy)
     strat.loop_state = LoopState()
     strat._lambda_cycle = 0.1
+    strat._contrast_conditioning = True
     strat._loss_weight_table = weight_table({"l1": 1.0})
     strat.env = types.SimpleNamespace(generator=gen, losses={"l1": CharbonnierLoss()})
     strat.config = types.SimpleNamespace(losses=types.SimpleNamespace(
         image_losses=[{"name": "l1", "weight": 1.0}], kspace_losses=[], complex_losses=[]))
-    seam_out = strat._compute_losses_impl(input_batch=batch, target_batch=None, epoch=0)
+    seam_out = inline_step(strat, batch)
 
-    inline = compute_cross_field_losses(gen, batch, lambda_latent_cycle=0.1)
+    q = gen.encode(batch["input"], batch["field_strength"])
+    x_hat = gen.render(q, batch["field_strength_target"], batch["contrast_id"])
+    q_re = gen.encode(x_hat, batch["field_strength_target"])
+    l1 = torch.nn.functional.l1_loss
     assert "loss_builder_aux" not in seam_out  # l1 skipped -> nothing folded
-    assert torch.allclose(seam_out["loss_total"], inline["loss_total"])
+    assert torch.allclose(
+        seam_out["g_total_loss"], l1(x_hat, batch["target"]) + 0.1 * l1(q_re, q)
+    )
 
 
 def test_recon_decreases_toward_target() -> None:
@@ -114,8 +140,8 @@ def test_recon_decreases_toward_target() -> None:
     out = None
     for _ in range(60):
         opt.zero_grad(set_to_none=True)
-        out = compute_cross_field_losses(gen, batch, lambda_latent_cycle=0.0)
-        out["loss_total"].backward()
+        out = _losses(gen, batch, lambda_latent_cycle=0.0)
+        out["g_total_loss"].backward()
         opt.step()
         if first is None:
             first = float(out["loss_recon"].detach())
@@ -125,7 +151,7 @@ def test_recon_decreases_toward_target() -> None:
 
 def test_latent_cycle_zero_when_disabled() -> None:
     gen = AnatomyFieldRenderer(in_channels=1, out_channels=1, latent_channels=16)
-    out = compute_cross_field_losses(gen, _batch(), lambda_latent_cycle=0.0)
+    out = _losses(gen, _batch(), lambda_latent_cycle=0.0)
     assert float(out["loss_latent_cycle"]) == 0.0
 
 
@@ -133,17 +159,13 @@ def test_contrast_conditioning_false_drops_cid_in_training() -> None:
     # The cross_field.contrast_conditioning knob must actually gate the FiLM
     # contrast input: with it False, the real batch contrast_id is NOT passed.
     gen = _RecordingRenderer()
-    compute_cross_field_losses(
-        gen, _batch(), lambda_latent_cycle=0.0, contrast_conditioning=False
-    )
+    _losses(gen, _batch(), lambda_latent_cycle=0.0, contrast_conditioning=False)
     assert gen.last_cid is None
 
 
 def test_contrast_conditioning_true_passes_cid_in_training() -> None:
     gen = _RecordingRenderer()
-    compute_cross_field_losses(
-        gen, _batch(), lambda_latent_cycle=0.0, contrast_conditioning=True
-    )
+    _losses(gen, _batch(), lambda_latent_cycle=0.0, contrast_conditioning=True)
     assert gen.last_cid is not None
 
 
@@ -237,18 +259,17 @@ def test_compute_losses_accepts_canonical_trainingbatch() -> None:
     strat = object.__new__(CrossFieldTranslationStrategy)
     strat.loop_state = LoopState()
     strat._lambda_cycle = 0.1
+    strat._contrast_conditioning = True
     strat._loss_weight_table = weight_table({"l1": 1.0})
     strat.env = types.SimpleNamespace(generator=AnatomyFieldRenderer(in_channels=1, out_channels=1, latent_channels=16))
 
-    out = strat._compute_losses_impl(
-        input_batch=tb.input, target_batch=tb.target, epoch=0, batch=tb
-    )
-    assert torch.isfinite(out["loss_total"])
+    out = inline_step(strat, tb)
+    assert torch.isfinite(out["g_total_loss"])
 
 
 def test_training_encodes_at_the_source_field() -> None:
     # #197: the Task-1 target field is a constant 7 T; the per-sample SOURCE field must reach
     # the encoder, or the "field-invariant" latent never sees which field it must factor out.
     gen = _RecordingRenderer()
-    compute_cross_field_losses(gen, _batch(), lambda_latent_cycle=0.0)
+    _losses(gen, _batch(), lambda_latent_cycle=0.0)
     torch.testing.assert_close(gen.last_bs, torch.tensor([0.1, 3.0]))
